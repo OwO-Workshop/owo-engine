@@ -940,6 +940,7 @@ dependencies = [
 name = "owo-engine-script"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "owo-engine-math",
  "owo-engine-sim",

@@ -221,3 +221,41 @@ pub fn run_scrp02_parity_corpus() -> u64 {
 
     hash
 }
+
+/// Executes `SCRP-04` deterministic substream RNG (`blake3` -> `ChaCha8Rng`),
+/// Rhai `substream_rng(...)` / `query.rng(...)`, and unbiased range draws,
+/// folding all outputs and op counts into a single 64-bit digest.
+pub fn run_scrp04_parity_corpus() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+    let mut rng_a = owo_engine_script::SubstreamRng::new(0x5EED_CAFE, 0, "terrain");
+    let mut rng_b = owo_engine_script::SubstreamRng::new(0x5EED_CAFE, 0, "spawns");
+    for _ in 0..8 {
+        hash = fnv1a_u64(hash, rng_a.next_u64());
+        hash = fnv1a_i64(hash, rng_b.range_i64(-1_000, 1_000).expect("valid range"));
+        hash = fnv1a_i64(hash, i64::from(rng_b.next_fixed_unit().to_bits()));
+    }
+
+    let host = owo_engine_script::ScriptHost::new(owo_engine_script::ScriptLimits::default())
+        .expect("host");
+    let script = host
+        .compile(
+            r#"
+            let a = substream_rng(42, 7, "alpha");
+            let b = substream_rng(42, 7, "beta");
+            let acc = 0;
+            for i in 0..8 {
+                acc += a.range(-500, 500);
+                acc += b.next_fixed().to_bits();
+            }
+            acc
+            "#,
+        )
+        .expect("scrp04 parity script compiles");
+    let rep: owo_engine_script::EvalReport<i64> =
+        host.eval(&script).expect("scrp04 parity script runs");
+    hash = fnv1a_u64(hash, rep.ops_executed);
+    hash = fnv1a_i64(hash, rep.value);
+
+    hash
+}

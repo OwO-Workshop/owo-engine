@@ -15,15 +15,19 @@
 )]
 #![deny(clippy::cast_possible_truncation)]
 
+mod bot;
 mod command;
 mod config;
 mod error;
 mod host;
 mod map_helpers;
 mod math_bindings;
+mod procgen;
 mod query;
+mod rng;
 mod runtime;
 
+pub use bot::{BotRunReport, BotRunner};
 pub use command::{
     CommandBatch, CommandBufferLimits, CommandValue, ScriptCommand, ScriptId, StampedCommand,
 };
@@ -31,8 +35,10 @@ pub use config::ScriptLimits;
 pub use error::{ScriptError, ScriptErrorCode};
 pub use host::{CompiledScript, EvalReport, ScriptHost};
 pub use owo_engine_math::{Angle, Fixed, FxVec3, WorldCoord};
+pub use procgen::{ProcgenOutput, ProcgenRunner};
 pub use query::{QueryValue, ScriptQueryView, ScriptQueryViewBuilder};
 pub use rhai::{Dynamic, Module, Scope};
+pub use rng::SubstreamRng;
 pub use runtime::{
     HookInvocation, HookReport, LifecycleHook, ScriptRuntime, ScriptedInput, ScriptedTickReceipt,
 };
