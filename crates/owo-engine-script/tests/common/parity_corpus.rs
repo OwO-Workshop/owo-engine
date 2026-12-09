@@ -110,3 +110,114 @@ pub fn run_scrp01_parity_corpus() -> u64 {
 
     hash
 }
+
+/// Executes `SCRP-02` zero-float/zero-`i128` math (`Fixed`, `WorldFixed`,
+/// `Angle` BAM, `FxVec3`) and `BTreeMap` ordered-map helpers, folding every
+/// output, error code, key order, and exact `ops_executed` count into a
+/// single 64-bit digest.
+pub fn run_scrp02_parity_corpus() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let host = owo_engine_script::ScriptHost::new(owo_engine_script::ScriptLimits::default())
+        .expect("default limits");
+
+    // 1. Math types bit-exact arithmetic + methods + ops count.
+    let math_script = host
+        .compile(
+            r#"
+            let a = fixed(12) + fixed_half();
+            let b = fixed_ratio(-7, 4);
+            let f_res = ((a * b) + (a / b) - (-b)).clamp(fixed(-100), fixed(100));
+            let w1 = world_fixed(1_000_000) + fixed_ratio(3, 2);
+            let w2 = world_fixed(999_990);
+            let rebased = w1.rebase_to_fixed(w2);
+            let ang = angle_deg(90) + angle_deg_fixed(fixed(45)) - angle_bits(0x1000_0000);
+            let v1 = fx_vec3_ints(3, 4, 0);
+            let v2 = fx_vec3(fixed(1), fixed(-2), fixed(5));
+            let cross = v1.cross(v2);
+            let norm = v1.normalize_or_zero();
+            [
+                f_res.to_bits(),
+                (fixed_max() + fixed_one()).to_bits(),
+                (fixed_one() / fixed_zero()).to_bits(),
+                w1.to_bits(),
+                rebased.to_bits(),
+                ang.to_bits(),
+                ang.sin_fixed().to_bits(),
+                ang.cos_fixed().to_bits(),
+                v1.dot(v2).to_bits(),
+                cross.x.to_bits(),
+                cross.y.to_bits(),
+                cross.z.to_bits(),
+                v1.distance(v2).to_bits(),
+                norm.x.to_bits(),
+                norm.y.to_bits(),
+            ]
+            "#,
+        )
+        .expect("math parity script compiles");
+    let math_rep: owo_engine_script::EvalReport<Vec<owo_engine_script::Dynamic>> =
+        host.eval(&math_script).expect("math parity script runs");
+    hash = fnv1a_u64(hash, math_rep.ops_executed);
+    for item in math_rep.value {
+        hash = fnv1a_i64(hash, item.as_int().expect("math bit int"));
+    }
+
+    // 2. Rejections (WorldFixed * WorldFixed, out-of-range bits, div-by-zero ratio).
+    for bad in [
+        "world_fixed(10) * world_fixed(20)",
+        "world_fixed(10) / world_fixed(2)",
+        "fixed_bits(3_000_000_000)",
+        "fixed_ratio(1, 0)",
+        "angle_bits(-1)",
+    ] {
+        let compiled = host.compile(bad).expect("bad expr compiles");
+        let code = host
+            .eval_dynamic(&compiled)
+            .expect_err("bad expr must fail")
+            .code();
+        hash = fnv1a_step(hash, code.as_str().as_bytes());
+    }
+
+    // 3. Deterministic BTreeMap ordered-map helpers + ops count.
+    let map_script = host
+        .compile(
+            r#"
+            let m = ordered_map();
+            m["z"] = fixed(3);
+            m["a"] = fixed(1);
+            m["m"] = fixed(2);
+            m["b"] = fixed_half();
+            let folded = m.ordered_fold("", |acc, k, v| {
+                acc + k + "=" + v.to_bits().to_string() + ";"
+            });
+            let scaled = m.ordered_map_values(|k, v| v * fixed(2));
+            let kept = scaled.ordered_filter(|k, v| v >= fixed(2));
+            let entries = kept.ordered_entries();
+            [folded, kept.ordered_keys(), entries]
+            "#,
+        )
+        .expect("map helper parity script compiles");
+    let map_rep: owo_engine_script::EvalReport<Vec<owo_engine_script::Dynamic>> = host
+        .eval(&map_script)
+        .expect("map helper parity script runs");
+    hash = fnv1a_u64(hash, map_rep.ops_executed);
+    let folded_str = map_rep.value[0].clone().cast::<String>();
+    hash = fnv1a_step(hash, folded_str.as_bytes());
+    for key in map_rep.value[1]
+        .clone()
+        .cast::<Vec<owo_engine_script::Dynamic>>()
+    {
+        hash = fnv1a_step(hash, key.cast::<String>().as_bytes());
+    }
+    for pair in map_rep.value[2]
+        .clone()
+        .cast::<Vec<owo_engine_script::Dynamic>>()
+    {
+        let p = pair.cast::<Vec<owo_engine_script::Dynamic>>();
+        hash = fnv1a_step(hash, p[0].clone().cast::<String>().as_bytes());
+        let fx: owo_engine_script::Fixed = p[1].clone().cast();
+        hash = fnv1a_i64(hash, i64::from(fx.to_bits()));
+    }
+
+    hash
+}

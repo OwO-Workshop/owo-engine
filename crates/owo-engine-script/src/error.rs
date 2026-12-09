@@ -132,6 +132,9 @@ impl ScriptError {
         let (line, column) = position_coords(pos);
         let code = match root {
             EvalAltResult::ErrorTooManyOperations(_) => ScriptErrorCode::OpLimitExceeded,
+            EvalAltResult::ErrorTerminated(token, _) if crate::host::is_op_limit_abort(token) => {
+                ScriptErrorCode::OpLimitExceeded
+            }
             EvalAltResult::ErrorStackOverflow(_) => ScriptErrorCode::StackOverflow,
             EvalAltResult::ErrorDataTooLarge(_, _)
             | EvalAltResult::ErrorTooManyVariables(_)

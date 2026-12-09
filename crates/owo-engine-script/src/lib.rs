@@ -18,11 +18,17 @@
 mod config;
 mod error;
 mod host;
+mod map_helpers;
+mod math_bindings;
 
 pub use config::ScriptLimits;
 pub use error::{ScriptError, ScriptErrorCode};
 pub use host::{CompiledScript, EvalReport, ScriptHost};
+pub use owo_engine_math::{Angle, Fixed, FxVec3, WorldCoord};
 pub use rhai::{Dynamic, Module, Scope};
+
+/// Alias for [`WorldCoord`] matching the Rhai `WorldFixed` type name.
+pub type WorldFixed = WorldCoord;
 
 /// Deterministic ordered map type used by Rhai object maps (`BTreeMap`).
 pub type OrderedMap = rhai::Map;

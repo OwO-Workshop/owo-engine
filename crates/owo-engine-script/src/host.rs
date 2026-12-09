@@ -33,6 +33,15 @@ struct SizeTotals {
     strings: usize,
 }
 
+/// Internal sentinel token returned from `on_progress` when cumulative VM ops
+/// (including nested `FnPtr::call_within_context` callbacks) exceed `max_operations`.
+#[derive(Clone, Debug)]
+struct OpLimitAbort;
+
+pub(crate) fn is_op_limit_abort(token: &Dynamic) -> bool {
+    token.is::<OpLimitAbort>()
+}
+
 /// Sandboxed Rhai (`no_float`) scripting host for native and `wasm32`.
 ///
 /// Built from [`Engine::new_raw`] + [`StandardPackage`] with:
@@ -45,6 +54,7 @@ pub struct ScriptHost {
     engine: Engine,
     limits: ScriptLimits,
     ops_counter: Rc<Cell<u64>>,
+    prev_ops: Rc<Cell<u64>>,
 }
 
 impl fmt::Debug for ScriptHost {
@@ -65,6 +75,8 @@ impl ScriptHost {
 
         let mut engine = Engine::new_raw();
         engine.register_global_module(StandardPackage::new().as_shared_module());
+        crate::math_bindings::register_math_types(&mut engine);
+        crate::map_helpers::register_ordered_map_helpers(&mut engine);
 
         // Eliminate host stdout/stderr divergence between native and wasm32.
         engine.on_print(|_| {});
@@ -84,16 +96,39 @@ impl ScriptHost {
         engine.set_max_strings_interned(limits.max_strings_interned);
 
         let ops_counter = Rc::new(Cell::new(0_u64));
+        let prev_ops = Rc::new(Cell::new(0_u64));
         let counter_hook = Rc::clone(&ops_counter);
+        let prev_hook = Rc::clone(&prev_ops);
+        let max_ops = limits.max_operations;
+        // Count cumulatively across `FnPtr::call_within_context` frames because
+        // Rhai clones `GlobalRuntimeState` per callback and resets `num_operations`
+        // on return.
         engine.on_progress(move |ops| {
-            counter_hook.set(ops);
-            None
+            let prev = prev_hook.get();
+            let delta = if ops > prev {
+                ops - prev
+            } else if ops < prev {
+                // Returned from a callback frame to a parent/sibling with a lower
+                // `num_operations`; count the op that just triggered `on_progress`.
+                1
+            } else {
+                0
+            };
+            prev_hook.set(ops);
+            let total = counter_hook.get().saturating_add(delta);
+            counter_hook.set(total);
+            if total > max_ops {
+                Some(Dynamic::from(OpLimitAbort))
+            } else {
+                None
+            }
         });
 
         Ok(Self {
             engine,
             limits,
             ops_counter,
+            prev_ops,
         })
     }
 
@@ -168,6 +203,7 @@ impl ScriptHost {
         script: &CompiledScript,
     ) -> Result<EvalReport<T>, ScriptError> {
         self.ops_counter.set(0);
+        self.prev_ops.set(0);
         let mut working = scope.clone();
         let raw = self
             .engine
@@ -194,6 +230,7 @@ impl ScriptHost {
         args: impl FuncArgs,
     ) -> Result<EvalReport<T>, ScriptError> {
         self.ops_counter.set(0);
+        self.prev_ops.set(0);
         let mut working = scope.clone();
         let raw = self
             .engine
