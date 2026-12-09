@@ -23,6 +23,14 @@ const _: () = assert!(MAX_HULL_SPHERES_U8 as usize == MAX_HULL_SPHERES);
 /// Hard upper bound on hull depenetration & impulse solver iterations per tick.
 pub const MAX_DEPENETRATION_ITERS: u8 = 8;
 
+/// Default chassis half-extents (2.0 × 1.4 × 3.5 m) and corner sphere radius (0.30 m).
+const DEFAULT_HALF_EXTENTS: FxVec3 = FxVec3::new(
+    Fixed::ONE,
+    Fixed::from_bits(45_875),
+    Fixed::from_bits(114_688),
+);
+const DEFAULT_CORNER_RADIUS: Fixed = Fixed::from_bits(19_661);
+
 /// Conversion multiplier from `I16F16` radians to `u32` BAM (`round(2^32 / (2 * pi))`).
 const RAD_TO_BAM_SCALE: u64 = 683_565_276;
 
@@ -61,15 +69,7 @@ pub struct ChassisHull {
 
 impl Default for ChassisHull {
     fn default() -> Self {
-        // Default 2.0 × 1.4 × 3.5 m chassis with 0.30 m corner spheres (4 underbody + 4 roof).
-        Self::box_corners(
-            FxVec3::new(
-                Fixed::ONE,
-                Fixed::from_bits(45_875),
-                Fixed::from_bits(114_688),
-            ),
-            Fixed::from_bits(19_661),
-        )
+        Self::box_corners(DEFAULT_HALF_EXTENTS, DEFAULT_CORNER_RADIUS)
     }
 }
 
@@ -125,7 +125,7 @@ impl ChassisHull {
                 HullSphere::new(FxVec3::new(nx, hy, hz), r),
                 HullSphere::new(FxVec3::new(hx, hy, hz), r),
             ],
-            count: 8,
+            count: MAX_HULL_SPHERES_U8,
         }
     }
 
@@ -133,18 +133,6 @@ impl ChassisHull {
     #[inline]
     pub fn spheres(&self) -> &[HullSphere] {
         &self.spheres[..usize::from(self.count)]
-    }
-
-    /// Number of active hull spheres.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.count as usize
-    }
-
-    /// Returns `true` iff no hull spheres are configured.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
     }
 }
 
@@ -191,15 +179,10 @@ pub struct ChassisConfig {
 
 impl Default for ChassisConfig {
     fn default() -> Self {
-        let half_extents = FxVec3::new(
-            Fixed::ONE,
-            Fixed::from_bits(45_875),
-            Fixed::from_bits(114_688),
-        );
         let inv_mass = Fixed::ONE;
         Self {
             inv_mass,
-            inv_inertia_local: Self::box_inv_inertia(inv_mass, half_extents),
+            inv_inertia_local: Self::box_inv_inertia(inv_mass, DEFAULT_HALF_EXTENTS),
             gravity: Fixed::from_bits(524), // ~0.008 u/tick²
             linear_damping: UnitFixed::saturating_from_ratio(5, 1_000),
             angular_damping: UnitFixed::saturating_from_ratio(15, 1_000),
@@ -214,7 +197,7 @@ impl Default for ChassisConfig {
             max_depenetration_iters: 4,
             linear_sleep_speed: Fixed::from_bits(64),
             angular_sleep_speed: Fixed::from_bits(64),
-            hull: ChassisHull::box_corners(half_extents, Fixed::from_bits(19_661)),
+            hull: ChassisHull::default(),
         }
     }
 }
@@ -270,7 +253,7 @@ impl ChassisConfig {
     }
 }
 
-/// External per-tick force and torque accumulator applied to a chassis (e.g. from `PHYS-05` wheels).
+/// External per-tick force and torque applied to a chassis (e.g. from `PHYS-05` suspension/wheels).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ChassisWrench {
@@ -289,25 +272,6 @@ impl ChassisWrench {
     #[inline]
     pub const fn new(force: FxVec3, torque: FxVec3) -> Self {
         Self { force, torque }
-    }
-
-    /// Accumulate a world-space force acting through the center of mass.
-    #[inline]
-    pub fn add_force(&mut self, force: FxVec3) {
-        self.force = self.force.saturating_add(force);
-    }
-
-    /// Accumulate a pure world-space torque.
-    #[inline]
-    pub fn add_torque(&mut self, torque: FxVec3) {
-        self.torque = self.torque.saturating_add(torque);
-    }
-
-    /// Accumulate a world-space `force` applied at `world_offset` from the center of mass.
-    #[inline]
-    pub fn add_force_at_offset(&mut self, force: FxVec3, world_offset: FxVec3) {
-        self.force = self.force.saturating_add(force);
-        self.torque = self.torque.saturating_add(world_offset.cross(force));
     }
 }
 
@@ -475,71 +439,15 @@ impl ChassisState {
         (self.flags & FLAG_AT_REST) != 0
     }
 
-    /// Number of hull sphere contacts resolved on the most recent tick.
-    #[inline]
-    pub const fn contact_count(&self) -> u8 {
-        self.contact_count
-    }
-
-    /// Number of depenetration solver iterations executed on the most recent tick.
-    #[inline]
-    pub const fn depenetration_iters(&self) -> u8 {
-        self.depenetration_iters
-    }
-
-    /// Apply a world-space linear impulse directly to the center of mass.
-    #[inline]
-    pub fn apply_impulse(&mut self, config: &ChassisConfig, impulse: FxVec3) {
-        let im = config.effective_inv_mass();
-        if im.to_bits() == 0 {
-            return;
-        }
-        let vel = self
-            .velocity()
-            .saturating_add(impulse.saturating_mul_scalar(im));
-        self.set_velocity(clamp_vec_length(
-            vel,
-            config.max_linear_speed.max(Fixed::ZERO),
-        ));
-    }
-
-    /// Apply a world-space impulse at `world_offset` from the center of mass.
-    #[inline]
-    pub fn apply_impulse_at_offset(
-        &mut self,
-        config: &ChassisConfig,
-        impulse: FxVec3,
-        world_offset: FxVec3,
-    ) {
-        self.apply_impulse(config, impulse);
-        let torque_impulse = world_offset.cross(impulse);
-        let d_omega = apply_world_inv_inertia(
-            self.orientation(),
-            config.effective_inv_inertia(),
-            torque_impulse,
-        );
-        let omega = self.angular_velocity().saturating_add(d_omega);
-        self.set_angular_velocity(clamp_vec_length(
-            omega,
-            config.max_angular_speed.max(Fixed::ZERO),
-        ));
-    }
-
-    /// Multiply a world-space vector by `I_world^-1` using constant diagonal local inverse inertia.
-    #[inline]
-    pub const fn world_inv_inertia_mul(&self, config: &ChassisConfig, v_world: FxVec3) -> FxVec3 {
-        apply_world_inv_inertia(self.orientation(), config.effective_inv_inertia(), v_world)
-    }
-
     /// Deterministic integer kinetic energy proxy (`u64`, scaled `m*|v|² + w_local^T I w_local`).
     ///
     /// Monotonically tracks true mechanical kinetic energy (`2 * E_k`) with zero floats or `i128`.
     pub const fn kinetic_energy_scaled(&self, config: &ChassisConfig) -> u64 {
         let im = config.effective_inv_mass();
         let lin_e = if im.to_bits() > 0 {
-            let v_sq = self.velocity().length_sq_raw() >> 16; // Q16 squared length
-            let mass_q16 = ((Fixed::SCALE as u64) << 16) / (im.to_bits().cast_unsigned() as u64);
-            (v_sq >> 4).saturating_mul(mass_q16 >> 4)
+            let v_sq = self.velocity().length_sq_raw() >> Fixed::FRAC_BITS;
+            let mass_q16 = inertia_q16_nonzero(im);
+            v_sq.saturating_mul(mass_q16)
         } else {
             0
         };
@@ -604,26 +512,11 @@ pub const fn compute_gyroscopic_delta(
     inv_inertia_local: FxVec3,
     max_gyro_accel: Fixed,
 ) -> FxVec3 {
-    let cap = max_gyro_accel.max(Fixed::ZERO);
-    if cap.to_bits() == 0 {
+    let Some((_w_local, delta_local)) =
+        gyro_local_pair(rot, ang_vel, inv_inertia_local, max_gyro_accel)
+    else {
         return FxVec3::ZERO;
-    }
-    let ix = inv_inertia_local.x.to_bits() as i64;
-    let iy = inv_inertia_local.y.to_bits() as i64;
-    let iz = inv_inertia_local.z.to_bits() as i64;
-    if ix <= 0 || iy <= 0 || iz <= 0 {
-        return FxVec3::ZERO;
-    }
-    if ix == iy && iy == iz {
-        return FxVec3::ZERO;
-    }
-
-    let w_local = rot.conjugate().rotate_vec3(ang_vel);
-    let delta_local = compute_gyro_delta_local(w_local, ix, iy, iz, cap);
-    if delta_local.x.to_bits() == 0 && delta_local.y.to_bits() == 0 && delta_local.z.to_bits() == 0
-    {
-        return FxVec3::ZERO;
-    }
+    };
     rot.rotate_vec3(delta_local)
 }
 
@@ -739,16 +632,12 @@ pub fn step_chassis_with_origin(
                     broadphase
                         .sweep(Sphere::new(c_prev, sphere.radius), delta)
                         .map(|hit| {
+                            let proj = hit.normal.dot_fx(delta);
                             let pen = if hit.penetration > Fixed::ZERO {
-                                let into = dot_fx_unit(delta, hit.normal)
-                                    .saturating_neg()
-                                    .max(Fixed::ZERO);
-                                hit.penetration.saturating_add(into)
+                                hit.penetration.saturating_sub(proj).max(Fixed::ZERO)
                             } else {
                                 let rem_frac = UnitFixed::ONE.saturating_sub(hit.toi);
-                                let into = dot_fx_unit(delta, hit.normal)
-                                    .saturating_neg()
-                                    .max(Fixed::ZERO);
+                                let into = proj.saturating_neg().max(Fixed::ZERO);
                                 rem_frac.saturating_mul_fixed(into)
                             };
                             (hit, pen)
@@ -767,8 +656,11 @@ pub fn step_chassis_with_origin(
                         max_penetration = pen;
                     }
                     if contact_len < MAX_HULL_SPHERES {
+                        // Surface contact lever arm relative to CoM includes -radius * normal
+                        // so tangential friction velocity and rolling torque are exact.
+                        let contact_arm = r_curr.saturating_sub(hit.normal.scale(sphere.radius));
                         contacts[contact_len] = HullContact {
-                            lever_arm: r_curr,
+                            lever_arm: contact_arm,
                             normal: hit.normal,
                             penetration: pen,
                             surface: hit.surface,
@@ -788,19 +680,22 @@ pub fn step_chassis_with_origin(
                 total_contacts = iter_contacts;
             }
 
+            if inv_mass.to_bits() == 0 {
+                // Immovable body: report contact diagnostics without translating or applying impulses.
+                break;
+            }
+
             // 3a. Sequential contact impulses (normal restitution + Coulomb friction).
-            if inv_mass.to_bits() > 0 {
-                for contact in &contacts[..contact_len] {
-                    resolve_contact_impulse(
-                        contact,
-                        rot,
-                        inv_mass,
-                        inv_inertia,
-                        config,
-                        &mut vel,
-                        &mut ang_vel,
-                    );
-                }
+            for contact in &contacts[..contact_len] {
+                resolve_contact_impulse(
+                    contact,
+                    rot,
+                    inv_mass,
+                    inv_inertia,
+                    config,
+                    &mut vel,
+                    &mut ang_vel,
+                );
             }
 
             // 3b. Order-independent, bounded positional depenetration (zero velocity/energy kick).
@@ -837,7 +732,10 @@ pub fn step_chassis_with_origin(
     state.set_position(pos);
     state.set_velocity(vel);
     state.set_angular_velocity(ang_vel);
-    state.set_orientation(rot);
+    state.rot_x = rot.x().to_bits();
+    state.rot_y = rot.y().to_bits();
+    state.rot_z = rot.z().to_bits();
+    state.rot_w = rot.w().to_bits();
     state.contact_count = total_contacts;
     state.depenetration_iters = solver_iters;
     state.flags = 0;
@@ -882,7 +780,7 @@ fn resolve_contact_impulse(
 
     // Point velocity at contact: v_p = vel + ang_vel × r.
     let v_p = vel.saturating_add(ang_vel.cross(r));
-    let vn = dot_fx_unit(v_p, n);
+    let vn = n.dot_fx(v_p);
     if vn.to_bits() >= 0 {
         return;
     }
@@ -924,13 +822,13 @@ fn resolve_contact_impulse(
     }
 
     let v_p2 = vel.saturating_add(ang_vel.cross(r));
-    let vn2 = dot_fx_unit(v_p2, n);
+    let vn2 = n.dot_fx(v_p2);
     let v_tan = v_p2.saturating_sub(n.scale(vn2));
     let Some(t_hat) = v_tan.try_normalize() else {
         return;
     };
 
-    let vt = dot_fx_unit(v_p2, t_hat);
+    let vt = t_hat.dot_fx(v_p2);
     if vt.to_bits() <= 0 {
         return;
     }
@@ -981,7 +879,6 @@ const fn quad_inv_i_q16(comp: Fixed, inv_i: Fixed) -> i64 {
         return 0;
     }
     let c = comp.to_bits().unsigned_abs() as u64;
-    // c^2 >> 16 is Q16 squared magnitude; clamp before multiplying by inv_i (Q16).
     let c2_q16 = (c * c) >> Fixed::FRAC_BITS;
     let clamped = if c2_q16 > (1u64 << 31) {
         1u64 << 31
@@ -1043,34 +940,48 @@ fn compute_bounded_depenetration(
     clamp_vec_length(combined, max_step)
 }
 
+/// Shared local-space gyroscopic delta helper (returns `None` when gyro coupling is zero).
+const fn gyro_local_pair(
+    rot: FxQuat,
+    ang_vel: FxVec3,
+    inv_inertia: FxVec3,
+    max_gyro_accel: Fixed,
+) -> Option<(FxVec3, FxVec3)> {
+    let cap = max_gyro_accel.max(Fixed::ZERO);
+    let ix = inv_inertia.x.to_bits() as i64;
+    let iy = inv_inertia.y.to_bits() as i64;
+    let iz = inv_inertia.z.to_bits() as i64;
+    if cap.to_bits() == 0 || ix <= 0 || iy <= 0 || iz <= 0 || (ix == iy && iy == iz) {
+        return None;
+    }
+
+    let w_local = rot.conjugate().rotate_vec3(ang_vel);
+    let delta_local = compute_gyro_delta_local(w_local, ix, iy, iz, cap);
+    if delta_local.x.to_bits() == 0 && delta_local.y.to_bits() == 0 && delta_local.z.to_bits() == 0
+    {
+        return None;
+    }
+    Some((w_local, delta_local))
+}
+
 /// Apply bounded local-space gyroscopic coupling and enforce strictly non-increasing
-/// rotational kinetic energy (`E_rot_new <= E_rot_old`).
+/// rotational kinetic energy (`E_rot_new <= E_rot_old`) down to 1 LSB of `Fixed`.
 const fn apply_energy_bounded_gyro(
     rot: FxQuat,
     ang_vel: FxVec3,
     inv_inertia: FxVec3,
     max_gyro_accel: Fixed,
 ) -> (FxVec3, Fixed) {
-    let cap = max_gyro_accel.max(Fixed::ZERO);
-    let ix = inv_inertia.x.to_bits() as i64;
-    let iy = inv_inertia.y.to_bits() as i64;
-    let iz = inv_inertia.z.to_bits() as i64;
-    if cap.to_bits() == 0 || ix <= 0 || iy <= 0 || iz <= 0 || (ix == iy && iy == iz) {
+    let Some((w_local, delta_local)) = gyro_local_pair(rot, ang_vel, inv_inertia, max_gyro_accel)
+    else {
         return (ang_vel, Fixed::ZERO);
-    }
+    };
 
-    let w_local = rot.conjugate().rotate_vec3(ang_vel);
-    let delta_local = compute_gyro_delta_local(w_local, ix, iy, iz, cap);
     let delta_mag = delta_local.length();
-    if delta_mag.to_bits() == 0 {
-        return (ang_vel, Fixed::ZERO);
-    }
-
-    let e_old = rotational_energy_scaled(w_local, inv_inertia);
     let mut w_new = w_local.saturating_add(delta_local);
-    let e_new = rotational_energy_scaled(w_new, inv_inertia);
+    let (e_old, e_new) = rotational_energy_pair(w_local, w_new, inv_inertia);
 
-    if e_new > e_old && e_new > 0 {
+    if e_old > 0 && e_new > e_old {
         let mut eo = e_old;
         let mut en = e_new;
         while eo >= (1u64 << 32) || en >= (1u64 << 32) {
@@ -1080,7 +991,7 @@ const fn apply_energy_bounded_gyro(
         if en > 0 && eo < en {
             let ratio_q32 = (eo << 32) / en;
             let scale_q16 = isqrt_u64(ratio_q32) as u64;
-            w_new = scale_vec_toward_zero_q16(w_new, scale_q16);
+            w_new = scale_vec_toward_zero(w_new, scale_q16, Fixed::FRAC_BITS);
         }
     }
 
@@ -1131,6 +1042,40 @@ const fn compute_gyro_delta_local(
     clamp_vec_length(raw, cap)
 }
 
+/// Compare rotational kinetic energy of `(w_a, w_b)` in a common dynamically shifted `u64` scale
+/// so neither small angular velocities (down to 1 LSB) underflow nor large ones overflow.
+const fn rotational_energy_pair(w_a: FxVec3, w_b: FxVec3, inv_inertia: FxVec3) -> (u64, u64) {
+    let max_a = max_vec_abs(w_a);
+    let max_b = max_vec_abs(w_b);
+    let max_w = if max_a >= max_b { max_a } else { max_b };
+    if max_w == 0 {
+        return (0, 0);
+    }
+    let w_shift = shift_for_max_bits(max_w, 15);
+
+    let ix = inertia_q16_nonzero(inv_inertia.x);
+    let iy = inertia_q16_nonzero(inv_inertia.y);
+    let iz = inertia_q16_nonzero(inv_inertia.z);
+    let max_i = max_u64(ix, max_u64(iy, iz));
+    let i_shift = shift_for_max_bits(max_i, 30);
+
+    let ixs = ix >> i_shift;
+    let iys = iy >> i_shift;
+    let izs = iz >> i_shift;
+
+    let ea = eval_shifted_rot_energy(w_a, w_shift, ixs, iys, izs);
+    let eb = eval_shifted_rot_energy(w_b, w_shift, ixs, iys, izs);
+    (ea, eb)
+}
+
+#[inline]
+const fn eval_shifted_rot_energy(w: FxVec3, w_shift: u32, ix: u64, iy: u64, iz: u64) -> u64 {
+    let wx = (w.x.to_bits().unsigned_abs() as u64) >> w_shift;
+    let wy = (w.y.to_bits().unsigned_abs() as u64) >> w_shift;
+    let wz = (w.z.to_bits().unsigned_abs() as u64) >> w_shift;
+    (wx * wx) * ix + (wy * wy) * iy + (wz * wz) * iz
+}
+
 const fn rotational_energy_scaled(w_local: FxVec3, inv_inertia: FxVec3) -> u64 {
     axis_rot_energy(w_local.x, inv_inertia.x)
         .saturating_add(axis_rot_energy(w_local.y, inv_inertia.y))
@@ -1139,14 +1084,45 @@ const fn rotational_energy_scaled(w_local: FxVec3, inv_inertia: FxVec3) -> u64 {
 
 #[inline]
 const fn axis_rot_energy(w: Fixed, inv_i: Fixed) -> u64 {
-    let inv = inv_i.to_bits();
-    if inv <= 0 {
+    let inertia_q16 = inertia_q16_nonzero(inv_i);
+    if inertia_q16 == 0 {
         return 0;
     }
     let w_abs = w.to_bits().unsigned_abs() as u64;
     let w2_q16 = (w_abs * w_abs) >> Fixed::FRAC_BITS;
-    let inertia_q16 = ((Fixed::SCALE as u64) << 16) / (inv.cast_unsigned() as u64);
-    (w2_q16 >> 4).saturating_mul(inertia_q16 >> 4)
+    w2_q16.saturating_mul(inertia_q16)
+}
+
+#[inline]
+const fn inertia_q16_nonzero(inv_i: Fixed) -> u64 {
+    let inv = inv_i.to_bits();
+    if inv <= 0 {
+        return 0;
+    }
+    let q = ((Fixed::SCALE as u64) << Fixed::FRAC_BITS) / (inv.cast_unsigned() as u64);
+    if q == 0 { 1 } else { q }
+}
+
+#[inline]
+const fn max_vec_abs(v: FxVec3) -> u64 {
+    let ax = v.x.to_bits().unsigned_abs() as u64;
+    let ay = v.y.to_bits().unsigned_abs() as u64;
+    let az = v.z.to_bits().unsigned_abs() as u64;
+    max_u64(ax, max_u64(ay, az))
+}
+
+#[inline]
+const fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+#[inline]
+const fn shift_for_max_bits(val: u64, max_bits: u32) -> u32 {
+    if val == 0 {
+        return 0;
+    }
+    let bits = 64 - val.leading_zeros();
+    bits.saturating_sub(max_bits)
 }
 
 #[inline]
@@ -1155,47 +1131,27 @@ const fn is_orientation_inverted(rot: FxQuat) -> bool {
 }
 
 #[inline]
-const fn damp_fixed(v: Fixed, damping: UnitFixed) -> Fixed {
-    let d = damping.clamp(UnitFixed::ZERO, UnitFixed::ONE).to_bits() as i64;
-    let retain = ((UnitFixed::SCALE as i64) - d).cast_unsigned();
+const fn scale_fixed_toward_zero(v: Fixed, scale: u64, shift: u32) -> Fixed {
     let raw = v.to_bits() as i64;
-    let mag = (raw.unsigned_abs() * retain) >> UnitFixed::FRAC_BITS;
+    let mag = (raw.unsigned_abs() * scale) >> shift;
     let signed = if raw < 0 { -(mag as i64) } else { mag as i64 };
     Fixed::from_bits(saturate_i64_to_i32(signed))
+}
+
+#[inline]
+const fn scale_vec_toward_zero(v: FxVec3, scale: u64, shift: u32) -> FxVec3 {
+    FxVec3::new(
+        scale_fixed_toward_zero(v.x, scale, shift),
+        scale_fixed_toward_zero(v.y, scale, shift),
+        scale_fixed_toward_zero(v.z, scale, shift),
+    )
 }
 
 #[inline]
 const fn damp_vec3(v: FxVec3, damping: UnitFixed) -> FxVec3 {
-    FxVec3::new(
-        damp_fixed(v.x, damping),
-        damp_fixed(v.y, damping),
-        damp_fixed(v.z, damping),
-    )
-}
-
-#[inline]
-const fn scale_fixed_toward_zero_q16(v: Fixed, scale_q16: u64) -> Fixed {
-    let raw = v.to_bits() as i64;
-    let mag = (raw.unsigned_abs() * scale_q16) >> Fixed::FRAC_BITS;
-    let signed = if raw < 0 { -(mag as i64) } else { mag as i64 };
-    Fixed::from_bits(saturate_i64_to_i32(signed))
-}
-
-#[inline]
-const fn scale_vec_toward_zero_q16(v: FxVec3, scale_q16: u64) -> FxVec3 {
-    FxVec3::new(
-        scale_fixed_toward_zero_q16(v.x, scale_q16),
-        scale_fixed_toward_zero_q16(v.y, scale_q16),
-        scale_fixed_toward_zero_q16(v.z, scale_q16),
-    )
-}
-
-#[inline]
-const fn dot_fx_unit(v: FxVec3, u: UnitVec3) -> Fixed {
-    let px = ((v.x.to_bits() as i64) * (u.x().to_bits() as i64)) >> UnitFixed::FRAC_BITS;
-    let py = ((v.y.to_bits() as i64) * (u.y().to_bits() as i64)) >> UnitFixed::FRAC_BITS;
-    let pz = ((v.z.to_bits() as i64) * (u.z().to_bits() as i64)) >> UnitFixed::FRAC_BITS;
-    Fixed::from_bits(saturate_i64_to_i32(px + py + pz))
+    let d = damping.clamp(UnitFixed::ZERO, UnitFixed::ONE).to_bits() as i64;
+    let retain = ((UnitFixed::SCALE as i64) - d).cast_unsigned();
+    scale_vec_toward_zero(v, retain, UnitFixed::FRAC_BITS)
 }
 
 #[inline]

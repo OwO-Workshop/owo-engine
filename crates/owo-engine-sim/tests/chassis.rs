@@ -394,6 +394,130 @@ fn unit_integrate_orientation_handles_large_angular_velocity() {
     );
 }
 
+#[test]
+fn unit_single_sphere_contact_lever_arm_induces_rolling_friction_torque() {
+    let bvh = flat_floor_bvh(Fixed::ZERO, Fixed::from_int(32), SurfaceTag::Ground);
+    let bp = DualBroadphase::static_only(&bvh);
+    let cfg = ChassisConfig {
+        hull: ChassisHull::new(&[HullSphere::new(FxVec3::ZERO, Fixed::HALF)]),
+        inv_inertia_local: FxVec3::splat(Fixed::ONE),
+        linear_damping: UnitFixed::ZERO,
+        angular_damping: UnitFixed::ZERO,
+        ..Default::default()
+    };
+
+    // Centered single sphere sliding along +X while descending onto y = 0 floor.
+    let mut state = ChassisState::at(
+        WorldVec3::new(
+            WorldCoord::ZERO,
+            WorldCoord::from_fixed(fx(1, 2)),
+            WorldCoord::ZERO,
+        ),
+        FxQuat::IDENTITY,
+    );
+    state.set_velocity(FxVec3::new(fx(1, 4), fx(-1, 8), Fixed::ZERO));
+
+    let rep = step_chassis(&mut state, &cfg, &ChassisWrench::ZERO, &bp);
+    assert!(rep.contact_count > 0);
+    // Friction opposes +X at bottom of sphere (lever_arm = (0, -0.5, 0)), inducing negative Z spin
+    // (rolling forward along +X: r × J_t = (0, -0.5, 0) × (-Jt, 0, 0) = (0, 0, -0.5*Jt)).
+    assert!(
+        state.angular_velocity().z < Fixed::ZERO,
+        "surface lever arm must induce forward rolling torque (-Z), got {:?}",
+        state.angular_velocity()
+    );
+}
+
+#[test]
+fn unit_slow_angular_velocity_gyro_does_not_underflow_to_zero() {
+    let empty_bvh = StaticBvh::empty();
+    let bp = DualBroadphase::static_only(&empty_bvh);
+    let cfg = ChassisConfig {
+        gravity: Fixed::ZERO,
+        linear_damping: UnitFixed::ZERO,
+        angular_damping: UnitFixed::ZERO,
+        inv_inertia_local: FxVec3::new(fx(1, 1), fx(2, 5), fx(3, 2)),
+        ..Default::default()
+    };
+
+    // Sub-1/64 rad/tick angular velocity (1020 raw bits < 1024).
+    let mut state = ChassisState::at(WorldVec3::ZERO, FxQuat::IDENTITY);
+    state.set_angular_velocity(FxVec3::new(
+        Fixed::from_bits(1_020),
+        Fixed::from_bits(1_020),
+        Fixed::from_bits(1_020),
+    ));
+
+    step_chassis(&mut state, &cfg, &ChassisWrench::ZERO, &bp);
+    assert!(
+        state.angular_velocity().length() > Fixed::from_bits(1_000),
+        "slow angular velocity must not be wiped by gyro energy guard: {:?}",
+        state.angular_velocity()
+    );
+}
+
+#[test]
+fn unit_embedded_sphere_moving_outward_does_not_overshoot_depenetration() {
+    let bvh = flat_floor_bvh(Fixed::ZERO, Fixed::from_int(32), SurfaceTag::Ground);
+    let bp = DualBroadphase::static_only(&bvh);
+    let cfg = ChassisConfig {
+        gravity: Fixed::ZERO,
+        linear_damping: UnitFixed::ZERO,
+        angular_damping: UnitFixed::ZERO,
+        skin_width: Fixed::ZERO,
+        hull: ChassisHull::new(&[HullSphere::new(FxVec3::ZERO, Fixed::HALF)]),
+        ..Default::default()
+    };
+
+    // Sphere radius 0.50 starts at y = 0.30 (embedded by 0.20) and moves upward by +0.15 -> y = 0.45.
+    // Remaining penetration at y = 0.45 is only 0.05, so final y must be 0.50 (not 0.65).
+    let mut state = ChassisState::at(
+        WorldVec3::new(
+            WorldCoord::ZERO,
+            WorldCoord::from_fixed(fx(3, 10)),
+            WorldCoord::ZERO,
+        ),
+        FxQuat::IDENTITY,
+    );
+    state.set_velocity(FxVec3::new(Fixed::ZERO, fx(3, 20), Fixed::ZERO));
+
+    step_chassis(&mut state, &cfg, &ChassisWrench::ZERO, &bp);
+    let y = state.position().y.to_fixed_saturating();
+    assert!(
+        (y - Fixed::HALF).saturating_abs() <= Fixed::from_bits(32),
+        "embedded sphere moving outward overshot surface: expected ~0.50, got {y:?}"
+    );
+}
+
+#[test]
+fn unit_immovable_chassis_is_not_translated_by_depenetration() {
+    let bvh = flat_floor_bvh(Fixed::ZERO, Fixed::from_int(32), SurfaceTag::Ground);
+    let bp = DualBroadphase::static_only(&bvh);
+    let cfg = ChassisConfig {
+        inv_mass: Fixed::ZERO,
+        inv_inertia_local: FxVec3::ZERO,
+        ..Default::default()
+    };
+
+    let start = WorldVec3::new(
+        WorldCoord::ZERO,
+        WorldCoord::from_fixed(fx(2, 10)),
+        WorldCoord::ZERO,
+    );
+    let mut state = ChassisState::at(start, FxQuat::IDENTITY);
+    let rep = step_chassis(&mut state, &cfg, &ChassisWrench::ZERO, &bp);
+    assert!(
+        rep.contact_count > 0,
+        "immovable chassis still reports hull contact"
+    );
+    assert!(!rep.depenetrated, "immovable chassis must not depenetrate");
+    assert_eq!(
+        state.position(),
+        start,
+        "immovable chassis position must not change"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Tier 4 (Agent Fuzzing): Extreme velocities & wedged hull collisions
 // -----------------------------------------------------------------------------

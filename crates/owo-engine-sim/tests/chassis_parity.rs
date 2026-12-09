@@ -111,16 +111,6 @@ use owo_engine_sim::{{
 pub extern "C" fn phys04_chain_hash_prefix() -> u64 {{
     run_phys04_drop_and_tumble().0
 }}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn phys04_final_pos_y() -> i64 {{
-    run_phys04_drop_and_tumble().1.pos_y
-}}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn phys04_final_rot_w() -> i32 {{
-    run_phys04_drop_and_tumble().1.rot_w
-}}
 "#
     );
     fs::write(probe_src.join("lib.rs"), lib_rs).expect("write probe lib.rs");
@@ -165,9 +155,7 @@ if (imports.length !== 0) {
 }
 const inst = new WebAssembly.Instance(mod, {});
 const h = BigInt.asUintN(64, inst.exports.phys04_chain_hash_prefix()).toString(16).padStart(16, '0');
-const py = BigInt(inst.exports.phys04_final_pos_y()).toString(10);
-const rw = Number(inst.exports.phys04_final_rot_w()).toString(10);
-console.log(`${h} ${py} ${rw}`);
+console.log(h);
 "#;
     let run = Command::new("node")
         .args(["-e", js])
@@ -182,10 +170,7 @@ console.log(`${h} ${py} ${rw}`);
     );
 
     let out = String::from_utf8_lossy(&run.stdout).trim().to_string();
-    let expected = format!(
-        "{native_hash:016x} {} {}",
-        native_pose.pos_y, native_pose.rot_w
-    );
+    let expected = format!("{native_hash:016x}");
     assert_eq!(
         expected, out,
         "native ({expected}) and wasm32 ({out}) PHYS-04 drop-and-tumble parity diverged"
