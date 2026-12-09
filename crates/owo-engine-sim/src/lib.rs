@@ -14,6 +14,7 @@ mod camera;
 mod collision;
 mod driver;
 mod header;
+mod kcc;
 mod parity;
 mod pool;
 mod snapshot;
@@ -36,6 +37,11 @@ pub use collision::{
 };
 pub use driver::{SimDriver, SimError, TickReceipt};
 pub use header::{RngState, SimHeader};
+pub use kcc::{
+    DEFAULT_MAX_SLOPE_COS, DEFAULT_MIN_GRIP_TRACTION, InputSnapshot, KccConfig, KccState,
+    KccStepReport, MAX_SLIDE_ITERATIONS, SlideOutcome, is_walkable_normal, move_and_slide,
+    step_kcc, surface_traction,
+};
 pub use parity::{
     CORE_PARITY_DEFAULT_TICKS, CORE_PARITY_MAP_HASH, CORE_PARITY_SEED, CORE_PARITY_TICK_RATE_HZ,
     CoreParityInput, CoreParityWorld, record_core_parity_tape, verify_core_parity_tape,
