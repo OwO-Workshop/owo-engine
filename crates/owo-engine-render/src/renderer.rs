@@ -246,18 +246,13 @@ impl CoreRenderer {
         desc.backends = backend.wgpu_backends();
         let instance = wgpu::Instance::new(desc);
 
-        let adapter = if backend == HeadlessBackend::Fallback {
+        let try_primary = backend != HeadlessBackend::Fallback;
+        let allow_fallback = matches!(
+            backend,
+            HeadlessBackend::Auto | HeadlessBackend::Vulkan | HeadlessBackend::Fallback
+        );
+        let adapter = if try_primary {
             instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    compatible_surface: None,
-                    force_fallback_adapter: true,
-                    apply_limit_buckets: false,
-                })
-                .await
-                .map_err(|_| RenderError::NoAdapter)?
-        } else {
-            match instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: None,
@@ -265,21 +260,23 @@ impl CoreRenderer {
                     apply_limit_buckets: false,
                 })
                 .await
-            {
-                Ok(adapter) => adapter,
-                Err(_) if matches!(backend, HeadlessBackend::Auto | HeadlessBackend::Vulkan) => {
-                    instance
-                        .request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::LowPower,
-                            compatible_surface: None,
-                            force_fallback_adapter: true,
-                            apply_limit_buckets: false,
-                        })
-                        .await
-                        .map_err(|_| RenderError::NoAdapter)?
-                }
-                Err(_) => return Err(RenderError::NoAdapter),
-            }
+                .ok()
+        } else {
+            None
+        };
+
+        let adapter = match adapter {
+            Some(adapter) => adapter,
+            None if allow_fallback => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|_| RenderError::NoAdapter)?,
+            None => return Err(RenderError::NoAdapter),
         };
 
         let adapter_info = adapter.get_info();
@@ -1037,18 +1034,21 @@ impl CoreRenderer {
         frame: &SceneFrame<'_>,
     ) -> Result<OffscreenCapture, RenderError> {
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let outcome = self.render_offscreen(frame)?;
-        let rgba8 = match outcome {
-            FrameOutcome::Rendered(stats) => {
-                Some(self.readback_offscreen_rgba8(stats.width, stats.height)?)
-            }
-            FrameOutcome::SkippedIdle { .. } | FrameOutcome::SkippedZeroViewport => None,
-        };
+        let result = (|| -> Result<OffscreenCapture, RenderError> {
+            let outcome = self.render_offscreen(frame)?;
+            let rgba8 = match outcome {
+                FrameOutcome::Rendered(stats) => {
+                    Some(self.readback_offscreen_rgba8(stats.width, stats.height)?)
+                }
+                FrameOutcome::SkippedIdle { .. } | FrameOutcome::SkippedZeroViewport => None,
+            };
+            Ok(OffscreenCapture { outcome, rgba8 })
+        })();
         let validation_err = pollster::block_on(scope.pop());
         if let Some(err) = validation_err {
             return Err(RenderError::GpuValidation(err.to_string()));
         }
-        Ok(OffscreenCapture { outcome, rgba8 })
+        result
     }
 
     /// Capture an offscreen viewport frame (`compatible_surface: None`) into a validated [`RgbaImage`].

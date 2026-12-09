@@ -2,9 +2,9 @@
 //! (`expected | actual | diff heatmap`).
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::capture::{MAX_CAPTURE_DIM, RgbaImage};
+use crate::capture::{MAX_PNG_DIM, RgbaImage};
 use crate::error::RenderError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::renderer::{CoreRenderer, SceneFrame};
@@ -21,7 +21,7 @@ const SSIM_WINDOW: usize = 8;
 /// Summary metrics for an SSIM comparison between an expected and actual RGBA8 image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SsimReport {
-    /// Mean Structural Similarity Index across all 4 RGBA channels (`[0.0, 1.0]`).
+    /// Structural Similarity Index (`[0.0, 1.0]`): mean RGB SSIM, bounded above by alpha SSIM when alpha differs.
     pub ssim: f64,
     /// True when `ssim >= threshold`.
     pub passed: bool,
@@ -62,10 +62,11 @@ pub struct DiffBundlePaths {
 pub struct VisualRegressionOutcome {
     pub scene_id: String,
     pub report: SsimReport,
-    pub diff_bundle: DiffBundle,
+    /// Populated automatically when `report.passed == false` (call [`DiffBundle::generate`] directly if needed on pass).
+    pub diff_bundle: Option<DiffBundle>,
 }
 
-/// Visual regression runner enforcing `SSIM >= threshold` (default `0.995`) and emitting 3-up diff bundles.
+/// Visual regression runner enforcing `SSIM >= threshold` (default `0.995`) and emitting 3-up diff bundles on failure.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisualRegressionRunner {
     threshold: f64,
@@ -92,16 +93,19 @@ impl VisualRegressionRunner {
         self.threshold
     }
 
-    /// Compare `expected` against `actual` and build a 3-up diff bundle.
+    /// Compare `expected` against `actual`, generating a 3-up [`DiffBundle`] if SSIM falls below threshold.
     pub fn compare(
         &self,
         scene_id: &str,
         expected: &RgbaImage,
         actual: &RgbaImage,
     ) -> Result<VisualRegressionOutcome, RenderError> {
-        validate_scene_id(scene_id)?;
         let report = compute_ssim(expected, actual, self.threshold)?;
-        let diff_bundle = DiffBundle::generate(expected, actual)?;
+        let diff_bundle = if report.passed {
+            None
+        } else {
+            Some(DiffBundle::generate(expected, actual)?)
+        };
         Ok(VisualRegressionOutcome {
             scene_id: scene_id.to_owned(),
             report,
@@ -118,13 +122,12 @@ impl VisualRegressionRunner {
         frame: &SceneFrame<'_>,
         expected: &RgbaImage,
     ) -> Result<VisualRegressionOutcome, RenderError> {
-        validate_scene_id(scene_id)?;
         let captured = renderer.viewport_capture(frame)?;
         self.compare(scene_id, expected, &captured.image)
     }
 }
 
-/// Compute exact `O(W * H)` sliding `8x8` window SSIM across RGBA channels using summed-area tables.
+/// Compute exact `O(W * H)` sliding `8x8` window SSIM across RGB channels (plus alpha guard) using summed-area tables.
 pub fn compute_ssim(
     expected: &RgbaImage,
     actual: &RgbaImage,
@@ -145,6 +148,7 @@ pub fn compute_ssim(
 
     let mut max_channel_diff = 0u8;
     let mut differing_pixels = 0u64;
+    let mut alpha_differs = false;
     for (ep, ap) in exp_bytes
         .as_chunks::<4>()
         .0
@@ -155,6 +159,9 @@ pub fn compute_ssim(
         for c in 0..4 {
             px_max = px_max.max(ep[c].abs_diff(ap[c]));
         }
+        if ep[3] != ap[3] {
+            alpha_differs = true;
+        }
         if px_max > 0 {
             differing_pixels += 1;
             max_channel_diff = max_channel_diff.max(px_max);
@@ -164,11 +171,18 @@ pub fn compute_ssim(
     let ssim = if differing_pixels == 0 {
         1.0
     } else {
-        let mut channel_sum = 0.0f64;
-        for ch in 0..4 {
-            channel_sum += channel_ssim_sat(exp_bytes, act_bytes, width, height, ch);
+        // Average RGB only so an opaque alpha=255 channel cannot dilute RGB regressions.
+        let mut rgb_sum = 0.0f64;
+        for ch in 0..3 {
+            rgb_sum += channel_ssim_sat(exp_bytes, act_bytes, width, height, ch);
         }
-        (channel_sum * 0.25).clamp(0.0, 1.0)
+        let rgb_ssim = rgb_sum / 3.0;
+        let combined = if alpha_differs {
+            rgb_ssim.min(channel_ssim_sat(exp_bytes, act_bytes, width, height, 3))
+        } else {
+            rgb_ssim
+        };
+        combined.clamp(0.0, 1.0)
     };
 
     Ok(SsimReport {
@@ -199,13 +213,13 @@ impl DiffBundle {
             .ok_or(RenderError::InvalidCaptureDimensions {
                 width: w,
                 height: h,
-                max_dim: MAX_CAPTURE_DIM,
+                max_dim: MAX_PNG_DIM,
             })?;
-        if triptych_w > MAX_CAPTURE_DIM {
+        if triptych_w > MAX_PNG_DIM {
             return Err(RenderError::InvalidCaptureDimensions {
                 width: triptych_w,
                 height: h,
-                max_dim: MAX_CAPTURE_DIM,
+                max_dim: MAX_PNG_DIM,
             });
         }
 
@@ -251,16 +265,24 @@ impl DiffBundle {
     }
 
     /// Write `expected`, `actual`, `heatmap`, and 3-up `triptych` PNGs into `dir`.
+    ///
+    /// Fails closed on `..` path traversal, NUL bytes, unsafe `scene_id`, or symlinked targets.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_to_dir(&self, dir: &Path, scene_id: &str) -> Result<DiffBundlePaths, RenderError> {
         validate_scene_id(scene_id)?;
+        validate_output_dir(dir)?;
         std::fs::create_dir_all(dir)
             .map_err(|e| RenderError::IoError(format!("create_dir_all: {e}")))?;
+        reject_symlink(dir)?;
 
         let expected_png = dir.join(format!("{scene_id}-expected.png"));
         let actual_png = dir.join(format!("{scene_id}-actual.png"));
         let heatmap_png = dir.join(format!("{scene_id}-heatmap.png"));
         let triptych_png = dir.join(format!("{scene_id}-3up.png"));
+
+        for path in [&expected_png, &actual_png, &heatmap_png, &triptych_png] {
+            reject_symlink(path)?;
+        }
 
         std::fs::write(&expected_png, self.expected.encode_png()?)
             .map_err(|e| RenderError::IoError(format!("write expected PNG: {e}")))?;
@@ -289,6 +311,48 @@ fn validate_threshold(threshold: f64) -> Result<(), RenderError> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_output_dir(dir: &Path) -> Result<(), RenderError> {
+    let raw = dir.as_os_str();
+    if raw.is_empty() {
+        return Err(RenderError::IoError(
+            "output directory path is empty".into(),
+        ));
+    }
+    if raw.as_encoded_bytes().contains(&0) {
+        return Err(RenderError::IoError(
+            "output directory path contains NUL byte".into(),
+        ));
+    }
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(RenderError::IoError(
+                "output directory path must not contain '..' traversal".into(),
+            ));
+        }
+    }
+    let mut prefix = PathBuf::new();
+    for comp in dir.components() {
+        prefix.push(comp);
+        reject_symlink(&prefix)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reject_symlink(path: &Path) -> Result<(), RenderError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(RenderError::IoError(format!(
+            "refusing to write through symlink: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(RenderError::IoError(format!("symlink_metadata: {e}"))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn validate_scene_id(scene_id: &str) -> Result<(), RenderError> {
     if scene_id.is_empty()
         || scene_id.len() > 128

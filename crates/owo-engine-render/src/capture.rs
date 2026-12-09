@@ -7,8 +7,10 @@ use crate::renderer::FrameStats;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::renderer::{CoreRenderer, SceneFrame};
 
-/// Maximum supported width or height (in pixels) for offscreen viewport captures and PNG images.
+/// Maximum supported width or height (in pixels) for offscreen GPU viewport captures.
 pub const MAX_CAPTURE_DIM: u32 = 4096;
+/// Maximum supported width or height for RGBA8 PNG images (accommodates 3-up triptychs of 4K captures).
+pub const MAX_PNG_DIM: u32 = MAX_CAPTURE_DIM * 3;
 
 /// Preferred backend selection for headless `wgpu` initialization (`compatible_surface: None`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,7 +40,7 @@ impl HeadlessBackend {
     }
 }
 
-/// Validated tightly-packed RGBA8 image (`width * height * 4` bytes, `1..=MAX_CAPTURE_DIM`).
+/// Validated tightly-packed RGBA8 image (`width * height * 4` bytes, `1..=MAX_PNG_DIM`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaImage {
     width: u32,
@@ -49,11 +51,11 @@ pub struct RgbaImage {
 impl RgbaImage {
     /// Construct a validated RGBA8 image from a tightly packed pixel buffer.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, RenderError> {
-        if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+        if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
             return Err(RenderError::InvalidCaptureDimensions {
                 width,
                 height,
-                max_dim: MAX_CAPTURE_DIM,
+                max_dim: MAX_PNG_DIM,
             });
         }
         let expected = (width as usize)
@@ -62,7 +64,7 @@ impl RgbaImage {
             .ok_or(RenderError::InvalidCaptureDimensions {
                 width,
                 height,
-                max_dim: MAX_CAPTURE_DIM,
+                max_dim: MAX_PNG_DIM,
             })?;
         if rgba.len() != expected {
             return Err(RenderError::ImageBufferLengthMismatch {
@@ -79,23 +81,18 @@ impl RgbaImage {
 
     /// Create a solid-color RGBA8 image of `width x height`.
     pub fn solid(width: u32, height: u32, color: [u8; 4]) -> Result<Self, RenderError> {
-        if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+        if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
             return Err(RenderError::InvalidCaptureDimensions {
                 width,
                 height,
-                max_dim: MAX_CAPTURE_DIM,
+                max_dim: MAX_PNG_DIM,
             });
         }
-        let pixel_count = (width as usize) * (height as usize);
-        let mut rgba = Vec::with_capacity(pixel_count * 4);
-        for _ in 0..pixel_count {
-            rgba.extend_from_slice(&color);
-        }
-        Ok(Self {
+        Self::new(
             width,
             height,
-            rgba,
-        })
+            color.repeat((width as usize) * (height as usize)),
+        )
     }
 
     #[inline]
@@ -114,12 +111,6 @@ impl RgbaImage {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.rgba
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.rgba
     }
 
     /// Read the RGBA8 pixel at `(x, y)`, returning `None` if out of bounds.
@@ -154,7 +145,7 @@ impl RgbaImage {
         encode_rgba8_png(self.width, self.height, &self.rgba)
     }
 
-    /// Decode an RGBA8 PNG emitted by [`Self::encode_png`] (or compatible stored-DEFLATE PNG).
+    /// Decode an RGBA8 PNG emitted by [`Self::encode_png`].
     pub fn decode_png(bytes: &[u8]) -> Result<Self, RenderError> {
         decode_rgba8_png(bytes)
     }

@@ -1,8 +1,9 @@
 //! Minimal pure-Rust RGBA8 PNG encoder and decoder (stored DEFLATE + IEEE CRC32 + Adler-32).
 //!
-//! Zero external dependencies so `Cargo.lock` stays lean and deterministic across native and WASM.
+//! Zero external dependencies so `Cargo.lock` stays untouched across parallel worktrees.
+// shortcut: supports stored-DEFLATE filter-0 8-bit RGBA PNGs only; switch to `png` crate if compressed external baselines are needed.
 
-use crate::capture::{MAX_CAPTURE_DIM, RgbaImage};
+use crate::capture::{MAX_PNG_DIM, RgbaImage};
 use crate::error::RenderError;
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -11,11 +12,11 @@ const ADLER_MOD: u32 = 65_521;
 
 /// Encode tightly-packed RGBA8 pixels into a valid uncompressed (stored-DEFLATE) PNG byte stream.
 pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+    if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
         return Err(RenderError::InvalidCaptureDimensions {
             width,
             height,
-            max_dim: MAX_CAPTURE_DIM,
+            max_dim: MAX_PNG_DIM,
         });
     }
     let row_bytes = (width as usize)
@@ -68,13 +69,13 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>,
     ihdr[10] = 0; // deflate compression
     ihdr[11] = 0; // adaptive filter method
     ihdr[12] = 0; // non-interlaced
-    write_chunk(&mut out, *b"IHDR", &ihdr);
-    write_chunk(&mut out, *b"IDAT", &zlib);
-    write_chunk(&mut out, *b"IEND", &[]);
+    write_chunk(&mut out, *b"IHDR", &ihdr)?;
+    write_chunk(&mut out, *b"IDAT", &zlib)?;
+    write_chunk(&mut out, *b"IEND", &[])?;
     Ok(out)
 }
 
-/// Decode an 8-bit non-interlaced RGBA PNG stored with uncompressed DEFLATE blocks.
+/// Decode an 8-bit non-interlaced filter-0 RGBA PNG stored with uncompressed DEFLATE blocks.
 pub fn decode_rgba8_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
     if bytes.len() < PNG_SIGNATURE.len() || bytes[..8] != PNG_SIGNATURE {
         return Err(RenderError::PngCodec("invalid PNG signature".into()));
@@ -82,7 +83,11 @@ pub fn decode_rgba8_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
     let mut cursor = 8usize;
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut expected_raw = 0usize;
+    let mut max_idat = 0usize;
     let mut saw_ihdr = false;
+    let mut saw_idat = false;
+    let mut idat_closed = false;
     let mut saw_iend = false;
     let mut idat = Vec::new();
 
@@ -90,11 +95,12 @@ pub fn decode_rgba8_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
         if cursor + 12 > bytes.len() {
             return Err(RenderError::PngCodec("truncated PNG chunk header".into()));
         }
-        let len = u32::from_be_bytes(
-            bytes[cursor..cursor + 4]
-                .try_into()
-                .map_err(|_| RenderError::PngCodec("invalid chunk length".into()))?,
-        ) as usize;
+        let len = u32::from_be_bytes([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        ]) as usize;
         let chunk_type = &bytes[cursor + 4..cursor + 8];
         let data_start = cursor + 8;
         let data_end = data_start
@@ -106,13 +112,13 @@ pub fn decode_rgba8_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
         if crc_end > bytes.len() {
             return Err(RenderError::PngCodec("truncated PNG chunk body".into()));
         }
-        let expected_crc = u32::from_be_bytes(
-            bytes[data_end..crc_end]
-                .try_into()
-                .map_err(|_| RenderError::PngCodec("invalid chunk CRC".into()))?,
-        );
-        let computed_crc = crc32(&bytes[cursor + 4..data_end]);
-        if expected_crc != computed_crc {
+        let expected_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        if expected_crc != crc32(&bytes[cursor + 4..data_end]) {
             return Err(RenderError::PngCodec("PNG chunk CRC mismatch".into()));
         }
         let data = &bytes[data_start..data_end];
@@ -125,8 +131,7 @@ pub fn decode_rgba8_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
                 }
                 width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                 height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM
-                {
+                if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
                     return Err(RenderError::PngCodec(format!(
                         "unsupported PNG dimensions {width}x{height}"
                     )));
@@ -136,30 +141,54 @@ pub fn decode_rgba8_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
                         "only 8-bit non-interlaced RGBA PNGs are supported".into(),
                     ));
                 }
+                let row_bytes = (width as usize) * 4;
+                expected_raw = (row_bytes + 1) * (height as usize);
+                // Bound total IDAT bytes before allocating: stored DEFLATE overhead is <= 5 bytes/block + 6 bytes zlib.
+                max_idat = expected_raw + expected_raw.div_ceil(MAX_STORED_BLOCK) * 5 + 64;
                 saw_ihdr = true;
             }
             b"IDAT" => {
                 if !saw_ihdr {
                     return Err(RenderError::PngCodec("IDAT appeared before IHDR".into()));
                 }
+                if idat_closed {
+                    return Err(RenderError::PngCodec(
+                        "non-consecutive IDAT chunks are invalid".into(),
+                    ));
+                }
+                if idat.len().saturating_add(data.len()) > max_idat {
+                    return Err(RenderError::PngCodec(
+                        "IDAT payload exceeds expected stored image size".into(),
+                    ));
+                }
+                saw_idat = true;
                 idat.extend_from_slice(data);
             }
             b"IEND" => {
+                if !data.is_empty() {
+                    return Err(RenderError::PngCodec("IEND chunk must be empty".into()));
+                }
+                if cursor != bytes.len() {
+                    return Err(RenderError::PngCodec("trailing bytes after IEND".into()));
+                }
                 saw_iend = true;
                 break;
             }
-            _ => {}
+            _ => {
+                if saw_idat {
+                    idat_closed = true;
+                }
+            }
         }
     }
 
-    if !saw_ihdr || !saw_iend {
-        return Err(RenderError::PngCodec("missing IHDR or IEND chunk".into()));
+    if !saw_ihdr || !saw_idat || !saw_iend {
+        return Err(RenderError::PngCodec(
+            "missing required IHDR, IDAT, or IEND chunk".into(),
+        ));
     }
 
-    let raw = decode_zlib_stored(&idat)?;
-    let row_bytes = (width as usize) * 4;
-    let stride = row_bytes + 1;
-    let expected_raw = stride * (height as usize);
+    let raw = decode_zlib_stored(&idat, expected_raw)?;
     if raw.len() != expected_raw {
         return Err(RenderError::PngCodec(format!(
             "scanline length mismatch: expected {expected_raw}, got {}",
@@ -167,49 +196,29 @@ pub fn decode_rgba8_png(bytes: &[u8]) -> Result<RgbaImage, RenderError> {
         )));
     }
 
-    let mut pixels = vec![0u8; row_bytes * (height as usize)];
+    let row_bytes = (width as usize) * 4;
+    let stride = row_bytes + 1;
+    let mut pixels = Vec::with_capacity(row_bytes * (height as usize));
     for y in 0..height as usize {
         let filter = raw[y * stride];
-        let src = &raw[y * stride + 1..(y + 1) * stride];
-        let dst_start = y * row_bytes;
-        for x in 0..row_bytes {
-            let left = if x >= 4 { pixels[dst_start + x - 4] } else { 0 };
-            let up = if y > 0 {
-                pixels[dst_start - row_bytes + x]
-            } else {
-                0
-            };
-            let up_left = if y > 0 && x >= 4 {
-                pixels[dst_start - row_bytes + x - 4]
-            } else {
-                0
-            };
-            let val = match filter {
-                0 => src[x],
-                1 => src[x].wrapping_add(left),
-                2 => src[x].wrapping_add(up),
-                3 => src[x].wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
-                4 => src[x].wrapping_add(paeth_predictor(left, up, up_left)),
-                _ => {
-                    return Err(RenderError::PngCodec(format!(
-                        "unsupported PNG filter type {filter}"
-                    )));
-                }
-            };
-            pixels[dst_start + x] = val;
+        if filter != 0 {
+            return Err(RenderError::PngCodec(format!(
+                "unsupported PNG filter type {filter} (expected 0)"
+            )));
         }
+        pixels.extend_from_slice(&raw[y * stride + 1..(y + 1) * stride]);
     }
 
     RgbaImage::new(width, height, pixels)
 }
 
-fn decode_zlib_stored(zlib: &[u8]) -> Result<Vec<u8>, RenderError> {
+fn decode_zlib_stored(zlib: &[u8], max_out: usize) -> Result<Vec<u8>, RenderError> {
     if zlib.len() < 6 {
         return Err(RenderError::PngCodec("zlib stream too short".into()));
     }
     let cmf = zlib[0];
     let flg = zlib[1];
-    if (cmf & 0x0f) != 8 || ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
+    if (cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
         return Err(RenderError::PngCodec("invalid zlib header".into()));
     }
     if (flg & 0x20) != 0 {
@@ -220,7 +229,7 @@ fn decode_zlib_stored(zlib: &[u8]) -> Result<Vec<u8>, RenderError> {
 
     let payload_end = zlib.len() - 4;
     let mut pos = 2usize;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(max_out.min(payload_end));
     let mut saw_final = false;
 
     while pos < payload_end {
@@ -252,6 +261,11 @@ fn decode_zlib_stored(zlib: &[u8]) -> Result<Vec<u8>, RenderError> {
                 "DEFLATE stored block exceeds IDAT payload".into(),
             ));
         }
+        if out.len().saturating_add(usize::from(len)) > max_out {
+            return Err(RenderError::PngCodec(
+                "decoded PNG scanlines exceed IHDR dimensions".into(),
+            ));
+        }
         out.extend_from_slice(&zlib[pos..end]);
         pos = end;
         if is_final {
@@ -260,8 +274,10 @@ fn decode_zlib_stored(zlib: &[u8]) -> Result<Vec<u8>, RenderError> {
         }
     }
 
-    if !saw_final {
-        return Err(RenderError::PngCodec("missing final DEFLATE block".into()));
+    if !saw_final || pos != payload_end {
+        return Err(RenderError::PngCodec(
+            "missing final DEFLATE block or trailing bytes before Adler-32".into(),
+        ));
     }
     let expected_adler = u32::from_be_bytes([
         zlib[payload_end],
@@ -277,31 +293,16 @@ fn decode_zlib_stored(zlib: &[u8]) -> Result<Vec<u8>, RenderError> {
     Ok(out)
 }
 
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let ai = i32::from(a);
-    let bi = i32::from(b);
-    let ci = i32::from(c);
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
-}
-
-fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
-    let len = u32::try_from(data.len()).expect("PNG chunk length fits u32");
+fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result<(), RenderError> {
+    let len = u32::try_from(data.len())
+        .map_err(|_| RenderError::PngCodec("PNG chunk exceeds u32 length".into()))?;
     out.extend_from_slice(&len.to_be_bytes());
     let crc_start = out.len();
     out.extend_from_slice(&chunk_type);
     out.extend_from_slice(data);
     let crc = crc32(&out[crc_start..]);
     out.extend_from_slice(&crc.to_be_bytes());
+    Ok(())
 }
 
 fn crc32(bytes: &[u8]) -> u32 {

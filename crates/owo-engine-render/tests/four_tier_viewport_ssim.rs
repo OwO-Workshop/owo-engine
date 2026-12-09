@@ -203,6 +203,12 @@ fn tier1_png_roundtrip_and_three_up_diff_bundle() {
         .expect("triptych PNG encode must succeed");
     let decoded_triptych = decode_rgba8_png(&triptych_png).expect("triptych PNG decode");
     assert_eq!(decoded_triptych, bundle.triptych);
+
+    // Wide 1920px captures (> 1365 px) must produce a valid 5760px-wide 3-up triptych.
+    let wide = RgbaImage::solid(1920, 8, [40, 80, 120, 255]).expect("1920x8 image");
+    let wide_bundle = DiffBundle::generate(&wide, &wide).expect("1920px triptych must succeed");
+    assert_eq!(wide_bundle.triptych.width(), 5760);
+    assert_eq!(wide_bundle.triptych.height(), 8);
 }
 
 // ============================================================================
@@ -254,13 +260,48 @@ fn tier2_headless_viewport_capture_and_bundle_export() {
     let decoded = RgbaImage::decode_png(&png).expect("decode captured PNG");
     assert_eq!(decoded, capture.image);
 
-    // Verify runner writes a 3-up diff bundle cleanly to scratch storage.
+    // Verify runner compare/capture_and_compare and 3-up PNG bundle export on disk.
     let runner = VisualRegressionRunner::default();
-    let outcome = runner
-        .compare("tier2-cube-scene", &capture.image, &decoded)
-        .expect("visual regression compare");
-    assert!(outcome.report.passed);
-    assert!((outcome.report.ssim - 1.0).abs() < 1e-12);
+    let pass_outcome = runner
+        .capture_and_compare(&mut renderer, "tier2-cube-scene", &frame, &capture.image)
+        .expect("capture_and_compare must succeed");
+    assert!(pass_outcome.report.passed);
+    assert!(pass_outcome.diff_bundle.is_none());
+
+    // Perturb 1 pixel on a tiny region to verify failing bundle generation + disk write round-trip.
+    let mut perturbed = capture.image.clone();
+    for y in 0..40 {
+        for x in 0..40 {
+            assert!(perturbed.set_pixel(x, y, [255, 0, 255, 255]));
+        }
+    }
+    let fail_outcome = runner
+        .compare("tier2-cube-diff", &capture.image, &perturbed)
+        .expect("failing visual regression compare");
+    assert!(!fail_outcome.report.passed);
+    let diff_bundle = fail_outcome
+        .diff_bundle
+        .as_ref()
+        .expect("failing comparison must emit a 3-up DiffBundle");
+
+    let out_dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rndr04-bundle-test");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let paths = diff_bundle
+        .write_to_dir(&out_dir, "tier2-cube-diff")
+        .expect("write_to_dir must succeed");
+    for path in [
+        &paths.expected_png,
+        &paths.actual_png,
+        &paths.heatmap_png,
+        &paths.triptych_png,
+    ] {
+        assert!(path.is_file(), "expected PNG file at {}", path.display());
+    }
+    let triptych_bytes = std::fs::read(&paths.triptych_png).expect("read 3-up PNG");
+    let decoded_3up = decode_rgba8_png(&triptych_bytes).expect("decode written 3-up PNG");
+    assert_eq!(decoded_3up.width(), capture.image.width() * 3);
+    assert_eq!(decoded_3up.height(), capture.image.height());
+    let _ = std::fs::remove_dir_all(&out_dir);
 }
 
 // ============================================================================
@@ -395,7 +436,7 @@ fn tier4_fuzz_unusual_resolutions_empty_scenes_and_mismatched_refs() {
         ));
     }
 
-    // 5. Path-traversal scene IDs must be rejected before touching the filesystem.
+    // 5. Path-traversal scene IDs, traversal dirs, and trailing PNG bytes must be rejected.
     let bundle = DiffBundle::generate(&img_a, &img_a).expect("bundle");
     for bad_id in ["", "../escape", "a/b", "a\\b", "bad\0id", "."] {
         let err = bundle
@@ -406,4 +447,15 @@ fn tier4_fuzz_unusual_resolutions_empty_scenes_and_mismatched_refs() {
             "expected InvalidSceneId for {bad_id:?}, got {err:?}"
         );
     }
+    let traversal_err = bundle
+        .write_to_dir(std::path::Path::new("../escape-dir"), "valid-scene")
+        .expect_err("dir with '..' traversal must be rejected");
+    assert!(matches!(traversal_err, RenderError::IoError(_)));
+
+    let mut png_with_trailing = img_a.encode_png().expect("encode valid PNG");
+    png_with_trailing.push(0x00);
+    assert!(matches!(
+        decode_rgba8_png(&png_with_trailing),
+        Err(RenderError::PngCodec(_))
+    ));
 }

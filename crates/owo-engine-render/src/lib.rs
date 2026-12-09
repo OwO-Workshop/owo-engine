@@ -20,7 +20,9 @@ pub mod vertex;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use capture::viewport_capture;
-pub use capture::{HeadlessBackend, MAX_CAPTURE_DIM, RgbaImage, ViewportCaptureResult};
+pub use capture::{
+    HeadlessBackend, MAX_CAPTURE_DIM, MAX_PNG_DIM, RgbaImage, ViewportCaptureResult,
+};
 pub use clut::{ClutBitDepth, ClutTexture, MAX_CLUT_TEXTURE_DIM, VERTEX_FLAG_USE_CLUT};
 pub use error::RenderError;
 pub use mega_buffer::{
