@@ -9,10 +9,12 @@ use owo_engine_asset::{
 };
 use owo_engine_math::{Angle, Fixed};
 use owo_engine_sim::{SimDriver, SnapshotRing, VisualCameraMode, World};
+use sxs_sandbox::budget::{
+    MAX_FIXED_TICK_HZ, MAX_FRAME_DECODE_BUDGET_MS, MAX_LRU_CACHE_MB, MIN_FIXED_TICK_HZ,
+    MIN_FRAME_DECODE_BUDGET_MS, MIN_LRU_CACHE_MB,
+};
 use sxs_sandbox::{
-    BudgetError, GAME_TOML_SOURCE, MAX_FIXED_TICK_HZ, MAX_FRAME_DECODE_BUDGET_MS, MAX_LRU_CACHE_MB,
-    MIN_FIXED_TICK_HZ, MIN_FRAME_DECODE_BUDGET_MS, MIN_LRU_CACHE_MB, SxsInput, SxsWorld,
-    parse_and_validate_game_toml,
+    BudgetError, GAME_TOML_SOURCE, SxsInput, SxsWorld, parse_and_validate_game_toml,
 };
 
 fn replace_key(src: &str, key: &str, replacement_line: &str) -> String {
@@ -31,6 +33,33 @@ fn replace_key(src: &str, key: &str, replacement_line: &str) -> String {
         .collect();
     assert!(replaced, "key '{key}' not found in fixture");
     out.join("\n")
+}
+
+fn check_isolated_manifest(cargo_toml: &str) -> Result<(), &'static str> {
+    if !cargo_toml.lines().any(|line| line.trim() == "[workspace]") {
+        return Err("missing [workspace]");
+    }
+    if !cargo_toml.contains("../../crates/owo-engine-math")
+        || !cargo_toml.contains("../../crates/owo-engine-sim")
+        || !cargo_toml.contains("../../crates/owo-engine-asset")
+    {
+        return Err("missing ../../crates/owo-engine-* path deps");
+    }
+    if cargo_toml.contains("owo-engine-daemon") {
+        return Err("forbidden host-only owo-engine-daemon dependency");
+    }
+    Ok(())
+}
+
+fn input_for_tick(tick: u64) -> SxsInput {
+    let steer = i16::try_from((tick % 21) as i64 - 10).expect("small steer");
+    SxsInput {
+        throttle: 1000,
+        brake: if tick.is_multiple_of(15) { 400 } else { 0 },
+        steer,
+        handbrake: u8::from(tick.is_multiple_of(30)),
+        input_ref_yaw: Angle::from_degrees_int(i32::try_from(tick * 3).expect("deg")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -172,10 +201,56 @@ fn tier1_rejects_out_of_budget_art_and_memory_values() {
 }
 
 #[test]
-fn tier1_rejects_malformed_unknown_duplicate_and_float_entries() {
+fn tier1_rejects_malformed_syntax_duplicates_controls_and_floats() {
     // Float literal must be rejected (zero-float policy).
     let float_toml = replace_key(GAME_TOML_SOURCE, "max_hero_tris", "max_hero_tris = 1500.5");
     assert!(parse_and_validate_game_toml(&float_toml).is_err());
+
+    // Malformed integer syntax (leading zero, edge/double underscores).
+    for bad_int in ["060", "_60", "60_", "6__0", "-60"] {
+        let bad = replace_key(
+            GAME_TOML_SOURCE,
+            "fixed_tick_hz",
+            &format!("fixed_tick_hz = {bad_int}"),
+        );
+        assert!(
+            matches!(
+                parse_and_validate_game_toml(&bad),
+                Err(BudgetError::InvalidValue { .. })
+            ),
+            "expected rejection for `fixed_tick_hz = {bad_int}`"
+        );
+    }
+
+    // Duplicate section header must be rejected.
+    let dup_section = format!("{GAME_TOML_SOURCE}\n[game]\n");
+    assert!(matches!(
+        parse_and_validate_game_toml(&dup_section),
+        Err(BudgetError::DuplicateSection {
+            section: "game",
+            ..
+        })
+    ));
+
+    // NUL byte and control chars must be rejected.
+    let nul_toml = format!("{GAME_TOML_SOURCE}\0");
+    assert!(matches!(
+        parse_and_validate_game_toml(&nul_toml),
+        Err(BudgetError::Syntax { .. })
+    ));
+    let ctrl_title = replace_key(GAME_TOML_SOURCE, "title", "title = \"SxS\x07Sandbox\"");
+    assert!(matches!(
+        parse_and_validate_game_toml(&ctrl_title),
+        Err(BudgetError::Syntax { .. })
+    ));
+
+    // Trailing comma in TOML string array is accepted cleanly.
+    let trailing_comma = replace_key(
+        GAME_TOML_SOURCE,
+        "biomes",
+        "biomes = [\"red-rock-canyon\",]",
+    );
+    assert!(parse_and_validate_game_toml(&trailing_comma).is_ok());
 
     // Unknown key must be rejected fail-closed.
     let unknown_key = format!("{GAME_TOML_SOURCE}\nrogue_knob = 42\n");
@@ -223,20 +298,7 @@ fn tier2_workspace_manifest_is_isolated_and_host_daemon_free() {
     let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
         .expect("games/sxs-sandbox/Cargo.toml must be readable");
 
-    assert!(
-        cargo_toml.lines().any(|line| line.trim() == "[workspace]"),
-        "games/sxs-sandbox/Cargo.toml must declare [workspace]"
-    );
-    assert!(
-        cargo_toml.contains("../../crates/owo-engine-math")
-            && cargo_toml.contains("../../crates/owo-engine-sim")
-            && cargo_toml.contains("../../crates/owo-engine-asset"),
-        "games/sxs-sandbox must use path deps on ../../crates/owo-engine-*"
-    );
-    assert!(
-        !cargo_toml.contains("owo-engine-daemon"),
-        "games/sxs-sandbox must never depend on host-only owo-engine-daemon"
-    );
+    check_isolated_manifest(&cargo_toml).expect("live Cargo.toml must pass isolation guard");
     assert!(
         manifest_dir.join("Cargo.lock").is_file(),
         "games/sxs-sandbox must own its own Cargo.lock"
@@ -244,6 +306,17 @@ fn tier2_workspace_manifest_is_isolated_and_host_daemon_free() {
     assert!(
         manifest_dir.join("game.toml").is_file(),
         "games/sxs-sandbox/game.toml must exist on disk"
+    );
+
+    // Negative isolation checks: missing [workspace] and injected host-only daemon dep.
+    let no_ws = cargo_toml.replace("[workspace]", "# removed");
+    assert_eq!(check_isolated_manifest(&no_ws), Err("missing [workspace]"));
+    let with_daemon = format!(
+        "{cargo_toml}\nowo-engine-daemon = {{ path = \"../../crates/owo-engine-daemon\" }}\n"
+    );
+    assert_eq!(
+        check_isolated_manifest(&with_daemon),
+        Err("forbidden host-only owo-engine-daemon dependency")
     );
 }
 
@@ -257,16 +330,8 @@ fn drive_baseline_sequence() -> (u64, [u8; 32], [u8; 32]) {
     let mut driver = SimDriver::new(world, SxsInput::default()).expect("driver init");
 
     for tick in 1_u64..=120 {
-        let steer = i16::try_from((tick % 21) as i64 - 10).expect("small steer");
-        let input = SxsInput {
-            throttle: 1000,
-            brake: if tick % 15 == 0 { 400 } else { 0 },
-            steer,
-            handbrake: u8::from(tick % 30 == 0),
-            input_ref_yaw: Angle::from_degrees_int(i32::try_from(tick * 3).expect("deg")),
-        };
         driver
-            .set_input_for_tick(tick, input)
+            .set_input_for_tick(tick, input_for_tick(tick))
             .expect("input tick match");
         let receipt = driver.try_tick().expect("tick stamp-assert");
         assert_eq!(receipt.tick, tick);
@@ -298,21 +363,14 @@ fn tier3_sim_stub_determinism_rewind_and_camera_isolation() {
     ring.push(driver.snapshot()).expect("push tick 0");
 
     for tick in 1_u64..=120 {
-        driver.visual_camera_mut().mode = if tick % 2 == 0 {
+        driver.visual_camera_mut().mode = if tick.is_multiple_of(2) {
             VisualCameraMode::Orbit
         } else {
             VisualCameraMode::FreeFly
         };
         driver.visual_camera_mut().orbit_yaw =
             Angle::from_degrees_int(i32::try_from(tick * 17).expect("deg"));
-        let steer = i16::try_from((tick % 21) as i64 - 10).expect("small steer");
-        driver.set_input(SxsInput {
-            throttle: 1000,
-            brake: if tick % 15 == 0 { 400 } else { 0 },
-            steer,
-            handbrake: u8::from(tick % 30 == 0),
-            input_ref_yaw: Angle::from_degrees_int(i32::try_from(tick * 3).expect("deg")),
-        });
+        driver.set_input(input_for_tick(tick));
         driver.tick();
         if tick == 60 {
             ring.push(driver.snapshot()).expect("push tick 60");
@@ -325,14 +383,7 @@ fn tier3_sim_stub_determinism_rewind_and_camera_isolation() {
     let restored = driver.rewind_from_ring(&mut ring, 60).expect("rewind");
     assert_eq!(restored, 60);
     for tick in 61_u64..=120 {
-        let steer = i16::try_from((tick % 21) as i64 - 10).expect("small steer");
-        driver.set_input(SxsInput {
-            throttle: 1000,
-            brake: if tick % 15 == 0 { 400 } else { 0 },
-            steer,
-            handbrake: u8::from(tick % 30 == 0),
-            input_ref_yaw: Angle::from_degrees_int(i32::try_from(tick * 3).expect("deg")),
-        });
+        driver.set_input(input_for_tick(tick));
         driver.tick();
     }
     assert_eq!(driver.state_hash(), state_a);
@@ -360,7 +411,7 @@ fn tier4_fuzz_adversarial_game_toml_mutations_never_panic_and_reject_invalid() {
         ("max_texture_dim", u64::from(DEFAULT_MAX_TEXTURE_DIM)),
         (
             "max_local_coord",
-            u64::try_from(DEFAULT_MAX_LOCAL_COORD).expect("pos"),
+            u64::from(DEFAULT_MAX_LOCAL_COORD.unsigned_abs()),
         ),
         ("max_core_pack_bytes", DEFAULT_MAX_CORE_PACK_BYTES),
         (

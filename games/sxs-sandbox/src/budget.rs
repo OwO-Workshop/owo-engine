@@ -9,9 +9,9 @@ use owo_engine_asset::{
     DEFAULT_MAX_TEXTURE_DIM, TextureFilter,
 };
 
-/// Minimum allowed deterministic fixed tick rate (Hz).
-pub const MIN_FIXED_TICK_HZ: u16 = 30;
-/// Maximum allowed deterministic fixed tick rate (Hz).
+/// Minimum allowed deterministic fixed tick rate in Hz (`engine.schema.json`: `15..=240`).
+pub const MIN_FIXED_TICK_HZ: u16 = 15;
+/// Maximum allowed deterministic fixed tick rate in Hz (`engine.schema.json`: `15..=240`).
 pub const MAX_FIXED_TICK_HZ: u16 = 240;
 /// Minimum progressive `chunk_<blake3>.lpak` LRU cache ceiling in MiB (`engine.schema.json`).
 pub const MIN_LRU_CACHE_MB: u32 = 16;
@@ -89,14 +89,18 @@ pub enum BudgetError {
         line: usize,
         section: String,
     },
+    DuplicateSection {
+        line: usize,
+        section: &'static str,
+    },
     UnknownKey {
         line: usize,
-        section: String,
+        section: &'static str,
         key: String,
     },
     DuplicateKey {
         line: usize,
-        section: String,
+        section: &'static str,
         key: String,
     },
     MissingKey {
@@ -119,6 +123,9 @@ impl fmt::Display for BudgetError {
             Self::Syntax { line, detail } => write!(f, "game.toml:{line}: syntax error: {detail}"),
             Self::UnknownSection { line, section } => {
                 write!(f, "game.toml:{line}: unknown section [{section}]")
+            }
+            Self::DuplicateSection { line, section } => {
+                write!(f, "game.toml:{line}: duplicate section [{section}]")
             }
             Self::UnknownKey { line, section, key } => {
                 write!(f, "game.toml:{line}: unknown key '{key}' in [{section}]")
@@ -143,9 +150,9 @@ impl core::error::Error for BudgetError {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
-    Game,
-    BudgetsArt,
-    BudgetsMemory,
+    Game = 0,
+    BudgetsArt = 1,
+    BudgetsMemory = 2,
 }
 
 impl Section {
@@ -155,6 +162,10 @@ impl Section {
             Self::BudgetsArt => "budgets.art",
             Self::BudgetsMemory => "budgets.memory",
         }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -191,7 +202,7 @@ fn set_once<T>(
     if slot.is_some() {
         return Err(BudgetError::DuplicateKey {
             line,
-            section: section.name().to_owned(),
+            section: section.name(),
             key: key.to_owned(),
         });
     }
@@ -201,6 +212,26 @@ fn set_once<T>(
 
 fn require<T>(slot: Option<T>, section: &'static str, key: &'static str) -> Result<T, BudgetError> {
     slot.ok_or(BudgetError::MissingKey { section, key })
+}
+
+fn require_in_range<T: TryFrom<u64>>(
+    slot: Option<u64>,
+    section: &'static str,
+    field: &'static str,
+    min: u64,
+    max: u64,
+) -> Result<T, BudgetError> {
+    let val = require(slot, section, field)?;
+    if val < min || val > max {
+        return Err(BudgetError::OutOfBudget {
+            field,
+            detail: format!("{val} is outside allowed range {min}..={max}"),
+        });
+    }
+    T::try_from(val).map_err(|_| BudgetError::OutOfBudget {
+        field,
+        detail: format!("{val} does not fit target integer width"),
+    })
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -236,6 +267,12 @@ fn parse_string(raw: &str, line: usize) -> Result<String, BudgetError> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
+        if ch.is_control() && ch != '\t' {
+            return Err(BudgetError::Syntax {
+                line,
+                detail: "control characters are forbidden inside strings".to_owned(),
+            });
+        }
         if ch == '\\' {
             match chars.next() {
                 Some('"') => out.push('"'),
@@ -279,14 +316,25 @@ fn parse_u64(raw: &str, line: usize, field: &'static str) -> Result<u64, BudgetE
             detail: format!("floating-point literals are forbidden (`{trimmed}`)"),
         });
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+    let bytes = trimmed.as_bytes();
+    if !bytes.iter().all(|b| b.is_ascii_digit() || *b == b'_')
+        || bytes[0] == b'_'
+        || bytes[bytes.len() - 1] == b'_'
+        || bytes.windows(2).any(|w| w == b"__")
+        || (bytes.len() > 1 && bytes[0] == b'0')
+    {
         return Err(BudgetError::InvalidValue {
             field,
-            detail: format!("expected unsigned integer, got `{trimmed}`"),
+            detail: format!("expected canonical unsigned integer, got `{trimmed}`"),
         });
     }
-    let clean: String = trimmed.chars().filter(|&c| c != '_').collect();
-    clean.parse::<u64>().map_err(|_| BudgetError::InvalidValue {
+    let parsed = if bytes.contains(&b'_') {
+        let clean: String = trimmed.chars().filter(|&c| c != '_').collect();
+        clean.parse::<u64>()
+    } else {
+        trimmed.parse::<u64>()
+    };
+    parsed.map_err(|_| BudgetError::InvalidValue {
         field,
         detail: format!("integer overflow or invalid literal `{trimmed}`"),
     })
@@ -315,16 +363,37 @@ fn parse_string_array(raw: &str, line: usize) -> Result<Vec<String>, BudgetError
     if inner.is_empty() {
         return Ok(Vec::new());
     }
+
     let mut items = Vec::new();
-    for part in inner.split(',') {
-        let piece = part.trim();
-        if piece.is_empty() {
-            return Err(BudgetError::Syntax {
-                line,
-                detail: "empty element in string array".to_owned(),
-            });
+    let mut start = 0_usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            let piece = inner[start..idx].trim();
+            if piece.is_empty() {
+                return Err(BudgetError::Syntax {
+                    line,
+                    detail: "empty element in string array".to_owned(),
+                });
+            }
+            items.push(parse_string(piece, line)?);
+            start = idx + 1;
         }
-        items.push(parse_string(piece, line)?);
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(parse_string(tail, line)?);
     }
     Ok(items)
 }
@@ -337,20 +406,18 @@ fn is_valid_slug(s: &str) -> bool {
         && !s.ends_with('-')
 }
 
-fn check_range_u64(field: &'static str, val: u64, min: u64, max: u64) -> Result<u64, BudgetError> {
-    if val < min || val > max {
-        return Err(BudgetError::OutOfBudget {
-            field,
-            detail: format!("{val} is outside allowed range {min}..={max}"),
-        });
-    }
-    Ok(val)
-}
-
 /// Parse and validate a `game.toml` manifest against the engine PS1/N64 art and LRU budgets.
 pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetError> {
+    if input.bytes().any(|b| b == 0) {
+        return Err(BudgetError::Syntax {
+            line: 1,
+            detail: "NUL byte forbidden in game.toml".to_owned(),
+        });
+    }
+
     let mut raw = RawConfig::default();
     let mut current: Option<Section> = None;
+    let mut seen_sections = [false; 3];
 
     for (idx, line_raw) in input.lines().enumerate() {
         let line_no = idx + 1;
@@ -366,7 +433,7 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
                 });
             }
             let name = line[1..line.len() - 1].trim();
-            current = Some(match name {
+            let sec = match name {
                 "game" => Section::Game,
                 "budgets.art" => Section::BudgetsArt,
                 "budgets.memory" => Section::BudgetsMemory,
@@ -376,7 +443,15 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
                         section: name.to_owned(),
                     });
                 }
-            });
+            };
+            if seen_sections[sec.index()] {
+                return Err(BudgetError::DuplicateSection {
+                    line: line_no,
+                    section: sec.name(),
+                });
+            }
+            seen_sections[sec.index()] = true;
+            current = Some(sec);
             continue;
         }
 
@@ -418,64 +493,10 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
                     key,
                 )?;
             }
-            (Section::Game, "fixed_tick_hz") => {
-                set_once(
-                    &mut raw.fixed_tick_hz,
-                    parse_u64(v_raw, line_no, "fixed_tick_hz")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
             (Section::Game, "biomes") => {
                 set_once(
                     &mut raw.biomes,
                     parse_string_array(v_raw, line_no)?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsArt, "max_hero_tris") => {
-                set_once(
-                    &mut raw.max_hero_tris,
-                    parse_u64(v_raw, line_no, "max_hero_tris")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsArt, "max_prop_tris") => {
-                set_once(
-                    &mut raw.max_prop_tris,
-                    parse_u64(v_raw, line_no, "max_prop_tris")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsArt, "max_scene_tris") => {
-                set_once(
-                    &mut raw.max_scene_tris,
-                    parse_u64(v_raw, line_no, "max_scene_tris")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsArt, "max_texture_dim") => {
-                set_once(
-                    &mut raw.max_texture_dim,
-                    parse_u64(v_raw, line_no, "max_texture_dim")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsArt, "clut_bits") => {
-                set_once(
-                    &mut raw.clut_bits,
-                    parse_u64(v_raw, line_no, "clut_bits")?,
                     line_no,
                     section,
                     key,
@@ -499,57 +520,52 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
                     key,
                 )?;
             }
-            (Section::BudgetsArt, "max_local_coord") => {
-                set_once(
-                    &mut raw.max_local_coord,
-                    parse_u64(v_raw, line_no, "max_local_coord")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsMemory, "max_core_pack_bytes") => {
-                set_once(
-                    &mut raw.max_core_pack_bytes,
-                    parse_u64(v_raw, line_no, "max_core_pack_bytes")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsMemory, "max_chunk_vram_bytes") => {
-                set_once(
-                    &mut raw.max_chunk_vram_bytes,
-                    parse_u64(v_raw, line_no, "max_chunk_vram_bytes")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsMemory, "lru_cache_mb") => {
-                set_once(
-                    &mut raw.lru_cache_mb,
-                    parse_u64(v_raw, line_no, "lru_cache_mb")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
-            (Section::BudgetsMemory, "frame_decode_budget_ms") => {
-                set_once(
-                    &mut raw.frame_decode_budget_ms,
-                    parse_u64(v_raw, line_no, "frame_decode_budget_ms")?,
-                    line_no,
-                    section,
-                    key,
-                )?;
-            }
             _ => {
-                return Err(BudgetError::UnknownKey {
-                    line: line_no,
-                    section: section.name().to_owned(),
-                    key: key.to_owned(),
-                });
+                let (slot, field): (&mut Option<u64>, &'static str) = match (section, key) {
+                    (Section::Game, "fixed_tick_hz") => (&mut raw.fixed_tick_hz, "fixed_tick_hz"),
+                    (Section::BudgetsArt, "max_hero_tris") => {
+                        (&mut raw.max_hero_tris, "max_hero_tris")
+                    }
+                    (Section::BudgetsArt, "max_prop_tris") => {
+                        (&mut raw.max_prop_tris, "max_prop_tris")
+                    }
+                    (Section::BudgetsArt, "max_scene_tris") => {
+                        (&mut raw.max_scene_tris, "max_scene_tris")
+                    }
+                    (Section::BudgetsArt, "max_texture_dim") => {
+                        (&mut raw.max_texture_dim, "max_texture_dim")
+                    }
+                    (Section::BudgetsArt, "clut_bits") => (&mut raw.clut_bits, "clut_bits"),
+                    (Section::BudgetsArt, "max_local_coord") => {
+                        (&mut raw.max_local_coord, "max_local_coord")
+                    }
+                    (Section::BudgetsMemory, "max_core_pack_bytes") => {
+                        (&mut raw.max_core_pack_bytes, "max_core_pack_bytes")
+                    }
+                    (Section::BudgetsMemory, "max_chunk_vram_bytes") => {
+                        (&mut raw.max_chunk_vram_bytes, "max_chunk_vram_bytes")
+                    }
+                    (Section::BudgetsMemory, "lru_cache_mb") => {
+                        (&mut raw.lru_cache_mb, "lru_cache_mb")
+                    }
+                    (Section::BudgetsMemory, "frame_decode_budget_ms") => {
+                        (&mut raw.frame_decode_budget_ms, "frame_decode_budget_ms")
+                    }
+                    _ => {
+                        return Err(BudgetError::UnknownKey {
+                            line: line_no,
+                            section: section.name(),
+                            key: key.to_owned(),
+                        });
+                    }
+                };
+                set_once(
+                    slot,
+                    parse_u64(v_raw, line_no, field)?,
+                    line_no,
+                    section,
+                    key,
+                )?;
             }
         }
     }
@@ -575,16 +591,13 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
             detail: "version must not be empty".to_owned(),
         });
     }
-    let fixed_tick_hz_u64 = check_range_u64(
+    let fixed_tick_hz: u16 = require_in_range(
+        raw.fixed_tick_hz,
+        "game",
         "fixed_tick_hz",
-        require(raw.fixed_tick_hz, "game", "fixed_tick_hz")?,
         u64::from(MIN_FIXED_TICK_HZ),
         u64::from(MAX_FIXED_TICK_HZ),
     )?;
-    let fixed_tick_hz = u16::try_from(fixed_tick_hz_u64).map_err(|_| BudgetError::OutOfBudget {
-        field: "fixed_tick_hz",
-        detail: "exceeds u16".to_owned(),
-    })?;
 
     let biomes = require(raw.biomes, "game", "biomes")?;
     if biomes.is_empty() {
@@ -609,38 +622,27 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
         }
     }
 
-    let max_hero_tris = u32::try_from(check_range_u64(
+    let max_hero_tris: u32 = require_in_range(
+        raw.max_hero_tris,
+        "budgets.art",
         "max_hero_tris",
-        require(raw.max_hero_tris, "budgets.art", "max_hero_tris")?,
         1,
         u64::from(DEFAULT_MAX_HERO_TRIS),
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "max_hero_tris",
-        detail: "exceeds u32".to_owned(),
-    })?;
-
-    let max_prop_tris = u32::try_from(check_range_u64(
+    )?;
+    let max_prop_tris: u32 = require_in_range(
+        raw.max_prop_tris,
+        "budgets.art",
         "max_prop_tris",
-        require(raw.max_prop_tris, "budgets.art", "max_prop_tris")?,
         1,
         u64::from(DEFAULT_MAX_PROP_TRIS),
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "max_prop_tris",
-        detail: "exceeds u32".to_owned(),
-    })?;
-
-    let max_scene_tris = u32::try_from(check_range_u64(
+    )?;
+    let max_scene_tris: u32 = require_in_range(
+        raw.max_scene_tris,
+        "budgets.art",
         "max_scene_tris",
-        require(raw.max_scene_tris, "budgets.art", "max_scene_tris")?,
         1,
         u64::from(DEFAULT_MAX_SCENE_TRIS),
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "max_scene_tris",
-        detail: "exceeds u32".to_owned(),
-    })?;
+    )?;
 
     if max_prop_tris > max_hero_tris {
         return Err(BudgetError::OutOfBudget {
@@ -659,16 +661,13 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
         });
     }
 
-    let max_texture_dim = u16::try_from(check_range_u64(
+    let max_texture_dim: u16 = require_in_range(
+        raw.max_texture_dim,
+        "budgets.art",
         "max_texture_dim",
-        require(raw.max_texture_dim, "budgets.art", "max_texture_dim")?,
         1,
         u64::from(DEFAULT_MAX_TEXTURE_DIM),
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "max_texture_dim",
-        detail: "exceeds u16".to_owned(),
-    })?;
+    )?;
     if !max_texture_dim.is_power_of_two() {
         return Err(BudgetError::OutOfBudget {
             field: "max_texture_dim",
@@ -676,8 +675,7 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
         });
     }
 
-    let clut_bits_u64 = require(raw.clut_bits, "budgets.art", "clut_bits")?;
-    let clut_bits = match clut_bits_u64 {
+    let clut_bits = match require(raw.clut_bits, "budgets.art", "clut_bits")? {
         4 => 4_u8,
         8 => 8_u8,
         other => {
@@ -715,69 +713,41 @@ pub fn parse_and_validate_game_toml(input: &str) -> Result<GameConfig, BudgetErr
         });
     }
 
-    let max_local_coord_ceiling = u64::try_from(DEFAULT_MAX_LOCAL_COORD).unwrap_or(16_384);
-    let max_local_coord = i32::try_from(check_range_u64(
+    let max_local_coord: i32 = require_in_range(
+        raw.max_local_coord,
+        "budgets.art",
         "max_local_coord",
-        require(raw.max_local_coord, "budgets.art", "max_local_coord")?,
         1,
-        max_local_coord_ceiling,
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "max_local_coord",
-        detail: "exceeds i32".to_owned(),
-    })?;
-
-    let max_core_pack_bytes = check_range_u64(
+        u64::from(DEFAULT_MAX_LOCAL_COORD.unsigned_abs()),
+    )?;
+    let max_core_pack_bytes: u64 = require_in_range(
+        raw.max_core_pack_bytes,
+        "budgets.memory",
         "max_core_pack_bytes",
-        require(
-            raw.max_core_pack_bytes,
-            "budgets.memory",
-            "max_core_pack_bytes",
-        )?,
         1,
         DEFAULT_MAX_CORE_PACK_BYTES,
     )?;
-
-    let max_chunk_vram_bytes = u32::try_from(check_range_u64(
+    let max_chunk_vram_bytes: u32 = require_in_range(
+        raw.max_chunk_vram_bytes,
+        "budgets.memory",
         "max_chunk_vram_bytes",
-        require(
-            raw.max_chunk_vram_bytes,
-            "budgets.memory",
-            "max_chunk_vram_bytes",
-        )?,
         1,
         u64::from(DEFAULT_MAX_CHUNK_VRAM_BYTES),
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "max_chunk_vram_bytes",
-        detail: "exceeds u32".to_owned(),
-    })?;
-
-    let lru_cache_mb = u32::try_from(check_range_u64(
+    )?;
+    let lru_cache_mb: u32 = require_in_range(
+        raw.lru_cache_mb,
+        "budgets.memory",
         "lru_cache_mb",
-        require(raw.lru_cache_mb, "budgets.memory", "lru_cache_mb")?,
         u64::from(MIN_LRU_CACHE_MB),
         u64::from(MAX_LRU_CACHE_MB),
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "lru_cache_mb",
-        detail: "exceeds u32".to_owned(),
-    })?;
-
-    let frame_decode_budget_ms = u16::try_from(check_range_u64(
+    )?;
+    let frame_decode_budget_ms: u16 = require_in_range(
+        raw.frame_decode_budget_ms,
+        "budgets.memory",
         "frame_decode_budget_ms",
-        require(
-            raw.frame_decode_budget_ms,
-            "budgets.memory",
-            "frame_decode_budget_ms",
-        )?,
         u64::from(MIN_FRAME_DECODE_BUDGET_MS),
         u64::from(MAX_FRAME_DECODE_BUDGET_MS),
-    )?)
-    .map_err(|_| BudgetError::OutOfBudget {
-        field: "frame_decode_budget_ms",
-        detail: "exceeds u16".to_owned(),
-    })?;
+    )?;
 
     Ok(GameConfig {
         game: GameMetadata {
