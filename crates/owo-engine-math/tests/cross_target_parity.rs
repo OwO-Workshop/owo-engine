@@ -229,32 +229,65 @@ fn zero_libm_symbols_in_compiled_rlib() {
     let rlib = target_dir.join("release").join("libowo_engine_math.rlib");
     assert!(rlib.exists(), "missing rlib at {}", rlib.display());
 
-    let nm = Command::new("nm")
-        .args(["-u"])
+    // Extract `.o` members before running `nm -u`: GNU binutils `nm` on Linux exits non-zero
+    // when invoked directly on `.rlib` archives containing non-ELF `lib.rmeta`.
+    let extract_dir = scratch_dir(&format!("rlib_objs_{}", std::process::id()));
+    let _extract_guard = DirGuard(extract_dir.clone());
+    fs::create_dir_all(&extract_dir).expect("create rlib extract dir");
+    let ar = Command::new("ar")
+        .args(["x"])
         .arg(&rlib)
+        .current_dir(&extract_dir)
         .output()
-        .expect("run nm -u on libowo_engine_math.rlib");
+        .expect("extract rlib archive with ar");
     assert!(
-        nm.status.success(),
-        "nm failed: {}",
-        String::from_utf8_lossy(&nm.stderr)
+        ar.status.success(),
+        "ar x failed: {}",
+        String::from_utf8_lossy(&ar.stderr)
     );
-    let symbols = String::from_utf8_lossy(&nm.stdout);
+
+    let obj_files: Vec<PathBuf> = fs::read_dir(&extract_dir)
+        .expect("read extract dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("o"))
+        .collect();
+    assert!(
+        !obj_files.is_empty(),
+        "expected at least one .o member in {}",
+        rlib.display()
+    );
+
     let banned = [
         "sin", "sinf", "cos", "cosf", "tan", "tanf", "atan", "atanf", "atan2", "atan2f", "sqrt",
         "sqrtf", "pow", "powf", "fma", "fmaf", "fmod", "fmodf", "libm",
     ];
-    for line in symbols.lines() {
-        let sym = line
-            .split_whitespace()
-            .last()
-            .unwrap_or("")
-            .trim_start_matches('_');
-        for &b in &banned {
-            assert_ne!(
-                sym, b,
-                "forbidden libm symbol `{sym}` found in libowo_engine_math.rlib:\n{line}"
-            );
+    for obj in &obj_files {
+        let nm = Command::new("nm")
+            .args(["-u"])
+            .arg(obj)
+            .output()
+            .expect("run nm -u on object file");
+        assert!(
+            nm.status.success(),
+            "nm -u failed on {}: {}",
+            obj.display(),
+            String::from_utf8_lossy(&nm.stderr)
+        );
+        let symbols = String::from_utf8_lossy(&nm.stdout);
+        for line in symbols.lines() {
+            let sym = line
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches('_');
+            for &b in &banned {
+                assert_ne!(
+                    sym,
+                    b,
+                    "forbidden libm symbol `{sym}` found in {}:\n{line}",
+                    obj.display()
+                );
+            }
         }
     }
 }

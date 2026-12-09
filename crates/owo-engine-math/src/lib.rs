@@ -263,3 +263,14 @@ pub(crate) const fn div_zero_sat_i32(num: i32) -> i32 {
         0
     }
 }
+
+/// Round-half-away-from-zero signed division by a positive denominator (`den > 0`).
+#[inline]
+pub(crate) const fn div_round_i64(num: i64, den: i64) -> i64 {
+    let half = den >> 1;
+    if num >= 0 {
+        (num + half) / den
+    } else {
+        (num - half) / den
+    }
+}

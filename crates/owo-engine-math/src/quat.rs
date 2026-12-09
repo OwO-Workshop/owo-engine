@@ -3,7 +3,8 @@
 use core::ops::{Mul, MulAssign};
 
 use crate::{
-    Angle, Fixed, FxMat3, FxVec3, UnitFixed, UnitVec3, isqrt_u64, saturate_i64_to_i32, sin_cos,
+    Angle, Fixed, FxMat3, FxVec3, UnitFixed, UnitVec3, div_round_i64, isqrt_u64,
+    saturate_i64_to_i32, sin_cos,
 };
 
 /// Unit rotation quaternion with [`UnitFixed`] (`I2F30`) components.
@@ -91,11 +92,10 @@ impl FxQuat {
             return Self::IDENTITY;
         }
 
-        let half = len >> 1;
-        let nx = div_round_i64(sx << UnitFixed::FRAC_BITS, len, half);
-        let ny = div_round_i64(sy << UnitFixed::FRAC_BITS, len, half);
-        let nz = div_round_i64(sz << UnitFixed::FRAC_BITS, len, half);
-        let nw = div_round_i64(sw << UnitFixed::FRAC_BITS, len, half);
+        let nx = div_round_i64(sx << UnitFixed::FRAC_BITS, len);
+        let ny = div_round_i64(sy << UnitFixed::FRAC_BITS, len);
+        let nz = div_round_i64(sz << UnitFixed::FRAC_BITS, len);
+        let nw = div_round_i64(sw << UnitFixed::FRAC_BITS, len);
 
         Self {
             x: UnitFixed::from_bits(saturate_i64_to_i32(nx)).clamp_unit(),
@@ -237,19 +237,19 @@ impl FxQuat {
         Self::normalize_xyzw_i64(rx, ry, rz, rw)
     }
 
-    /// Rotate a local [`FxVec3`] by this unit quaternion using `i64` intermediates.
+    /// Shared `i64` rotation kernel for both `FxVec3` (`I16F16`) and `UnitVec3` (`I2F30`).
     #[inline]
-    pub const fn rotate_vec3(self, v: FxVec3) -> FxVec3 {
+    const fn rotate_raw_i32(self, vx: i32, vy: i32, vz: i32) -> (i32, i32, i32) {
         let qx = self.x.to_bits() as i64;
         let qy = self.y.to_bits() as i64;
         let qz = self.z.to_bits() as i64;
         let qw = self.w.to_bits() as i64;
 
-        let vx = v.x.to_bits() as i64;
-        let vy = v.y.to_bits() as i64;
-        let vz = v.z.to_bits() as i64;
+        let vx = vx as i64;
+        let vy = vy as i64;
+        let vz = vz as i64;
 
-        // half_t = cross(q.xyz, v) in I16F16 bits
+        // half_t = cross(q.xyz, v)
         let hx = ((qy * vz) - (qz * vy)) >> 30;
         let hy = ((qz * vx) - (qx * vz)) >> 30;
         let hz = ((qx * vy) - (qy * vx)) >> 30;
@@ -259,37 +259,28 @@ impl FxQuat {
         let dy = ((qw * hy).saturating_add((qz * hx).saturating_sub(qx * hz))) >> 29;
         let dz = ((qw * hz).saturating_add((qx * hy).saturating_sub(qy * hx))) >> 29;
 
+        (
+            saturate_i64_to_i32(vx.saturating_add(dx)),
+            saturate_i64_to_i32(vy.saturating_add(dy)),
+            saturate_i64_to_i32(vz.saturating_add(dz)),
+        )
+    }
+
+    /// Rotate a local [`FxVec3`] by this unit quaternion using `i64` intermediates.
+    #[inline]
+    pub const fn rotate_vec3(self, v: FxVec3) -> FxVec3 {
+        let (rx, ry, rz) = self.rotate_raw_i32(v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
         FxVec3::new(
-            Fixed::from_bits(saturate_i64_to_i32(vx.saturating_add(dx))),
-            Fixed::from_bits(saturate_i64_to_i32(vy.saturating_add(dy))),
-            Fixed::from_bits(saturate_i64_to_i32(vz.saturating_add(dz))),
+            Fixed::from_bits(rx),
+            Fixed::from_bits(ry),
+            Fixed::from_bits(rz),
         )
     }
 
     /// Rotate a [`UnitVec3`] by this unit quaternion, preserving full `I2F30` precision.
     #[inline]
     pub const fn rotate_unit_vec3(self, v: UnitVec3) -> UnitVec3 {
-        let qx = self.x.to_bits() as i64;
-        let qy = self.y.to_bits() as i64;
-        let qz = self.z.to_bits() as i64;
-        let qw = self.w.to_bits() as i64;
-
-        let vx = v.x().to_bits() as i64;
-        let vy = v.y().to_bits() as i64;
-        let vz = v.z().to_bits() as i64;
-
-        let hx = ((qy * vz) - (qz * vy)) >> 30;
-        let hy = ((qz * vx) - (qx * vz)) >> 30;
-        let hz = ((qx * vy) - (qy * vx)) >> 30;
-
-        let dx = ((qw * hx).saturating_add((qy * hz).saturating_sub(qz * hy))) >> 29;
-        let dy = ((qw * hy).saturating_add((qz * hx).saturating_sub(qx * hz))) >> 29;
-        let dz = ((qw * hz).saturating_add((qx * hy).saturating_sub(qy * hx))) >> 29;
-
-        let rx = saturate_i64_to_i32(vx.saturating_add(dx));
-        let ry = saturate_i64_to_i32(vy.saturating_add(dy));
-        let rz = saturate_i64_to_i32(vz.saturating_add(dz));
-
+        let (rx, ry, rz) = self.rotate_raw_i32(v.x().to_bits(), v.y().to_bits(), v.z().to_bits());
         match UnitVec3::normalize_raw_i32(rx, ry, rz) {
             Some(u) => u,
             None => v,
@@ -319,15 +310,6 @@ impl FxQuat {
     #[inline]
     pub const fn to_mat3(self) -> FxMat3 {
         FxMat3::from_quat(self)
-    }
-}
-
-#[inline]
-const fn div_round_i64(num: i64, den: i64, half: i64) -> i64 {
-    if num >= 0 {
-        (num + half) / den
-    } else {
-        (num - half) / den
     }
 }
 

@@ -2,7 +2,7 @@
 
 use core::ops::Neg;
 
-use crate::{Fixed, FxVec3, UnitFixed, isqrt_u64, saturate_i64_to_i32};
+use crate::{Fixed, FxVec3, UnitFixed, div_round_i64, isqrt_u64, saturate_i64_to_i32};
 
 /// Unit-length 3D direction vector backed by [`UnitFixed`] (`I2F30`).
 ///
@@ -102,10 +102,9 @@ impl UnitVec3 {
             return None;
         }
 
-        let half = len >> 1;
-        let nx = div_round_i64(sx << UnitFixed::FRAC_BITS, len, half);
-        let ny = div_round_i64(sy << UnitFixed::FRAC_BITS, len, half);
-        let nz = div_round_i64(sz << UnitFixed::FRAC_BITS, len, half);
+        let nx = div_round_i64(sx << UnitFixed::FRAC_BITS, len);
+        let ny = div_round_i64(sy << UnitFixed::FRAC_BITS, len);
+        let nz = div_round_i64(sz << UnitFixed::FRAC_BITS, len);
 
         Some(Self {
             x: UnitFixed::from_bits(saturate_i64_to_i32(nx)).clamp_unit(),
@@ -210,40 +209,24 @@ impl UnitVec3 {
     /// Return any deterministic unit vector orthogonal to `self`.
     #[inline]
     pub const fn any_orthogonal(self) -> Self {
-        let ax = self.x.to_bits().unsigned_abs();
-        let ay = self.y.to_bits().unsigned_abs();
-        let az = self.z.to_bits().unsigned_abs();
+        let x = self.x.to_bits();
+        let y = self.y.to_bits();
+        let z = self.z.to_bits();
+        let ax = x.unsigned_abs();
+        let ay = y.unsigned_abs();
+        let az = z.unsigned_abs();
+        // Cross with the cardinal axis of smallest component; unit components sit in [-2^30, 2^30].
         let candidate = if ax <= ay && ax <= az {
-            Self::new_cross_raw(self, 1 << 30, 0, 0)
+            Self::normalize_raw_i32(0, z, -y)
         } else if ay <= az {
-            Self::new_cross_raw(self, 0, 1 << 30, 0)
+            Self::normalize_raw_i32(-z, 0, x)
         } else {
-            Self::new_cross_raw(self, 0, 0, 1 << 30)
+            Self::normalize_raw_i32(y, -x, 0)
         };
         match candidate {
             Some(u) => u,
             None => Self::X,
         }
-    }
-
-    #[inline]
-    const fn new_cross_raw(self, bx: i64, by: i64, bz: i64) -> Option<Self> {
-        let ax = self.x.to_bits() as i64;
-        let ay = self.y.to_bits() as i64;
-        let az = self.z.to_bits() as i64;
-        let cx = saturate_i64_to_i32(((ay * bz) >> 30) - ((az * by) >> 30));
-        let cy = saturate_i64_to_i32(((az * bx) >> 30) - ((ax * bz) >> 30));
-        let cz = saturate_i64_to_i32(((ax * by) >> 30) - ((ay * bx) >> 30));
-        Self::normalize_raw_i32(cx, cy, cz)
-    }
-}
-
-#[inline]
-const fn div_round_i64(num: i64, den: i64, half: i64) -> i64 {
-    if num >= 0 {
-        (num + half) / den
-    } else {
-        (num - half) / den
     }
 }
 

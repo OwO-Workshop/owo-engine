@@ -15,6 +15,13 @@ use crate::{FxVec3, WorldCoord};
 /// let b = WorldVec3::from_ints(4, 5, 6);
 /// let _ = a * b;
 /// ```
+///
+/// ```compile_fail
+/// use owo_engine_math::WorldVec3;
+/// let a = WorldVec3::from_ints(1, 2, 3);
+/// let b = WorldVec3::from_ints(4, 5, 6);
+/// let _ = a / b;
+/// ```
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WorldVec3 {

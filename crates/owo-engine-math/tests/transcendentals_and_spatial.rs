@@ -351,7 +351,9 @@ fn fx_quat_normalization_rotation_and_mat3_equivalence() {
     assert!((v_rot.z.to_bits() - v.z.to_bits()).abs() <= 4);
 
     // Conjugate inverts rotation.
-    let axis = FxVec3::from_ints(1, 2, 3).try_normalize().unwrap();
+    let axis = FxVec3::from_ints(1, 2, 3)
+        .try_normalize()
+        .expect("non-zero axis");
     let q = FxQuat::from_axis_angle(axis, Angle::from_degrees_int(37));
     assert!((q.norm_sq().to_bits() - UnitFixed::ONE.to_bits()).abs() <= 16);
     let back = q.conjugate().rotate_vec3(q.rotate_vec3(v));
