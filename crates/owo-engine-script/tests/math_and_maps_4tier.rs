@@ -3,8 +3,7 @@
 //! iteration helpers in Rhai.
 
 use owo_engine_script::{
-    Angle, Dynamic, Fixed, FxVec3, OrderedMap, Scope, ScriptErrorCode, ScriptHost, ScriptLimits,
-    WorldFixed,
+    Angle, Fixed, FxVec3, OrderedMap, ScriptErrorCode, ScriptHost, ScriptLimits, WorldFixed,
 };
 
 fn default_host() -> ScriptHost {
@@ -454,15 +453,6 @@ fn tier2_ordered_map_helpers_iterate_canonically() {
             let doubled = m.ordered_map_values(|k, v| v * 2);
             let filtered = m.ordered_filter(|k, v| v >= 25);
 
-            // Also verify ordered_for_each executes in ascending key order.
-            fn collect_log(map) {
-                let out = [];
-                map.ordered_for_each(|k, v| {
-                    out.push(k);
-                });
-                out
-            }
-
             [ks, vs, es, fold_log, doubled, filtered]
             "#,
         )
@@ -569,7 +559,109 @@ fn tier2_ordered_for_each_respects_op_cap_and_order() {
     let err = host
         .eval_dynamic(&spin_script)
         .expect_err("infinite loop inside callback must abort");
-    assert_eq!(err.code(), ScriptErrorCode::OpLimitExceeded);
+    assert_eq!(err.code(), ScriptErrorCode::OpLimitExceeded, "got: {err}");
+}
+
+#[test]
+fn tier2_ordered_map_helpers_enforce_cumulative_op_and_memory_caps() {
+    // Cumulative ops across multiple callback invocations and nested ordered_for_each
+    // must abort with OpLimitExceeded (cannot reset num_operations per callback frame).
+    let op_limits = ScriptLimits {
+        max_operations: 400,
+        ..ScriptLimits::default()
+    };
+    let op_host = ScriptHost::new(op_limits).expect("valid limits");
+
+    let nested_bomb = op_host
+        .compile(
+            r#"
+            let m1 = #{ a: 1, b: 2, c: 3, d: 4 };
+            let m2 = #{ a: 1, b: 2, c: 3, d: 4 };
+            let m3 = #{ a: 1, b: 2, c: 3, d: 4 };
+            m1.ordered_for_each(|k1, v1| {
+                m2.ordered_for_each(|k2, v2| {
+                    m3.ordered_for_each(|k3, v3| {
+                        let s = 0;
+                        for i in 0..10 { s += i; }
+                    });
+                });
+            });
+            "#,
+        )
+        .expect("compiles");
+    let err = op_host
+        .eval_dynamic(&nested_bomb)
+        .expect_err("nested ordered_for_each must hit cumulative op cap");
+    assert_eq!(err.code(), ScriptErrorCode::OpLimitExceeded, "got: {err}");
+
+    // Ops executed inside ordered_fold must be included in EvalReport::ops_executed.
+    let count_script = op_host
+        .compile(
+            r#"
+            let m = #{ a: 1, b: 2, c: 3, d: 4 };
+            m.ordered_fold(0, |acc, k, v| {
+                let s = acc + v;
+                for i in 0..5 { s += i; }
+                s
+            })
+            "#,
+        )
+        .expect("compiles");
+    let rep = op_host
+        .eval::<i64>(&count_script)
+        .expect("fold within cap succeeds");
+    assert_eq!(rep.value, 50);
+    assert!(
+        rep.ops_executed >= 40,
+        "ops_executed ({}) must include callback body ops",
+        rep.ops_executed
+    );
+
+    // Oversized map built via `m[k] = v` must fail closed up front in helpers,
+    // and ordered_map_values must reject cumulative string amplification mid-loop.
+    let mem_limits = ScriptLimits {
+        max_map_size: 4,
+        max_array_size: 8,
+        max_string_size: 32,
+        ..ScriptLimits::default()
+    };
+    let mem_host = ScriptHost::new(mem_limits).expect("valid limits");
+
+    for helper in [
+        "m.ordered_keys()",
+        "m.ordered_values()",
+        "m.ordered_entries()",
+        "m.ordered_for_each(|k, v| {})",
+        "m.ordered_fold(0, |acc, k, v| acc + v)",
+        "m.ordered_map_values(|k, v| v)",
+        "m.ordered_filter(|k, v| true)",
+    ] {
+        let src = format!(
+            "let m = ordered_map(); for i in 0..6 {{ m[\"k\" + i.to_string()] = i; }} {helper}"
+        );
+        let compiled = mem_host.compile(&src).expect("compiles");
+        let err = mem_host
+            .eval_dynamic(&compiled)
+            .expect_err("oversized map must fail closed in helper");
+        assert_eq!(
+            err.code(),
+            ScriptErrorCode::MemoryLimitExceeded,
+            "helper: {helper}"
+        );
+    }
+
+    let amp_script = mem_host
+        .compile(
+            r#"
+            let m = #{ a: 1, b: 2, c: 3, d: 4 };
+            m.ordered_map_values(|k, v| "123456789012")
+            "#,
+        )
+        .expect("compiles");
+    let err = mem_host
+        .eval_dynamic(&amp_script)
+        .expect_err("cumulative string amplification in ordered_map_values must abort");
+    assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
 }
 
 #[test]
@@ -747,13 +839,12 @@ fn tier4_fuzz_math_boundaries_invalid_types_and_map_mutations_never_panic() {
             }
         };
 
-        let mut scope = Scope::new();
         match host.compile(&src) {
             Err(e) => {
                 assert_ne!(e.code(), ScriptErrorCode::InternalError);
                 err_count += 1;
             }
-            Ok(compiled) => match host.eval_with_scope::<Dynamic>(&mut scope, &compiled) {
+            Ok(compiled) => match host.eval_dynamic(&compiled) {
                 Ok(_) => ok_count += 1,
                 Err(e) => {
                     assert_ne!(

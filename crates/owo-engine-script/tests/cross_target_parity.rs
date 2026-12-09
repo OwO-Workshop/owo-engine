@@ -56,7 +56,9 @@ fn tier3_native_and_wasm32_script_outputs_and_op_traces_are_bit_identical() {
 
     let script_crate_path = crate_dir().display().to_string().replace('\\', "/");
     let cargo_toml = format!(
-        r#"[package]
+        r#"[workspace]
+
+[package]
 name = "owo-script-wasm-parity-probe"
 version = "0.1.0"
 edition = "2024"
@@ -66,7 +68,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 owo-engine-script = {{ path = "{script_crate_path}" }}
-rhai = {{ version = "1.27", default-features = false, features = ["std", "no_float", "no_time", "no_module", "only_i64"] }}
 "#
     );
     fs::write(probe_root.join("Cargo.toml"), cargo_toml).expect("write probe Cargo.toml");

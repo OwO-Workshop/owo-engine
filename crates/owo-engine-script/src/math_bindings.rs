@@ -29,7 +29,6 @@ pub(crate) fn register_math_types(engine: &mut Engine) {
 fn register_fixed(engine: &mut Engine) {
     engine.register_type_with_name::<Fixed>("Fixed");
 
-    // Constructors & constants
     engine.register_fn("fixed", i64_to_fixed_saturating);
     engine.register_fn(
         "fixed_bits",
@@ -59,14 +58,12 @@ fn register_fixed(engine: &mut Engine) {
     engine.register_fn("fixed_min", || Fixed::MIN);
     engine.register_fn("fixed_max", || Fixed::MAX);
 
-    // Saturating arithmetic operators (bit-exact with Rust `owo-engine-math`)
     engine.register_fn("+", |a: Fixed, b: Fixed| a + b);
     engine.register_fn("-", |a: Fixed, b: Fixed| a - b);
     engine.register_fn("*", |a: Fixed, b: Fixed| a * b);
     engine.register_fn("/", |a: Fixed, b: Fixed| a / b);
     engine.register_fn("-", |a: Fixed| -a);
 
-    // Comparisons
     engine.register_fn("==", |a: Fixed, b: Fixed| a == b);
     engine.register_fn("!=", |a: Fixed, b: Fixed| a != b);
     engine.register_fn("<", |a: Fixed, b: Fixed| a < b);
@@ -74,7 +71,6 @@ fn register_fixed(engine: &mut Engine) {
     engine.register_fn(">", |a: Fixed, b: Fixed| a > b);
     engine.register_fn(">=", |a: Fixed, b: Fixed| a >= b);
 
-    // Methods & conversions
     engine.register_fn("to_bits", |a: Fixed| i64::from(a.to_bits()));
     engine.register_fn("to_int_floor", |a: Fixed| i64::from(a.to_int_floor()));
     engine.register_fn("to_int_trunc", |a: Fixed| i64::from(a.to_int_trunc()));
@@ -93,20 +89,18 @@ fn register_fixed(engine: &mut Engine) {
 fn register_world_fixed(engine: &mut Engine) {
     engine.register_type_with_name::<WorldCoord>("WorldFixed");
 
-    // Constructors
     engine.register_fn("world_fixed", WorldCoord::saturating_from_int);
     engine.register_fn("world_fixed_bits", WorldCoord::from_bits);
     engine.register_fn("world_fixed_from_fixed", WorldCoord::from_fixed);
 
-    // Add / Sub / Neg ONLY — `*` and `/` are intentionally omitted to enforce
-    // the zero-i128 world-coordinate invariant at the Rhai boundary.
+    // `*` and `/` are intentionally omitted to enforce the zero-i128
+    // world-coordinate invariant at the Rhai boundary.
     engine.register_fn("+", |a: WorldCoord, b: WorldCoord| a + b);
     engine.register_fn("-", |a: WorldCoord, b: WorldCoord| a - b);
     engine.register_fn("+", |a: WorldCoord, b: Fixed| a.saturating_add_fixed(b));
     engine.register_fn("-", |a: WorldCoord, b: Fixed| a.saturating_sub_fixed(b));
     engine.register_fn("-", |a: WorldCoord| -a);
 
-    // Comparisons
     engine.register_fn("==", |a: WorldCoord, b: WorldCoord| a == b);
     engine.register_fn("!=", |a: WorldCoord, b: WorldCoord| a != b);
     engine.register_fn("<", |a: WorldCoord, b: WorldCoord| a < b);
@@ -114,7 +108,6 @@ fn register_world_fixed(engine: &mut Engine) {
     engine.register_fn(">", |a: WorldCoord, b: WorldCoord| a > b);
     engine.register_fn(">=", |a: WorldCoord, b: WorldCoord| a >= b);
 
-    // Methods & rebasing
     engine.register_fn("to_bits", WorldCoord::to_bits);
     engine.register_fn("to_int_floor", WorldCoord::to_int_floor);
     engine.register_fn("to_int_trunc", WorldCoord::to_int_trunc);
@@ -132,7 +125,6 @@ fn register_world_fixed(engine: &mut Engine) {
 fn register_angle(engine: &mut Engine) {
     engine.register_type_with_name::<Angle>("Angle");
 
-    // Constructors
     engine.register_fn(
         "angle_bits",
         |bits: i64| -> Result<Angle, Box<EvalAltResult>> {
@@ -148,12 +140,10 @@ fn register_angle(engine: &mut Engine) {
     });
     engine.register_fn("angle_deg_fixed", Angle::from_degrees_fixed);
 
-    // Wrapping BAM operators
     engine.register_fn("+", |a: Angle, b: Angle| a + b);
     engine.register_fn("-", |a: Angle, b: Angle| a - b);
     engine.register_fn("-", |a: Angle| -a);
 
-    // Comparisons
     engine.register_fn("==", |a: Angle, b: Angle| a == b);
     engine.register_fn("!=", |a: Angle, b: Angle| a != b);
     engine.register_fn("<", |a: Angle, b: Angle| a < b);
@@ -161,7 +151,6 @@ fn register_angle(engine: &mut Engine) {
     engine.register_fn(">", |a: Angle, b: Angle| a > b);
     engine.register_fn(">=", |a: Angle, b: Angle| a >= b);
 
-    // Methods
     engine.register_fn("to_bits", |a: Angle| i64::from(a.to_bits()));
     engine.register_fn("to_degrees_fixed", Angle::to_degrees_fixed);
     engine.register_fn("octant", |a: Angle| i64::from(a.octant()));
@@ -180,7 +169,6 @@ fn register_angle(engine: &mut Engine) {
 fn register_fx_vec3(engine: &mut Engine) {
     engine.register_type_with_name::<FxVec3>("FxVec3");
 
-    // Constructors
     engine.register_fn("fx_vec3", FxVec3::new);
     engine.register_fn("fx_vec3_ints", |x: i64, y: i64, z: i64| {
         FxVec3::new(
@@ -191,7 +179,6 @@ fn register_fx_vec3(engine: &mut Engine) {
     });
     engine.register_fn("fx_vec3_splat", FxVec3::splat);
 
-    // Component getters & setters
     engine.register_get_set(
         "x",
         |v: &mut FxVec3| v.x,
@@ -208,7 +195,6 @@ fn register_fx_vec3(engine: &mut Engine) {
         |v: &mut FxVec3, z: Fixed| v.z = z,
     );
 
-    // Operators
     engine.register_fn("+", |a: FxVec3, b: FxVec3| a + b);
     engine.register_fn("-", |a: FxVec3, b: FxVec3| a - b);
     engine.register_fn("-", |a: FxVec3| -a);
@@ -218,7 +204,6 @@ fn register_fx_vec3(engine: &mut Engine) {
     engine.register_fn("==", |a: FxVec3, b: FxVec3| a == b);
     engine.register_fn("!=", |a: FxVec3, b: FxVec3| a != b);
 
-    // Vector math methods
     engine.register_fn("dot", FxVec3::dot);
     engine.register_fn("cross", FxVec3::cross);
     engine.register_fn("length", FxVec3::length);

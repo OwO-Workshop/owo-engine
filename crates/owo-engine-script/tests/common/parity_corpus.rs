@@ -155,7 +155,7 @@ pub fn run_scrp02_parity_corpus() -> u64 {
             "#,
         )
         .expect("math parity script compiles");
-    let math_rep: owo_engine_script::EvalReport<rhai::Array> =
+    let math_rep: owo_engine_script::EvalReport<Vec<owo_engine_script::Dynamic>> =
         host.eval(&math_script).expect("math parity script runs");
     hash = fnv1a_u64(hash, math_rep.ops_executed);
     for item in math_rep.value {
@@ -197,16 +197,23 @@ pub fn run_scrp02_parity_corpus() -> u64 {
             "#,
         )
         .expect("map helper parity script compiles");
-    let map_rep: owo_engine_script::EvalReport<rhai::Array> =
-        host.eval(&map_script).expect("map helper parity script runs");
+    let map_rep: owo_engine_script::EvalReport<Vec<owo_engine_script::Dynamic>> = host
+        .eval(&map_script)
+        .expect("map helper parity script runs");
     hash = fnv1a_u64(hash, map_rep.ops_executed);
     let folded_str = map_rep.value[0].clone().cast::<String>();
     hash = fnv1a_step(hash, folded_str.as_bytes());
-    for key in map_rep.value[1].clone().cast::<rhai::Array>() {
+    for key in map_rep.value[1]
+        .clone()
+        .cast::<Vec<owo_engine_script::Dynamic>>()
+    {
         hash = fnv1a_step(hash, key.cast::<String>().as_bytes());
     }
-    for pair in map_rep.value[2].clone().cast::<rhai::Array>() {
-        let p = pair.cast::<rhai::Array>();
+    for pair in map_rep.value[2]
+        .clone()
+        .cast::<Vec<owo_engine_script::Dynamic>>()
+    {
+        let p = pair.cast::<Vec<owo_engine_script::Dynamic>>();
         hash = fnv1a_step(hash, p[0].clone().cast::<String>().as_bytes());
         let fx: owo_engine_script::Fixed = p[1].clone().cast();
         hash = fnv1a_i64(hash, i64::from(fx.to_bits()));
