@@ -314,14 +314,13 @@ impl CommandSink {
 
     /// Closes the sink, discards all staged commands, and refunds their count
     /// from the shared tick command budget (atomic rollback / quarantine).
-    pub(crate) fn close_and_discard(&self) -> usize {
+    pub(crate) fn close_and_discard(&self) {
         let mut state = self.inner.borrow_mut();
         state.closed = true;
         let dropped = state.commands.len();
         state.commands.clear();
         let current = state.tick_emitted.get();
         state.tick_emitted.set(current.saturating_sub(dropped));
-        dropped
     }
 
     fn push_command(

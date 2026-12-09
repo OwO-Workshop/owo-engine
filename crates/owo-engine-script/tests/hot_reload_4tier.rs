@@ -375,14 +375,12 @@ fn tier2_live_file_edit_swaps_between_ticks_under_5ms_and_preserves_lkg() {
     assert!(!rep_v2.applied[0].cache_hit);
 
     #[cfg(not(debug_assertions))]
-    let budget_ms: u128 = 5;
+    let budget = std::time::Duration::from_millis(5);
     #[cfg(debug_assertions)]
-    let budget_ms: u128 = 50;
+    let budget = std::time::Duration::from_millis(50);
     assert!(
-        elapsed.as_millis() < budget_ms,
-        "hot-reload took {:?}, exceeding <{} ms budget",
-        elapsed,
-        budget_ms
+        elapsed < budget,
+        "hot-reload took {elapsed:?}, exceeding {budget:?} budget"
     );
 
     // Tick uses v2 (delta=42).
@@ -422,10 +420,8 @@ fn tier2_live_file_edit_swaps_between_ticks_under_5ms_and_preserves_lkg() {
     assert_eq!(rep_v1_hit.applied.len(), 1);
     assert!(rep_v1_hit.applied[0].cache_hit);
     assert!(
-        elapsed_hit.as_millis() < budget_ms,
-        "cache-hit hot-reload took {:?}, exceeding <{} ms budget",
-        elapsed_hit,
-        budget_ms
+        elapsed_hit < budget,
+        "cache-hit hot-reload took {elapsed_hit:?}, exceeding {budget:?} budget"
     );
 
     let tick_v1 = rt
@@ -709,7 +705,12 @@ fn tier1_multi_hook_quarantine_discards_earlier_hooks_and_refunds_tick_budget() 
         .expect_err("unregistered must fail");
     assert_eq!(err.code(), ScriptErrorCode::NotFound);
 
-    // ScriptReloadInbox rejects invalid UTF-8 cleanly without panicking.
+    // ScriptReloadInbox rejects invalid UTF-8 cleanly and cancels any pending swap.
+    let v2 = "fn on_tick(q, cmds) { cmds.emit(\"healthy.add\", #{ delta: 99 }); }";
+    let staged = rt.stage_reload(sid("b_healthy"), v2).expect("stage v2");
+    assert!(matches!(staged, ReloadStageOutcome::Staged { .. }));
+    assert_eq!(rt.pending_swap_count(), 1);
+
     let inbox = ScriptReloadInbox::new();
     inbox.push_bytes(sid("b_healthy"), vec![0xFF, 0xFE, 0xFD]);
     let outcomes = inbox.drain_into(&mut rt);
@@ -719,6 +720,84 @@ fn tier1_multi_hook_quarantine_discards_earlier_hooks_and_refunds_tick_budget() 
         ReloadStageOutcome::RejectedPreservedLkg(ref d)
             if d.error.code() == ScriptErrorCode::ParseError
     ));
+    assert_eq!(
+        rt.pending_swap_count(),
+        0,
+        "early rejection must cancel stale pending swap"
+    );
+    assert!(rt.apply_pending_swaps().is_empty());
+}
+
+#[test]
+fn tier1_ast_cache_enforces_compile_time_limits_across_hosts() {
+    let lenient = ScriptHost::new(ScriptLimits {
+        max_functions: 8,
+        ..ScriptLimits::default()
+    })
+    .expect("lenient host");
+    let strict = ScriptHost::new(ScriptLimits {
+        max_functions: 1,
+        ..ScriptLimits::default()
+    })
+    .expect("strict host");
+
+    let two_fns = "fn a() { 1 } fn b() { 2 }";
+    let mut cache = AstCache::new(4).expect("cache");
+    let ok = cache
+        .compile_or_get(&lenient, two_fns)
+        .expect("lenient compiles");
+    assert!(!ok.cache_hit);
+
+    let err = cache
+        .compile_or_get(&strict, two_fns)
+        .expect_err("strict host must not reuse lenient cached AST");
+    assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tier1_file_hot_reloader_rejects_oversized_file_and_preserves_lkg() {
+    let base = temp_test_dir("oversized_file");
+    std::fs::create_dir_all(&base).expect("create dir");
+    let script_path = base.join("big.rhai");
+    let v1 = "fn on_tick(q, cmds) { cmds.emit(\"hot.add\", #{ delta: 3 }); }";
+    std::fs::write(&script_path, v1).expect("write v1");
+
+    let limits = ScriptLimits {
+        max_source_bytes: 128,
+        ..ScriptLimits::default()
+    };
+    let mut rt = ScriptRuntime::new(limits, CommandBufferLimits::default()).expect("runtime");
+    rt.register_script(sid("big"), v1).expect("register v1");
+
+    let mut reloader = FileHotReloader::new(&base).expect("reloader");
+    reloader
+        .watch_file(sid("big"), "big.rhai")
+        .expect("watch big.rhai");
+
+    // Write a file exceeding max_source_bytes (128 bytes).
+    let oversized = format!("// {}\n{v1}", "x".repeat(256));
+    std::fs::write(&script_path, oversized).expect("write oversized");
+
+    let rep = reloader.poll_and_swap(&mut rt);
+    assert!(rep.applied.is_empty());
+    assert_eq!(rep.staged.len(), 1);
+    assert!(matches!(
+        rep.staged[0],
+        ReloadStageOutcome::RejectedPreservedLkg(ref d)
+            if d.error.code() == ScriptErrorCode::SourceTooLarge
+    ));
+
+    // LKG v1 still active.
+    let tick = rt
+        .dispatch_hook(&HookInvocation::Tick, &empty_query())
+        .expect("tick lkg");
+    assert_eq!(
+        tick.commands.as_slice()[0].command.payload.get("delta"),
+        Some(&CommandValue::Int(3))
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]

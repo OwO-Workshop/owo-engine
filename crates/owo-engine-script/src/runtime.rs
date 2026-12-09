@@ -3,8 +3,11 @@
 //! Dispatches lifecycle hooks (`on_init`, `on_tick`, `on_trigger`,
 //! `on_checkpoint`, `on_input`) across registered scripts in canonical
 //! [`ScriptId`] order, staging scopes and commands inside an atomic
-//! transaction. Any mid-tick script fault or command buffer overflow rolls
-//! back all pending commands and working scopes, leaving [`World`] untouched.
+//! transaction. Under [`FaultPolicy::FailTick`], any mid-tick script fault or
+//! command buffer overflow rolls back all pending commands and working scopes,
+//! leaving [`World`] untouched. Under [`FaultPolicy::Quarantine`], only the
+//! faulting script's commands and working scope are discarded and it is
+//! deterministically quarantined while healthy scripts continue.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -178,17 +181,6 @@ impl ScriptRuntime {
         self
     }
 
-    /// Updates the active [`FaultPolicy`].
-    pub const fn set_fault_policy(&mut self, policy: FaultPolicy) {
-        self.fault_policy = policy;
-    }
-
-    /// Returns the active [`FaultPolicy`].
-    #[must_use]
-    pub const fn fault_policy(&self) -> FaultPolicy {
-        self.fault_policy
-    }
-
     /// Configures the capacity of the internal `blake3`-keyed [`AstCache`].
     ///
     /// Fails closed with [`ScriptErrorCode::InvalidConfig`] if `max_entries == 0`.
@@ -322,6 +314,24 @@ impl ScriptRuntime {
             ));
         };
 
+        let max_bytes = self.host.limits().max_source_bytes;
+        if source.len() > max_bytes {
+            self.pending_swaps.remove(&id);
+            return Ok(ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
+                script_id: id,
+                source_hash: [0; 32],
+                error: ScriptError::new(
+                    ScriptErrorCode::SourceTooLarge,
+                    None,
+                    None,
+                    format!(
+                        "script source is {} bytes, exceeding cap of {max_bytes} bytes",
+                        source.len()
+                    ),
+                ),
+            }));
+        }
+
         let source_hash = *blake3::hash(source.as_bytes()).as_bytes();
         if source_hash == slot.compiled.source_hash() {
             self.pending_swaps.remove(&id);
@@ -379,6 +389,10 @@ impl ScriptRuntime {
         self.pending_swaps.len()
     }
 
+    pub(crate) fn clear_pending_swap(&mut self, id: &ScriptId) {
+        self.pending_swaps.remove(id);
+    }
+
     /// Atomically swaps all staged hot-reloads into active script slots in
     /// canonical [`ScriptId`] order.
     ///
@@ -429,8 +443,11 @@ impl ScriptRuntime {
     ///
     /// Scripts that do not define the hook function are skipped (wrong-arity
     /// functions with the hook's name fail closed with [`ScriptErrorCode::NotFound`]).
-    /// If any script faults or overflows the command buffer, all staged commands
-    /// and scope changes are rolled back atomically and `Err(ScriptError)` is returned.
+    /// Under [`FaultPolicy::FailTick`], if any script faults or overflows the
+    /// command buffer, all staged commands and scope changes are rolled back
+    /// atomically and `Err(ScriptError)` is returned. Under
+    /// [`FaultPolicy::Quarantine`], only the faulting script's commands and
+    /// scope are discarded and it is deterministically quarantined.
     pub fn dispatch_hook(
         &mut self,
         invocation: &HookInvocation,
@@ -469,9 +486,11 @@ impl ScriptRuntime {
     /// into `driver.try_tick()`.
     ///
     /// Guarantees end-to-end atomicity:
-    /// - If any script faults or overflows the command buffer, `driver`
-    ///   (`World`, `tick_count`, `state_hash`, `chain_hash`) and all script
-    ///   scopes remain completely untouched.
+    /// - Under [`FaultPolicy::FailTick`], if any script faults or overflows
+    ///   the command buffer, `driver` (`World`, `tick_count`, `state_hash`,
+    ///   `chain_hash`) and all script scopes remain completely untouched.
+    /// - Under [`FaultPolicy::Quarantine`], a faulting script's commands and
+    ///   scope are discarded and it is quarantined while healthy scripts commit.
     /// - If `driver.try_tick()` rejects the tick (`SimError`), `SimDriver`
     ///   rolls back `World` and staged script scopes are discarded without
     ///   committing. (Note: `driver`'s pending input was set for the attempted
@@ -597,7 +616,7 @@ impl ScriptRuntime {
                         scripts_executed = scripts_executed.saturating_add(1);
                     }
                     Err(err) => {
-                        let _ = sink.close_and_discard();
+                        sink.close_and_discard();
                         match self.fault_policy {
                             FaultPolicy::FailTick => {
                                 // Atomic rollback: drop all staged commands and

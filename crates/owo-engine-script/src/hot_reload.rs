@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::command::ScriptId;
+use crate::config::ScriptLimits;
 use crate::error::{ScriptError, ScriptErrorCode};
 use crate::host::{CompiledScript, ScriptHost};
 use crate::runtime::{LifecycleHook, ScriptRuntime};
@@ -38,6 +39,7 @@ pub struct AstCacheLookup {
 #[derive(Clone, Debug)]
 struct CacheEntry {
     compiled: CompiledScript,
+    limits: ScriptLimits,
     last_used_seq: u64,
 }
 
@@ -93,21 +95,22 @@ impl AstCache {
     }
 
     /// Compiles `source` via `host` or returns the cached AST matching its
-    /// `blake3` content digest.
+    /// `blake3` content digest and active [`ScriptLimits`].
     pub fn compile_or_get(
         &mut self,
         host: &ScriptHost,
         source: &str,
     ) -> Result<AstCacheLookup, ScriptError> {
-        let max_bytes = host.limits().max_source_bytes;
-        if source.len() > max_bytes {
+        let limits = host.limits();
+        if source.len() > limits.max_source_bytes {
             return Err(ScriptError::new(
                 ScriptErrorCode::SourceTooLarge,
                 None,
                 None,
                 format!(
-                    "script source is {} bytes, exceeding cap of {max_bytes} bytes",
-                    source.len()
+                    "script source is {} bytes, exceeding cap of {} bytes",
+                    source.len(),
+                    limits.max_source_bytes
                 ),
             ));
         }
@@ -116,7 +119,9 @@ impl AstCache {
         self.access_seq = self.access_seq.saturating_add(1);
         let seq = self.access_seq;
 
-        if let Some(entry) = self.entries.get_mut(&hash) {
+        if let Some(entry) = self.entries.get_mut(&hash)
+            && entry.limits == limits
+        {
             entry.last_used_seq = seq;
             self.hits = self.hits.saturating_add(1);
             return Ok(AstCacheLookup {
@@ -126,13 +131,14 @@ impl AstCache {
         }
 
         let compiled = host.compile(source)?;
-        if self.entries.len() >= self.max_entries {
+        if !self.entries.contains_key(&hash) && self.entries.len() >= self.max_entries {
             self.evict_lru();
         }
         self.entries.insert(
             hash,
             CacheEntry {
                 compiled: compiled.clone(),
+                limits,
                 last_used_seq: seq,
             },
         );
@@ -149,24 +155,6 @@ impl AstCache {
         self.entries.contains_key(hash)
     }
 
-    /// Returns the number of cached ASTs.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` if the cache contains no entries.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Returns the configured maximum number of cached ASTs.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.max_entries
-    }
-
     /// Returns deterministic cache hit/miss/eviction statistics.
     #[must_use]
     pub fn stats(&self) -> AstCacheStats {
@@ -176,11 +164,6 @@ impl AstCache {
             evictions: self.evictions,
             entries: self.entries.len(),
         }
-    }
-
-    /// Removes all cached ASTs without resetting cumulative hit/miss counters.
-    pub fn clear(&mut self) {
-        self.entries.clear();
     }
 
     fn evict_lru(&mut self) {
@@ -243,15 +226,6 @@ impl ScriptHealth {
     pub const fn is_quarantined(&self) -> bool {
         matches!(self, Self::Quarantined(_))
     }
-
-    /// Returns the recorded [`ScriptFault`] if quarantined.
-    #[must_use]
-    pub const fn fault(&self) -> Option<&ScriptFault> {
-        match self {
-            Self::Active => None,
-            Self::Quarantined(fault) => Some(fault),
-        }
-    }
 }
 
 /// Structured diagnostic emitted when a hot-reload candidate is rejected while
@@ -260,7 +234,8 @@ impl ScriptHealth {
 pub struct ReloadDiagnostic {
     /// Target script whose reload was rejected.
     pub script_id: ScriptId,
-    /// `blake3` digest of the rejected candidate payload.
+    /// `blake3` digest of the rejected candidate payload (or `[0; 32]` if
+    /// rejected before reading/hashing).
     pub source_hash: [u8; 32],
     /// Deterministic parse, limit, UTF-8, path, or top-level eval error.
     pub error: ScriptError,
@@ -301,6 +276,69 @@ pub struct ReloadApplied {
     pub unquarantined: bool,
 }
 
+/// Shared helper that validates UTF-8, enforces `max_source_bytes`, stages into
+/// `runtime`, and clears any pending swap on rejection so LKG is preserved.
+fn stage_raw_bytes(
+    runtime: &mut ScriptRuntime,
+    script_id: ScriptId,
+    bytes: Vec<u8>,
+    precomputed_hash: Option<[u8; 32]>,
+) -> (ReloadStageOutcome, bool) {
+    let max_bytes = runtime.host().limits().max_source_bytes;
+    if bytes.len() > max_bytes {
+        runtime.clear_pending_swap(&script_id);
+        return (
+            ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
+                script_id,
+                source_hash: [0; 32],
+                error: ScriptError::new(
+                    ScriptErrorCode::SourceTooLarge,
+                    None,
+                    None,
+                    format!(
+                        "script payload is {} bytes, exceeding cap of {max_bytes} bytes",
+                        bytes.len()
+                    ),
+                ),
+            }),
+            true,
+        );
+    }
+
+    let source_hash = precomputed_hash.unwrap_or_else(|| *blake3::hash(&bytes).as_bytes());
+    let Ok(source) = String::from_utf8(bytes) else {
+        runtime.clear_pending_swap(&script_id);
+        return (
+            ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
+                script_id,
+                source_hash,
+                error: ScriptError::new(
+                    ScriptErrorCode::ParseError,
+                    None,
+                    None,
+                    "hot-reload payload is not valid UTF-8",
+                ),
+            }),
+            true,
+        );
+    };
+
+    match runtime.stage_reload(script_id.clone(), &source) {
+        Ok(outcome) => (outcome, true),
+        Err(error) => {
+            runtime.clear_pending_swap(&script_id);
+            (
+                ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
+                    script_id,
+                    source_hash,
+                    error,
+                }),
+                false,
+            )
+        }
+    }
+}
+
 /// Thread-safe (`Send + Sync`) staging inbox allowing concurrent producers
 /// (editor, file watcher, fuzzer) to push script edits while the simulation
 /// thread ticks, then drain and stage them strictly between ticks.
@@ -316,12 +354,7 @@ impl ScriptReloadInbox {
         Self::default()
     }
 
-    /// Enqueues a UTF-8 source edit for `id` (last-write-wins per `id` before drain).
-    pub fn push_source(&self, id: ScriptId, source: impl Into<String>) {
-        self.push_bytes(id, source.into().into_bytes());
-    }
-
-    /// Enqueues raw script bytes for `id` (validated as UTF-8 on drain).
+    /// Enqueues raw script bytes for `id` (last-write-wins per `id` before drain).
     pub fn push_bytes(&self, id: ScriptId, bytes: Vec<u8>) {
         let mut guard = self
             .inner
@@ -341,34 +374,10 @@ impl ScriptReloadInbox {
             std::mem::take(&mut *guard)
         };
 
-        let mut outcomes = Vec::with_capacity(pending.len());
-        for (id, bytes) in pending {
-            let source_hash = *blake3::hash(&bytes).as_bytes();
-            let Ok(source) = String::from_utf8(bytes) else {
-                outcomes.push(ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
-                    script_id: id,
-                    source_hash,
-                    error: ScriptError::new(
-                        ScriptErrorCode::ParseError,
-                        None,
-                        None,
-                        "hot-reload payload is not valid UTF-8",
-                    ),
-                }));
-                continue;
-            };
-            match runtime.stage_reload(id.clone(), &source) {
-                Ok(outcome) => outcomes.push(outcome),
-                Err(error) => {
-                    outcomes.push(ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
-                        script_id: id,
-                        source_hash,
-                        error,
-                    }));
-                }
-            }
-        }
-        outcomes
+        pending
+            .into_iter()
+            .map(|(id, bytes)| stage_raw_bytes(runtime, id, bytes, None).0)
+            .collect()
     }
 }
 
@@ -390,8 +399,8 @@ struct WatchedFile {
 }
 
 /// Native filesystem hot-reloader with strict root containment guards (`..`,
-/// NUL byte, absolute path, and symlink-escape rejection) and `blake3` change
-/// detection.
+/// NUL byte, absolute path, and symlink-escape rejection), FD-bounded reads,
+/// and `blake3` change detection.
 ///
 /// Always invoked strictly between simulation ticks so concurrent writers can
 /// never produce mid-tick torn state.
@@ -442,8 +451,8 @@ impl FileHotReloader {
     ) -> Result<(), ScriptError> {
         let rel = validate_relative_path(relative_path.as_ref())?;
         let candidate = self.root_dir.join(&rel);
-        if candidate.exists() || candidate.symlink_metadata().is_ok() {
-            let _ = verify_contained_file(&self.root_dir, &candidate)?;
+        if candidate.symlink_metadata().is_ok() {
+            let _ = verify_contained_path(&self.root_dir, &candidate)?;
         }
         self.watches.insert(
             id,
@@ -455,21 +464,18 @@ impl FileHotReloader {
         Ok(())
     }
 
-    /// Stops watching `id`, returning `true` if it was watched.
-    pub fn unwatch(&mut self, id: &ScriptId) -> bool {
-        self.watches.remove(id).is_some()
-    }
-
     /// Polls all watched files in canonical [`ScriptId`] order, stages changed
     /// files into `runtime` via its `blake3` [`AstCache`], and atomically swaps
     /// all valid staged updates between ticks.
     pub fn poll_and_swap(&mut self, runtime: &mut ScriptRuntime) -> FileReloadReport {
+        let max_bytes = runtime.host().limits().max_source_bytes;
         let mut staged = Vec::new();
         for (id, entry) in &mut self.watches {
             let candidate = self.root_dir.join(&entry.relative_path);
-            let resolved = match verify_contained_file(&self.root_dir, &candidate) {
+            let resolved = match verify_contained_path(&self.root_dir, &candidate) {
                 Ok(path) => path,
                 Err(error) => {
+                    runtime.clear_pending_swap(id);
                     staged.push(ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
                         script_id: id.clone(),
                         source_hash: [0; 32],
@@ -479,18 +485,14 @@ impl FileHotReloader {
                 }
             };
 
-            let bytes = match std::fs::read(&resolved) {
+            let bytes = match read_bounded_regular_file(&resolved, max_bytes) {
                 Ok(b) => b,
-                Err(err) => {
+                Err(error) => {
+                    runtime.clear_pending_swap(id);
                     staged.push(ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
                         script_id: id.clone(),
                         source_hash: [0; 32],
-                        error: ScriptError::new(
-                            ScriptErrorCode::RuntimeError,
-                            None,
-                            None,
-                            format!("failed to read script file: {err}"),
-                        ),
+                        error,
                     }));
                     continue;
                 }
@@ -500,32 +502,12 @@ impl FileHotReloader {
             if entry.last_seen_hash == Some(hash) {
                 continue;
             }
-            entry.last_seen_hash = Some(hash);
 
-            let Ok(source) = String::from_utf8(bytes) else {
-                staged.push(ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
-                    script_id: id.clone(),
-                    source_hash: hash,
-                    error: ScriptError::new(
-                        ScriptErrorCode::ParseError,
-                        None,
-                        None,
-                        "script file is not valid UTF-8",
-                    ),
-                }));
-                continue;
-            };
-
-            match runtime.stage_reload(id.clone(), &source) {
-                Ok(outcome) => staged.push(outcome),
-                Err(error) => {
-                    staged.push(ReloadStageOutcome::RejectedPreservedLkg(ReloadDiagnostic {
-                        script_id: id.clone(),
-                        source_hash: hash,
-                        error,
-                    }));
-                }
+            let (outcome, should_latch) = stage_raw_bytes(runtime, id.clone(), bytes, Some(hash));
+            if should_latch {
+                entry.last_seen_hash = Some(hash);
             }
+            staged.push(outcome);
         }
 
         let applied = runtime.apply_pending_swaps();
@@ -581,7 +563,7 @@ fn validate_relative_path(path: &std::path::Path) -> Result<std::path::PathBuf, 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn verify_contained_file(
+fn verify_contained_path(
     root_dir: &std::path::Path,
     candidate: &std::path::Path,
 ) -> Result<std::path::PathBuf, ScriptError> {
@@ -601,7 +583,33 @@ fn verify_contained_file(
             "watched script path escapes root_dir via symlink",
         ));
     }
-    if !resolved.is_file() {
+    Ok(resolved)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_regular_file(
+    resolved: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ScriptError> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(resolved).map_err(|err| {
+        ScriptError::new(
+            ScriptErrorCode::RuntimeError,
+            None,
+            None,
+            format!("failed to open script file: {err}"),
+        )
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        ScriptError::new(
+            ScriptErrorCode::RuntimeError,
+            None,
+            None,
+            format!("failed to stat script file: {err}"),
+        )
+    })?;
+    if !meta.is_file() {
         return Err(ScriptError::new(
             ScriptErrorCode::InvalidConfig,
             None,
@@ -609,5 +617,24 @@ fn verify_contained_file(
             "watched script path must resolve to a regular file",
         ));
     }
-    Ok(resolved)
+
+    let read_cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(read_cap).read_to_end(&mut buf).map_err(|err| {
+        ScriptError::new(
+            ScriptErrorCode::RuntimeError,
+            None,
+            None,
+            format!("failed to read script file: {err}"),
+        )
+    })?;
+    if buf.len() > max_bytes {
+        return Err(ScriptError::new(
+            ScriptErrorCode::SourceTooLarge,
+            None,
+            None,
+            format!("script file exceeded max_source_bytes cap of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
 }
