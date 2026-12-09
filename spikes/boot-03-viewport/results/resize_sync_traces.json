@@ -1,0 +1,86 @@
+{
+  "120hz": {
+    "path_a_wkwebview": {
+      "measured_p50_ms": 16.4904,
+      "path": "path_a_wkwebview",
+      "refresh_hz": 120,
+      "seed": 42,
+      "stale_frames": 60,
+      "steps": 60,
+      "sync_latency": {
+        "count": 60,
+        "dropped_120hz": 60,
+        "dropped_60hz": 18,
+        "jitter_ms": 1.7626152542372882,
+        "max_ms": 20.2541,
+        "mean_ms": 16.597376666666666,
+        "min_ms": 14.2728,
+        "p50_ms": 16.80225,
+        "p95_ms": 18.611755,
+        "p99_ms": 19.594184999999996
+      }
+    },
+    "path_b_metal_stage": {
+      "measured_p50_ms": 8.323,
+      "path": "path_b_metal_stage",
+      "refresh_hz": 120,
+      "seed": 42,
+      "stale_frames": 33,
+      "steps": 60,
+      "sync_latency": {
+        "count": 60,
+        "dropped_120hz": 2,
+        "dropped_60hz": 0,
+        "jitter_ms": 0.282020338983051,
+        "max_ms": 8.9663,
+        "mean_ms": 8.344496666666666,
+        "min_ms": 7.9781,
+        "p50_ms": 8.37155,
+        "p95_ms": 8.65955,
+        "p99_ms": 8.863639999999998
+      }
+    }
+  },
+  "60hz": {
+    "path_a_wkwebview": {
+      "measured_p50_ms": 16.4904,
+      "path": "path_a_wkwebview",
+      "refresh_hz": 60,
+      "seed": 42,
+      "stale_frames": 31,
+      "steps": 60,
+      "sync_latency": {
+        "count": 60,
+        "dropped_120hz": 60,
+        "dropped_60hz": 18,
+        "jitter_ms": 1.7626152542372882,
+        "max_ms": 20.2541,
+        "mean_ms": 16.597376666666666,
+        "min_ms": 14.2728,
+        "p50_ms": 16.80225,
+        "p95_ms": 18.611755,
+        "p99_ms": 19.594184999999996
+      }
+    },
+    "path_b_metal_stage": {
+      "measured_p50_ms": 8.323,
+      "path": "path_b_metal_stage",
+      "refresh_hz": 60,
+      "seed": 42,
+      "stale_frames": 0,
+      "steps": 60,
+      "sync_latency": {
+        "count": 60,
+        "dropped_120hz": 2,
+        "dropped_60hz": 0,
+        "jitter_ms": 0.282020338983051,
+        "max_ms": 8.9663,
+        "mean_ms": 8.344496666666666,
+        "min_ms": 7.9781,
+        "p50_ms": 8.37155,
+        "p95_ms": 8.65955,
+        "p99_ms": 8.863639999999998
+      }
+    }
+  }
+}

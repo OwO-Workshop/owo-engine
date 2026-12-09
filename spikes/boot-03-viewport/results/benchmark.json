@@ -1,0 +1,165 @@
+{
+  "environment": {
+    "arch": "arm64",
+    "gpu": "Apple M4",
+    "os": "macOS 26.6.2"
+  },
+  "metrics": [
+    {
+      "metric": "frame_time_ms",
+      "path": "path_a_wkwebview",
+      "stats": {
+        "count": 60,
+        "dropped_120hz": 60,
+        "dropped_60hz": 13,
+        "jitter_ms": 1.5932203389830508,
+        "max_ms": 19.0,
+        "mean_ms": 16.666666666666668,
+        "min_ms": 14.0,
+        "p50_ms": 17.0,
+        "p95_ms": 18.049999999999997,
+        "p99_ms": 19.0
+      }
+    },
+    {
+      "metric": "resize_sync_ms",
+      "path": "path_a_wkwebview",
+      "stats": {
+        "count": 24,
+        "dropped_120hz": 24,
+        "dropped_60hz": 8,
+        "jitter_ms": 1.7789565191260013,
+        "max_ms": 18.820541648892686,
+        "mean_ms": 16.61815277596664,
+        "min_ms": 14.778333337744698,
+        "p50_ms": 16.490395821165293,
+        "p95_ms": 18.51996875629993,
+        "p99_ms": 18.752193321706727
+      }
+    },
+    {
+      "metric": "input_latency_ms",
+      "path": "path_a_wkwebview",
+      "stats": {
+        "count": 24,
+        "dropped_120hz": 24,
+        "dropped_60hz": 2,
+        "jitter_ms": 1.1146576080532016,
+        "max_ms": 19.20524999150075,
+        "mean_ms": 16.648298609652556,
+        "min_ms": 14.801208337303251,
+        "p50_ms": 16.665854171151295,
+        "p95_ms": 17.868589566205628,
+        "p99_ms": 18.913341655570548
+      }
+    },
+    {
+      "metric": "frame_time_ms",
+      "path": "path_b_metal_stage",
+      "stats": {
+        "count": 120,
+        "dropped_120hz": 0,
+        "dropped_60hz": 0,
+        "jitter_ms": 0.03288130367863454,
+        "max_ms": 8.62804165808484,
+        "mean_ms": 8.333333680396512,
+        "min_ms": 8.056083315750584,
+        "p50_ms": 8.333333331393078,
+        "p95_ms": 8.379425015300512,
+        "p99_ms": 8.456712937622797
+      }
+    },
+    {
+      "metric": "gpu_exec_ms",
+      "path": "path_b_metal_stage",
+      "stats": {
+        "count": 121,
+        "dropped_120hz": 0,
+        "dropped_60hz": 0,
+        "jitter_ms": 0.26928472046468716,
+        "max_ms": 6.410500005586073,
+        "mean_ms": 2.4688915310577637,
+        "min_ms": 0.8240833412855864,
+        "p50_ms": 2.4222500214818865,
+        "p95_ms": 2.723833342315629,
+        "p99_ms": 3.8600583444349454
+      }
+    },
+    {
+      "metric": "resize_sync_ms",
+      "path": "path_b_metal_stage",
+      "stats": {
+        "count": 24,
+        "dropped_120hz": 7,
+        "dropped_60hz": 0,
+        "jitter_ms": 1.201548905911572,
+        "max_ms": 10.291166661772877,
+        "mean_ms": 8.244027781377858,
+        "min_ms": 4.382166662253439,
+        "p50_ms": 8.323041678522713,
+        "p95_ms": 9.74230415013153,
+        "p99_ms": 10.187867908389308
+      }
+    },
+    {
+      "metric": "input_latency_ms",
+      "path": "path_b_metal_stage",
+      "stats": {
+        "count": 24,
+        "dropped_120hz": 9,
+        "dropped_60hz": 0,
+        "jitter_ms": 1.8184202895297303,
+        "max_ms": 15.647374995751306,
+        "mean_ms": 8.385487846680917,
+        "min_ms": 1.2166249798610806,
+        "p50_ms": 8.684520827955566,
+        "p95_ms": 9.858445839199701,
+        "p99_ms": 14.353040414571293
+      }
+    }
+  ],
+  "path_a": {
+    "csp_scoped_header": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    "csp_strict_header": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    "fuzz": {
+      "deadlocks": 0,
+      "enabled": true,
+      "focus_blur_cycles": 16,
+      "frames_rendered_during_fuzz": 17,
+      "hidpi_scale_switches": 20,
+      "post_fuzz_csp_ok": true,
+      "resizes_completed": 80,
+      "surface_panics": 0
+    },
+    "is_secure_context": true,
+    "origin": "owo-ui://engine",
+    "render_backend": "webgpu",
+    "scoped_eval_blocked": true,
+    "scoped_new_function_blocked": true,
+    "scoped_wasm_allowed": true,
+    "scoped_wasm_sum": 42,
+    "strict_eval_blocked": true,
+    "strict_new_function_blocked": true,
+    "strict_wasm_blocked": true,
+    "strict_wasm_error": "CompileError: Refused to create a WebAssembly object because 'unsafe-eval' or 'wasm-unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self'\".",
+    "webgpu_adapter": true,
+    "webgpu_device": true,
+    "webgpu_supported": true
+  },
+  "path_b": {
+    "csp_opt_in_required": false,
+    "fuzz": {
+      "deadlocks": 0,
+      "enabled": true,
+      "focus_blur_cycles": 34,
+      "hidpi_scale_switches": 120,
+      "nil_drawables": 0,
+      "resizes_completed": 120,
+      "surface_panics": 0
+    },
+    "gpu_name": "Apple M4",
+    "snapshots_received": 144,
+    "socket_mode": "0600",
+    "target_refresh_hz": 120
+  }
+}
