@@ -33,30 +33,30 @@ Path A is technically viable on macOS 26.6.2 and preserves JS `eval()` / `new Fu
 
 ### 2. Frame Pacing, Resize Sync, and Input Latency (Path A vs. Path B)
 
-Measured by `spikes/boot-03-viewport/run_spike.py --fuzz` (`spikes/boot-03-viewport/results/benchmark.csv`):
+Measured by `python3 spikes/boot-03-viewport/run_spike.py --build-dir <build-dir> --out-dir spikes/boot-03-viewport/results --fuzz` (`spikes/boot-03-viewport/results/benchmark.csv`):
 
 | Metric | Path A (`WKWebView` WebGPU) | Path B (Docked Metal Stage) | Delta |
 |---|---|---|---|
-| **Frame pacing (`frame_time_ms`)** | p50 `17.00 ms`, p95 `18.00 ms`, p99 `19.00 ms`, jitter `1.37 ms` (60 Hz capped; `60/60` dropped @ 120 Hz, `10/60` @ 60 Hz) | **p50 `8.33 ms`, p95 `8.51 ms`, p99 `8.66 ms`, jitter `0.19 ms`** (true 120 Hz; `0/120` dropped @ 60 Hz, `1/120` @ 120 Hz) | **2.0x faster**, 7.3x lower jitter |
-| **Metal GPU pass (`gpu_exec_ms`)** | N/A (behind WebKit compositor) | p50 `2.07 ms`, p95 `2.13 ms`, p99 `2.44 ms` (`0` drops) | Direct Metal submission |
-| **Resize sync (`resize_sync_ms`)** | p50 `16.64 ms`, p95 `18.49 ms`, p99 `18.59 ms`, jitter `1.55 ms` | **p50 `8.69 ms`, p95 `8.88 ms`, p99 `9.27 ms`, jitter `1.21 ms`** | **1.9x faster** p50, **2.0x faster** p99 |
-| **Input latency (`input_latency_ms`)** | p50 `16.66 ms`, p95 `18.26 ms`, p99 `18.41 ms` | **p50 `8.18 ms`, p95 `9.46 ms`, p99 `9.61 ms`** | **2.0x faster** p50 |
+| **Frame pacing (`frame_time_ms`)** | p50 `17.00 ms`, p95 `18.05 ms`, p99 `19.00 ms`, jitter `1.59 ms` (60 Hz capped; `60/60` dropped @ 120 Hz, `13/60` @ 60 Hz) | **p50 `8.33 ms`, p95 `8.38 ms`, p99 `8.46 ms`, jitter `0.03 ms`** (true 120 Hz; `0/120` dropped @ 60 Hz, `0/120` @ 120 Hz) | **2.0x faster**, 48x lower jitter |
+| **Metal GPU pass (`gpu_exec_ms`)** | N/A (behind WebKit compositor) | p50 `2.42 ms`, p95 `2.72 ms`, p99 `3.86 ms` (`0` drops) | Direct Metal submission |
+| **Resize sync (`resize_sync_ms`)** | p50 `16.49 ms`, p95 `18.52 ms`, p99 `18.75 ms`, jitter `1.78 ms` | **p50 `8.32 ms`, p95 `9.74 ms`, p99 `10.19 ms`, jitter `1.20 ms`** | **2.0x faster** p50, **1.8x faster** p99 |
+| **Input latency (`input_latency_ms`)** | p50 `16.67 ms`, p95 `17.87 ms`, p99 `18.91 ms` | **p50 `8.68 ms`, p95 `9.86 ms`, p99 `14.35 ms`** | **1.9x faster** p50 |
 | **CSP opt-in required** | Yes (`'wasm-unsafe-eval'`) | **No** (`OWO_UI_STRICT_CSP` unchanged) | Zero policy relaxation |
 
 ### 3. Deterministic 60 / 120 Hz Resize-Sync Traces (Tier 3 Sim)
 
-Parameterized from measured medians (`seed=42`, `steps=60`, `spikes/boot-03-viewport/results/resize_sync_traces.json`):
+Centered on measured medians (`seed=42`, `steps=60`, `spikes/boot-03-viewport/results/resize_sync_traces.json`):
 
-| Refresh Rate | Path A Stale Frames | Path A p95 (`ms`) | Path B Stale Frames | Path B p95 (`ms`) |
+| Refresh Rate | Path A Stale Frames (`> budget`) | Path A p95 (`ms`) | Path B Stale Frames (`> budget`) | Path B p95 (`ms`) |
 |---|---|---|---|---|
-| **60 Hz** (`16.67 ms` budget) | `31 / 60` | `18.51 ms` | **`0 / 60`** | **`8.07 ms`** |
-| **120 Hz** (`8.33 ms` budget) | `60 / 60` | `18.51 ms` | **`1 / 60`** | **`8.07 ms`** |
+| **60 Hz** (`16.67 ms` budget) | `31 / 60` | `18.61 ms` | **`0 / 60`** | **`8.66 ms`** |
+| **120 Hz** (`8.33 ms` budget) | `60 / 60` | `18.61 ms` | **`33 / 60`** (`2 / 60` > 5% tolerance `8.75 ms`) | **`8.66 ms`** |
 
 ### 4. Stress Fuzzing (Tier 4 Agent Fuzzing)
 
 Both paths survived rapid randomized window resizes, HiDPI `contentsScale` switches (`1.0` / `2.0` / `3.0`), and visibility/focus-blur cycles during active rendering with zero failures:
 
-- **Path A (`WKWebView`):** `80` resizes, `20` HiDPI scale switches, `16` focus/blur cycles — `0` deadlocks, `0` surface panics, post-fuzz `eval()` / `new Function()` CSP checks passed (`post_fuzz_csp_ok: true`).
+- **Path A (`WKWebView`):** `80` resizes, `20` HiDPI scale switches, `16` focus/blur cycles, `17` active WebGPU `rAF` frames rendered during fuzz — `0` deadlocks, `0` surface panics, post-fuzz `eval()` / `new Function()` CSP checks passed (`post_fuzz_csp_ok: true`).
 - **Path B (`CAMetalLayer` + `0600` `AF_UNIX` `watch-stage`):** `120` resizes, `120` HiDPI scale switches, `34` focus/blur cycles — `0` deadlocks, `0` surface panics, `0` nil drawables.
 
 ## Decision
@@ -71,7 +71,7 @@ Both paths survived rapid randomized window resizes, HiDPI `contentsScale` switc
 
 - **`EDIT-02` unblocked:** Implement the editor viewport directly on native `wgpu` (Metal backend) + `OwO Mux` `ctl/watch_stage` NDJSON subscriber (`0600` `AF_UNIX`), with HiDPI `backing_scale` and `visible`/`mux_frontmost` handling matching `StageRectHub`.
 - **No `owo-control` / `owo-mux` CSP exception needed for editor launch:** `OWO_UI_STRICT_CSP` remains untouched across the OwO ecosystem.
-- **Re-verification trigger:** If future macOS/WebKit releases enable 120 Hz `WKWebView` `rAF` and sub-frame resize synchronization, re-run `spikes/boot-03-viewport/run_spike.py --fuzz` and compare against `spikes/boot-03-viewport/results/benchmark.csv`.
+- **Re-verification trigger:** If future macOS/WebKit releases enable 120 Hz `WKWebView` `rAF` and sub-frame resize synchronization, re-run `python3 spikes/boot-03-viewport/run_spike.py --build-dir <build-dir> --out-dir spikes/boot-03-viewport/results --fuzz` and compare against `spikes/boot-03-viewport/results/benchmark.csv`.
 
 ## Sign-Off
 

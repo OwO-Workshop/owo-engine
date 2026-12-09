@@ -93,6 +93,7 @@ class CspAuditTests(unittest.TestCase):
         good = CspAuditResult(
             strict_wasm_blocked=True,
             strict_eval_blocked=True,
+            strict_new_function_blocked=True,
             scoped_wasm_allowed=True,
             scoped_eval_blocked=True,
             scoped_new_function_blocked=True,
@@ -102,12 +103,14 @@ class CspAuditTests(unittest.TestCase):
         bypass = CspAuditResult(
             strict_wasm_blocked=True,
             strict_eval_blocked=True,
+            strict_new_function_blocked=False,
             scoped_wasm_allowed=True,
             scoped_eval_blocked=False,
             scoped_new_function_blocked=True,
         )
         errors = validate_csp_audit(bypass)
         self.assertTrue(any("eval" in e for e in errors))
+        self.assertTrue(any("new Function" in e for e in errors))
 
 
 class ResizeSyncSimTests(unittest.TestCase):
@@ -124,6 +127,12 @@ class ResizeSyncSimTests(unittest.TestCase):
         self.assertEqual(len(trace_a.events), 40)
         self.assertEqual(trace_b.stale_frames, 0)
         self.assertLess(trace_b.sync_latency.p95_ms, trace_a.sync_latency.p95_ms)
+
+        # Centered on measured p50: simulated median stays within 0.5 ms of measured p50.
+        centered = simulate_resize_sync(
+            path="path_b_metal_stage", refresh_hz=120, seed=42, steps=60, measured_p50_ms=8.69
+        )
+        self.assertAlmostEqual(centered.sync_latency.p50_ms, 8.69, delta=0.5)
 
 
 if __name__ == "__main__":

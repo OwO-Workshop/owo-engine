@@ -104,6 +104,7 @@ def verify_results(raw_a: dict[str, Any], raw_b: dict[str, Any], *, fuzz: bool) 
     csp = CspAuditResult(
         strict_wasm_blocked=not bool(strict["wasm_allowed"]),
         strict_eval_blocked=bool(strict["eval_blocked"]),
+        strict_new_function_blocked=bool(strict["new_function_blocked"]),
         scoped_wasm_allowed=bool(scoped["wasm_allowed"]),
         scoped_eval_blocked=bool(scoped["eval_blocked"]),
         scoped_new_function_blocked=bool(scoped["new_function_blocked"]),
@@ -113,10 +114,22 @@ def verify_results(raw_a: dict[str, Any], raw_b: dict[str, Any], *, fuzz: bool) 
         errors.append(f"Path A WASM add(40, 2) returned {scoped.get('wasm_sum')!r}, expected 42")
     if raw_b.get("socket_mode") != "0600":
         errors.append(f"Path B watch-stage socket mode was {raw_b.get('socket_mode')!r}, expected 0600")
+    expected_snaps = 144 if fuzz else 24
+    if raw_b.get("snapshots_received") != expected_snaps:
+        errors.append(
+            f"Path B received {raw_b.get('snapshots_received')!r} snapshots, expected {expected_snaps}"
+        )
+    if raw_b.get("gpu_errors", 0) != 0:
+        errors.append(f"Path B reported {raw_b.get('gpu_errors')} GPU errors")
     if fuzz:
         fa = raw_a["fuzz"]
         fb = raw_b["fuzz"]
-        if fa["deadlocks"] != 0 or fa["surface_panics"] != 0 or not fa["post_fuzz_csp_ok"]:
+        if (
+            fa["deadlocks"] != 0
+            or fa["surface_panics"] != 0
+            or not fa["post_fuzz_csp_ok"]
+            or fa.get("frames_rendered_during_fuzz", 0) <= 0
+        ):
             errors.append(f"Path A fuzz failed: {fa}")
         if fb["deadlocks"] != 0 or fb["surface_panics"] != 0 or fb["nil_drawables"] != 0:
             errors.append(f"Path B fuzz failed: {fb}")
@@ -196,25 +209,36 @@ def main(argv: list[str] | None = None) -> int:
         },
     ]
 
-    # Deterministic 60 Hz & 120 Hz resize-sync simulation parameterized by measured medians.
+    # Deterministic 60 Hz & 120 Hz resize-sync simulation centered on measured medians.
     a_resize_p50 = rows[1]["stats"].p50_ms
     b_resize_p50 = rows[5]["stats"].p50_ms
+
+    def _compact_trace(path: str, refresh_hz: int, measured_p50_ms: float) -> dict[str, Any]:
+        trace = simulate_resize_sync(
+            path=path,
+            refresh_hz=refresh_hz,
+            seed=42,
+            steps=60,
+            measured_p50_ms=measured_p50_ms,
+        )
+        return {
+            "path": trace.path,
+            "refresh_hz": trace.refresh_hz,
+            "seed": trace.seed,
+            "steps": len(trace.events),
+            "measured_p50_ms": round(measured_p50_ms, 4),
+            "stale_frames": trace.stale_frames,
+            "sync_latency": trace.sync_latency,
+        }
+
     traces = {
         "60hz": {
-            "path_a_wkwebview": simulate_resize_sync(
-                path="path_a_wkwebview", refresh_hz=60, seed=42, steps=60, measured_base_ms=a_resize_p50 * 0.85
-            ),
-            "path_b_metal_stage": simulate_resize_sync(
-                path="path_b_metal_stage", refresh_hz=60, seed=42, steps=60, measured_base_ms=b_resize_p50 * 0.85
-            ),
+            "path_a_wkwebview": _compact_trace("path_a_wkwebview", 60, a_resize_p50),
+            "path_b_metal_stage": _compact_trace("path_b_metal_stage", 60, b_resize_p50),
         },
         "120hz": {
-            "path_a_wkwebview": simulate_resize_sync(
-                path="path_a_wkwebview", refresh_hz=120, seed=42, steps=60, measured_base_ms=a_resize_p50 * 0.85
-            ),
-            "path_b_metal_stage": simulate_resize_sync(
-                path="path_b_metal_stage", refresh_hz=120, seed=42, steps=60, measured_base_ms=b_resize_p50 * 0.85
-            ),
+            "path_a_wkwebview": _compact_trace("path_a_wkwebview", 120, a_resize_p50),
+            "path_b_metal_stage": _compact_trace("path_b_metal_stage", 120, b_resize_p50),
         },
     }
 
@@ -234,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             if raw_a["strict_probe"].get("wasm_error")
             else None,
             "strict_eval_blocked": raw_a["strict_probe"]["eval_blocked"],
+            "strict_new_function_blocked": raw_a["strict_probe"]["new_function_blocked"],
             "scoped_wasm_allowed": raw_a["scoped_probe"]["wasm_allowed"],
             "scoped_wasm_sum": raw_a["scoped_probe"]["wasm_sum"],
             "scoped_eval_blocked": raw_a["scoped_probe"]["eval_blocked"],

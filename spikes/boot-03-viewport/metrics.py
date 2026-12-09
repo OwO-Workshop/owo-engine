@@ -34,6 +34,7 @@ class FrameStats:
 class CspAuditResult:
     strict_wasm_blocked: bool
     strict_eval_blocked: bool
+    strict_new_function_blocked: bool
     scoped_wasm_allowed: bool
     scoped_eval_blocked: bool
     scoped_new_function_blocked: bool
@@ -120,6 +121,8 @@ def validate_csp_audit(result: CspAuditResult) -> list[str]:
         errors.append("strict OWO_UI_STRICT_CSP failed to block WebAssembly instantiation")
     if not result.strict_eval_blocked:
         errors.append("strict OWO_UI_STRICT_CSP failed to block JS eval()")
+    if not result.strict_new_function_blocked:
+        errors.append("strict OWO_UI_STRICT_CSP failed to block new Function()")
     if not result.scoped_wasm_allowed:
         errors.append("scoped Path A 'wasm-unsafe-eval' CSP failed to allow WebAssembly")
     if not result.scoped_eval_blocked:
@@ -188,9 +191,9 @@ def simulate_resize_sync(
     refresh_hz: int,
     seed: int = 42,
     steps: int = 60,
-    measured_base_ms: float | None = None,
+    measured_p50_ms: float | None = None,
 ) -> ResizeSyncTrace:
-    """Deterministic 60/120 Hz resize-sync trace model parameterized by measured or baseline path timing."""
+    """Deterministic 60/120 Hz resize-sync trace model centered on measured or baseline p50 timing."""
     if refresh_hz not in (60, 120):
         raise ValueError(f"refresh_hz must be 60 or 120, got {refresh_hz}")
     if steps <= 0:
@@ -202,12 +205,11 @@ def simulate_resize_sync(
     budget_ms = 1000.0 / float(refresh_hz)
     # Path A traverses AppKit -> WKWebView IPC -> WebContent layout -> ResizeObserver -> rAF -> compositor.
     # Path B traverses StageRectHub AF_UNIX self-pipe -> NSWindow/CAMetalLayer drawableSize on next vsync.
-    base_ms = (
-        measured_base_ms
-        if measured_base_ms is not None
-        else (11.5 if path == "path_a_wkwebview" else 1.4)
-    )
     spread_ms = 4.5 if path == "path_a_wkwebview" else 0.7
+    if measured_p50_ms is not None:
+        base_ms = max(0.1, measured_p50_ms - spread_ms / 2.0)
+    else:
+        base_ms = 11.5 if path == "path_a_wkwebview" else 1.4
 
     events: list[ResizeSyncEvent] = []
     width = 1280

@@ -19,16 +19,48 @@ struct StageRectSnapshot: Codable {
     let sent_at: Double
 }
 
-func makeUnixSockAddr(_ path: String) -> sockaddr_un {
+func makeUnixSockAddr(_ path: String) -> sockaddr_un? {
+    let bytes = Array(path.utf8)
+    guard bytes.count <= 103 else {
+        fputs("error: socket path exceeds AF_UNIX 103-byte sun_path limit (\(bytes.count) bytes)\n", stderr)
+        return nil
+    }
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
-    let bytes = Array(path.utf8)
     withUnsafeMutablePointer(to: &addr.sun_path.0) { ptr in
-        for i in 0..<min(bytes.count, 103) {
+        for i in 0..<bytes.count {
             ptr[i] = Int8(bitPattern: bytes[i])
         }
     }
     return addr
+}
+
+func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+    return data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return true }
+        var offset = 0
+        while offset < raw.count {
+            let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+            if n > 0 {
+                offset += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+func readByte(_ fd: Int32) -> UInt8? {
+    var b: UInt8 = 0
+    while true {
+        let n = Darwin.read(fd, &b, 1)
+        if n == 1 { return b }
+        if n < 0 && errno == EINTR { continue }
+        return nil
+    }
 }
 
 final class PathBMetalStage {
@@ -48,6 +80,7 @@ final class PathBMetalStage {
     var fuzzScaleSwitches: Int = 0
     var fuzzFocusCycles: Int = 0
     var nilDrawables: Int = 0
+    var gpuErrors: Int = 0
 
     init?(socketPath: String, runFuzz: Bool) {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -89,14 +122,15 @@ final class PathBMetalStage {
     }
 
     @discardableResult
-    func renderFrame(tick: Int) -> Double {
+    func renderFrame(tick: Int) -> Double? {
         let start = CACurrentMediaTime()
         guard let drawable = metalLayer.nextDrawable() else {
             nilDrawables += 1
-            return 0.0
+            return nil
         }
         guard let cmdBuf = commandQueue.makeCommandBuffer() else {
-            return 0.0
+            gpuErrors += 1
+            return nil
         }
         let desc = MTLRenderPassDescriptor()
         desc.colorAttachments[0].texture = drawable.texture
@@ -114,6 +148,10 @@ final class PathBMetalStage {
         cmdBuf.present(drawable)
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
+        if cmdBuf.status == .error {
+            gpuErrors += 1
+            return nil
+        }
         return (CACurrentMediaTime() - start) * 1000.0
     }
 
@@ -146,8 +184,9 @@ final class PathBMetalStage {
                 frameDeltasMs.append((now - lastFrameTime) * 1000.0)
             }
             lastFrameTime = now
-            let gpuMs = renderFrame(tick: i)
-            gpuExecMs.append(gpuMs)
+            if let gpuMs = renderFrame(tick: i) {
+                gpuExecMs.append(gpuMs)
+            }
             let remaining = nextDeadline - CACurrentMediaTime()
             if remaining > 0.0025 {
                 usleep(useconds_t((remaining - 0.002) * 1_000_000.0))
@@ -170,12 +209,17 @@ final class PathBMetalStage {
             unlink(socketPath)
         }
 
-        var addr = makeUnixSockAddr(socketPath)
+        guard var addr = makeUnixSockAddr(socketPath) else {
+            return 2
+        }
+        // Set umask(0o177) around bind() so the AF_UNIX socket is created atomically with 0600 permissions.
+        let prevMask = umask(0o177)
         let bindRes = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 bind(serverFd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
+        _ = umask(prevMask)
         guard bindRes == 0 else {
             fputs("error: bind(\(socketPath)) failed: \(errno)\n", stderr)
             return 1
@@ -195,17 +239,22 @@ final class PathBMetalStage {
             fputs("error: watch-stage socket mode is not 0600\n", stderr)
             return 1
         }
+        let verifiedSocketMode = String(format: "%04o", st.st_mode & 0o777)
 
         let totalResizeSnaps = 24
         let totalFuzzSnaps = runFuzz ? 120 : 0
         let totalSnaps = totalResizeSnaps + totalFuzzSnaps
+        var producerFailed = false
 
         let producerGroup = DispatchGroup()
         producerGroup.enter()
         DispatchQueue.global(qos: .userInteractive).async {
             defer { producerGroup.leave() }
             let connFd = accept(serverFd, nil, nil)
-            guard connFd >= 0 else { return }
+            guard connFd >= 0 else {
+                producerFailed = true
+                return
+            }
             defer { close(connFd) }
 
             let encoder = JSONEncoder()
@@ -248,16 +297,26 @@ final class PathBMetalStage {
                     mux_frontmost: frontmost,
                     sent_at: CACurrentMediaTime()
                 )
-                if var data = try? encoder.encode(snap) {
+                do {
+                    var data = try encoder.encode(snap)
                     data.append(0x0A)
-                    _ = data.withUnsafeBytes { raw in
-                        Darwin.write(connFd, raw.baseAddress, raw.count)
+                    guard writeAll(connFd, data) else {
+                        fputs("error: writeAll failed at seq \(seq)\n", stderr)
+                        producerFailed = true
+                        return
                     }
+                } catch {
+                    fputs("error: encode snapshot failed at seq \(seq): \(error)\n", stderr)
+                    producerFailed = true
+                    return
                 }
                 if !isFuzz {
                     // Wait for 1-byte ack from subscriber so we measure true per-resize latency (no socket backlog).
-                    var ack: UInt8 = 0
-                    _ = Darwin.read(connFd, &ack, 1)
+                    guard readByte(connFd) != nil else {
+                        fputs("error: missing resize ack at seq \(seq)\n", stderr)
+                        producerFailed = true
+                        return
+                    }
                 }
             }
         }
@@ -270,7 +329,9 @@ final class PathBMetalStage {
         }
         defer { close(clientFd) }
 
-        var connectAddr = makeUnixSockAddr(socketPath)
+        guard var connectAddr = makeUnixSockAddr(socketPath) else {
+            return 2
+        }
         let connRes = withUnsafePointer(to: &connectAddr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 connect(clientFd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -290,34 +351,46 @@ final class PathBMetalStage {
 
         while receivedCount < totalSnaps {
             let n = Darwin.read(clientFd, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }
             buffer.append(contentsOf: chunk[0..<n])
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer[..<nl]
                 buffer.removeSubrange(...nl)
-                if let snap = try? decoder.decode(StageRectSnapshot.self, from: Data(lineData)) {
-                    applySnapshot(snap, tick: receivedCount)
-                    let elapsedMs = (CACurrentMediaTime() - snap.sent_at) * 1000.0
-                    if snap.seq < totalResizeSnaps {
-                        resizeLatenciesMs.append(elapsedMs)
-                        var ack: UInt8 = 1
-                        _ = Darwin.write(clientFd, &ack, 1)
-                    } else {
-                        fuzzResizesCompleted += 1
-                        if snap.backing_scale != prevScale {
-                            fuzzScaleSwitches += 1
-                            prevScale = snap.backing_scale
-                        }
-                        if snap.visible != prevVisible {
-                            fuzzFocusCycles += 1
-                            prevVisible = snap.visible
-                        }
-                    }
-                    receivedCount += 1
+                let snap: StageRectSnapshot
+                do {
+                    snap = try decoder.decode(StageRectSnapshot.self, from: Data(lineData))
+                } catch {
+                    fputs("error: decode StageRectSnapshot failed: \(error)\n", stderr)
+                    return 1
                 }
+                applySnapshot(snap, tick: receivedCount)
+                let elapsedMs = (CACurrentMediaTime() - snap.sent_at) * 1000.0
+                if snap.seq < totalResizeSnaps {
+                    resizeLatenciesMs.append(elapsedMs)
+                    guard writeAll(clientFd, Data([1])) else {
+                        fputs("error: failed to write resize ack\n", stderr)
+                        return 1
+                    }
+                } else {
+                    fuzzResizesCompleted += 1
+                    if snap.backing_scale != prevScale {
+                        fuzzScaleSwitches += 1
+                        prevScale = snap.backing_scale
+                    }
+                    if snap.visible != prevVisible {
+                        fuzzFocusCycles += 1
+                        prevVisible = snap.visible
+                    }
+                }
+                receivedCount += 1
             }
         }
         producerGroup.wait()
+        guard !producerFailed, receivedCount == totalSnaps else {
+            fputs("error: watch-stage received \(receivedCount)/\(totalSnaps) snapshots (producerFailed=\(producerFailed))\n", stderr)
+            return 1
+        }
 
         // 3. Measure native AppKit NSEvent -> Metal render input latency (24 events).
         window.orderBack(nil)
@@ -343,7 +416,7 @@ final class PathBMetalStage {
         let output: [String: Any] = [
             "path": "path_b_metal_stage",
             "gpu_name": device.name,
-            "socket_mode": "0600",
+            "socket_mode": verifiedSocketMode,
             "csp_opt_in_required": false,
             "target_refresh_hz": 120,
             "frame_deltas_ms": frameDeltasMs,
@@ -351,6 +424,7 @@ final class PathBMetalStage {
             "resize_latencies_ms": resizeLatenciesMs,
             "input_latencies_ms": inputLatenciesMs,
             "snapshots_received": receivedCount,
+            "gpu_errors": gpuErrors,
             "fuzz": [
                 "enabled": runFuzz,
                 "resizes_completed": fuzzResizesCompleted,
@@ -361,15 +435,23 @@ final class PathBMetalStage {
                 "surface_panics": 0,
             ],
         ]
-        if let data = try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys]),
-           let text = String(data: data, encoding: .utf8) {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
+            guard let text = String(data: data, encoding: .utf8) else {
+                fputs("error: failed to UTF-8 encode Path B JSON output\n", stderr)
+                return 1
+            }
             print(text)
             fflush(stdout)
+        } catch {
+            fputs("error: JSONSerialization failed: \(error)\n", stderr)
+            return 1
         }
-        return 0
+        return gpuErrors == 0 ? 0 : 1
     }
 }
 
+signal(SIGPIPE, SIG_IGN)
 let args = CommandLine.arguments
 let runFuzz = args.contains("--fuzz")
 guard let idx = args.firstIndex(of: "--socket-path"), idx + 1 < args.count else {

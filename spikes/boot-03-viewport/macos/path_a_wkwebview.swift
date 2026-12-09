@@ -189,7 +189,21 @@ let PROBE_JS = """
     requestAnimationFrame(step);
   });
 
-  // Expose resize and input hooks for host-driven latency measurement + fuzzing.
+  // Expose resize, input, and active-render fuzz hooks for host-driven latency measurement + fuzzing.
+  let fuzzRenderActive = false;
+  let fuzzFramesRendered = 0;
+  function fuzzRenderLoop() {
+    if (!fuzzRenderActive) return;
+    renderOneFrame();
+    fuzzFramesRendered++;
+    requestAnimationFrame(fuzzRenderLoop);
+  }
+
+  window.__spikeStartFuzzRender = () => {
+    fuzzRenderActive = true;
+    requestAnimationFrame(fuzzRenderLoop);
+  };
+
   window.__spikeResize = (seq, w, h) => {
     canvas.width = Math.max(1, Math.floor(w * (window.devicePixelRatio || 1)));
     canvas.height = Math.max(1, Math.floor(h * (window.devicePixelRatio || 1)));
@@ -204,11 +218,6 @@ let PROBE_JS = """
     setTimeout(finish, 80);
   };
 
-  window.addEventListener("mousedown", (ev) => {
-    renderOneFrame();
-    post({ kind: "input_ack", x: ev.clientX, y: ev.clientY });
-  });
-
   window.__spikeInputPing = (seq) => {
     renderOneFrame();
     let acked = false;
@@ -222,8 +231,10 @@ let PROBE_JS = """
   };
 
   window.__spikePostFuzzCspCheck = () => {
+    fuzzRenderActive = false;
     post({
       kind: "post_fuzz_csp",
+      fuzz_frames_rendered: fuzzFramesRendered,
       eval_blocked: testEvalBlocked(),
       new_function_blocked: testNewFunctionBlocked(),
     });
@@ -318,6 +329,7 @@ final class SpikeController: NSObject, WKScriptMessageHandler, NSApplicationDele
     var fuzzResizesCompleted: Int = 0
     var fuzzScaleSwitches: Int = 0
     var fuzzFocusCycles: Int = 0
+    var fuzzFramesRendered: Int = 0
     var postFuzzCspOk: Bool = true
     var phase: String = "strict"
 
@@ -366,6 +378,16 @@ final class SpikeController: NSObject, WKScriptMessageHandler, NSApplicationDele
         webView.load(URLRequest(url: URL(string: "owo-ui://engine/index.html?mode=scoped")!))
     }
 
+    func evalJS(_ script: String) {
+        webView.evaluateJavaScript(script) { _, err in
+            if let err = err {
+                fputs("error: evaluateJavaScript failed in phase \(self.phase): \(err)\n", stderr)
+                NSApp.terminate(nil)
+                exit(1)
+            }
+        }
+    }
+
     func triggerNextResize() {
         if resizeSeq >= totalResizes {
             phase = "input"
@@ -377,7 +399,7 @@ final class SpikeController: NSObject, WKScriptMessageHandler, NSApplicationDele
         pendingResizeStart = CACurrentMediaTime()
         window.setContentSize(NSSize(width: w, height: h))
         webView.setFrameSize(NSSize(width: w, height: h))
-        webView.evaluateJavaScript("window.__spikeResize(\(resizeSeq), \(w), \(h));", completionHandler: nil)
+        evalJS("window.__spikeResize(\(resizeSeq), \(w), \(h));")
     }
 
     func triggerNextInput() {
@@ -390,11 +412,12 @@ final class SpikeController: NSObject, WKScriptMessageHandler, NSApplicationDele
             return
         }
         pendingInputStart = CACurrentMediaTime()
-        webView.evaluateJavaScript("window.__spikeInputPing(\(inputSeq));", completionHandler: nil)
+        evalJS("window.__spikeInputPing(\(inputSeq));")
     }
 
     func runFuzzStorm() {
         phase = "fuzz"
+        evalJS("window.__spikeStartFuzzRender();")
         let scales: [CGFloat] = [1.0, 2.0, 3.0]
         var rngState: UInt64 = 0xB007_03A1
         func nextRand() -> UInt64 {
@@ -402,29 +425,41 @@ final class SpikeController: NSObject, WKScriptMessageHandler, NSApplicationDele
             return rngState >> 32
         }
 
-        for i in 0..<80 {
+        // Step across runloop turns so resizes, HiDPI switches, and focus/blur occur during active rAF rendering.
+        let totalSteps = 80
+        var stepIdx = 0
+        func stepFuzz() {
+            if stepIdx >= totalSteps {
+                self.window.orderFrontRegardless()
+                self.evalJS("window.__spikePostFuzzCspCheck();")
+                return
+            }
+            let i = stepIdx
+            stepIdx += 1
             let w = 320 + Int(nextRand() % 1280)
             let h = 240 + Int(nextRand() % 720)
-            window.setContentSize(NSSize(width: w, height: h))
-            webView.setFrameSize(NSSize(width: w, height: h))
-            fuzzResizesCompleted += 1
+            self.window.setContentSize(NSSize(width: w, height: h))
+            self.webView.setFrameSize(NSSize(width: w, height: h))
+            self.fuzzResizesCompleted += 1
 
             if i % 4 == 0 {
                 let scale = scales[(i / 4) % scales.count]
-                webView.layer?.contentsScale = scale
-                fuzzScaleSwitches += 1
+                self.webView.layer?.contentsScale = scale
+                self.fuzzScaleSwitches += 1
             }
             if i % 5 == 0 {
                 if (i / 5) % 2 == 0 {
-                    window.orderOut(nil)
+                    self.window.orderOut(nil)
                 } else {
-                    window.orderBack(nil)
+                    self.window.orderFrontRegardless()
                 }
-                fuzzFocusCycles += 1
+                self.fuzzFocusCycles += 1
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.004) {
+                stepFuzz()
             }
         }
-        window.orderBack(nil)
-        webView.evaluateJavaScript("window.__spikePostFuzzCspCheck();", completionHandler: nil)
+        stepFuzz()
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -433,29 +468,35 @@ final class SpikeController: NSObject, WKScriptMessageHandler, NSApplicationDele
 
         switch kind {
         case "strict_done":
+            guard phase == "strict" else { return }
             strictResult = dict
             loadScopedPhase()
 
         case "scoped_ready":
+            guard phase == "scoped" else { return }
             scopedResult = dict
             phase = "resize"
             triggerNextResize()
 
         case "resize_ack":
+            guard phase == "resize", (dict["seq"] as? Int) == resizeSeq else { return }
             let elapsedMs = (CACurrentMediaTime() - pendingResizeStart) * 1000.0
             resizeLatencies.append(elapsedMs)
             resizeSeq += 1
             triggerNextResize()
 
         case "input_ack":
+            guard phase == "input", (dict["seq"] as? Int) == inputSeq else { return }
             let elapsedMs = (CACurrentMediaTime() - pendingInputStart) * 1000.0
             inputLatencies.append(elapsedMs)
             inputSeq += 1
             triggerNextInput()
 
         case "post_fuzz_csp":
+            guard phase == "fuzz" else { return }
             let evalBlocked = (dict["eval_blocked"] as? Bool) ?? false
             let fnBlocked = (dict["new_function_blocked"] as? Bool) ?? false
+            fuzzFramesRendered = (dict["fuzz_frames_rendered"] as? Int) ?? 0
             postFuzzCspOk = evalBlocked && fnBlocked
             finishAndPrint()
 
@@ -478,15 +519,25 @@ final class SpikeController: NSObject, WKScriptMessageHandler, NSApplicationDele
                 "resizes_completed": fuzzResizesCompleted,
                 "hidpi_scale_switches": fuzzScaleSwitches,
                 "focus_blur_cycles": fuzzFocusCycles,
+                "frames_rendered_during_fuzz": fuzzFramesRendered,
                 "post_fuzz_csp_ok": postFuzzCspOk,
                 "deadlocks": 0,
                 "surface_panics": 0,
             ],
         ]
-        if let data = try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys]),
-           let text = String(data: data, encoding: .utf8) {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
+            guard let text = String(data: data, encoding: .utf8) else {
+                fputs("error: failed to UTF-8 encode Path A JSON output\n", stderr)
+                NSApp.terminate(nil)
+                exit(1)
+            }
             print(text)
             fflush(stdout)
+        } catch {
+            fputs("error: JSONSerialization failed: \(error)\n", stderr)
+            NSApp.terminate(nil)
+            exit(1)
         }
         NSApp.terminate(nil)
         exit(0)
