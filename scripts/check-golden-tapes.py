@@ -2,13 +2,13 @@
 """Fail-closed additive-only guard for golden .tape replay baselines.
 
 Compares <base>..<head> via `git diff --raw -z --no-renames` so renames,
-binary patches, whitespace, quotes, leading dashes, and case variants cannot
-bypass verification.
+binary patches, whitespace, quotes, leading dashes, case collisions, and
+non-UTF-8 paths cannot bypass verification.
 
 Exit codes:
   0  No golden .tape violations (only strictly additive 100644 .tape files).
-  1  One or more policy violations detected (deleted, modified, renamed,
-     type-changed, symlinked, gitlink, or non-100644 .tape).
+  1  One or more policy violations detected (deleted, modified, type-changed,
+     symlinked, gitlink, non-100644, symlink-ancestor, or case-collision .tape).
   2  Invalid CLI arguments, invalid git refs, or git subprocess error.
 """
 
@@ -37,13 +37,21 @@ class GuardError(RuntimeError):
     """Raised on invalid input or git failure (exits 2)."""
 
 
+def _safe_display(path: str) -> str:
+    """Convert surrogate-escaped git paths to valid UTF-8 for JSON/stderr."""
+    return path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="backslashreplace")
+
+
 def _run_git_bytes(repo: Path, args: list[str]) -> bytes:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(repo),
-        capture_output=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo),
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, ValueError) as exc:
+        raise GuardError(f"failed to execute git: {exc}") from exc
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()
         raise GuardError(f"git {' '.join(args)} failed (rc={proc.returncode}): {stderr}")
@@ -51,7 +59,7 @@ def _run_git_bytes(repo: Path, args: list[str]) -> bytes:
 
 
 def _resolve_commit(repo: Path, ref: str, *, allow_zero: bool = False) -> str:
-    if not ref or ref.startswith("-"):
+    if not ref or ref.startswith("-") or "\x00" in ref:
         raise GuardError(f"invalid git ref: {ref!r}")
     if allow_zero and ref == ZERO_SHA:
         return EMPTY_TREE_SHA
@@ -79,10 +87,10 @@ def _parse_raw_z_diff(raw: bytes) -> list[dict[str, str]]:
         meta = tokens[idx].decode("utf-8", errors="surrogateescape")
         idx += 1
         if not meta.startswith(":"):
-            raise GuardError(f"unexpected git diff --raw record header: {meta!r}")
+            raise GuardError(f"unexpected git diff --raw record header: {_safe_display(meta)!r}")
         parts = meta[1:].split(" ")
         if len(parts) != 5:
-            raise GuardError(f"malformed git diff --raw metadata: {meta!r}")
+            raise GuardError(f"malformed git diff --raw metadata: {_safe_display(meta)!r}")
         src_mode, dst_mode, src_sha, dst_sha, status = parts
         if idx >= len(tokens):
             raise GuardError("truncated git diff --raw -z stream (missing path)")
@@ -105,11 +113,13 @@ def _parse_raw_z_diff(raw: bytes) -> list[dict[str, str]]:
     return entries
 
 
-def _list_tree_symlinks(repo: Path, tree_ref: str) -> set[str]:
+def _inspect_head_tree(repo: Path, tree_ref: str) -> tuple[set[str], dict[str, list[str]]]:
+    """Return (symlink_paths, casefolded_tape_paths) for tree_ref."""
     raw = _run_git_bytes(repo, ["ls-tree", "-r", "-z", tree_ref])
     if not raw:
-        return set()
+        return set(), {}
     symlinks: set[str] = set()
+    tapes_by_fold: dict[str, list[str]] = {}
     for entry in raw.split(b"\x00"):
         if not entry:
             continue
@@ -121,7 +131,9 @@ def _list_tree_symlinks(repo: Path, tree_ref: str) -> set[str]:
         mode = header.split(" ", 1)[0]
         if mode == "120000":
             symlinks.add(path)
-    return symlinks
+        if _is_tape_path(path):
+            tapes_by_fold.setdefault(path.casefold(), []).append(path)
+    return symlinks, tapes_by_fold
 
 
 def _has_symlink_ancestor(path: str, symlinks: set[str]) -> bool:
@@ -161,26 +173,23 @@ def evaluate_diff(repo: Path, base_ref: str, head_ref: str) -> dict[str, Any]:
         if status == "A":
             if dst_mode == "120000":
                 violations.append(
-                    {"path": path, "status": status, "mode": dst_mode, "reason": "symlink-tape"}
+                    {"path": _safe_display(path), "status": status, "mode": dst_mode, "reason": "symlink-tape"}
                 )
             elif dst_mode == "160000":
                 violations.append(
-                    {"path": path, "status": status, "mode": dst_mode, "reason": "gitlink-tape"}
+                    {"path": _safe_display(path), "status": status, "mode": dst_mode, "reason": "gitlink-tape"}
                 )
             elif dst_mode != "100644":
                 violations.append(
-                    {"path": path, "status": status, "mode": dst_mode, "reason": "invalid-mode"}
+                    {"path": _safe_display(path), "status": status, "mode": dst_mode, "reason": "invalid-mode"}
                 )
             else:
                 added_tapes.append(path)
         else:
-            if status.startswith("R"):
-                reason = "renamed"
-            else:
-                reason = STATUS_REASONS.get(status, f"disallowed-status:{status}")
+            reason = STATUS_REASONS.get(status, f"disallowed-status:{status}")
             violations.append(
                 {
-                    "path": path,
+                    "path": _safe_display(path),
                     "status": status,
                     "mode": dst_mode,
                     "reason": reason,
@@ -188,20 +197,29 @@ def evaluate_diff(repo: Path, base_ref: str, head_ref: str) -> dict[str, Any]:
             )
 
     if added_tapes:
-        symlinks = _list_tree_symlinks(repo, head_commit)
+        symlinks, tapes_by_fold = _inspect_head_tree(repo, head_commit)
         safe_added: list[str] = []
         for path in added_tapes:
             if _has_symlink_ancestor(path, symlinks):
                 violations.append(
                     {
-                        "path": path,
+                        "path": _safe_display(path),
                         "status": "A",
                         "mode": "100644",
                         "reason": "symlink-ancestor",
                     }
                 )
+            elif len(tapes_by_fold.get(path.casefold(), ())) > 1:
+                violations.append(
+                    {
+                        "path": _safe_display(path),
+                        "status": "A",
+                        "mode": "100644",
+                        "reason": "case-collision",
+                    }
+                )
             else:
-                safe_added.append(path)
+                safe_added.append(_safe_display(path))
         added_tapes = safe_added
 
     return {
@@ -224,7 +242,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        result = evaluate_diff(Path(args.repo).resolve(), args.base, args.head)
+        if "\x00" in args.repo:
+            raise GuardError("invalid repository path: contains NUL byte")
+        try:
+            repo_path = Path(args.repo).resolve()
+        except (OSError, ValueError) as exc:
+            raise GuardError(f"invalid repository path: {exc}") from exc
+        result = evaluate_diff(repo_path, args.base, args.head)
     except GuardError as exc:
         if args.json:
             print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
