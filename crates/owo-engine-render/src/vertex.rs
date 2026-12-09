@@ -37,11 +37,23 @@ const _: () = {
     assert!(core::mem::size_of::<PackedVertex8>() == 8);
 };
 
-/// `wgpu::VertexBufferLayout` for [`PackedVertex12`] (`3 x u32` packed integer fetch).
-pub const VERTEX_12_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Uint32x3];
+const VERTEX_12_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Uint32x3];
+const VERTEX_8_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Uint32x2];
 
-/// `wgpu::VertexBufferLayout` for [`PackedVertex8`] (`2 x u32` packed integer fetch).
-pub const VERTEX_8_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Uint32x2];
+#[inline]
+fn unpack_render_vertex_pos_normal(v: &RenderVertex) -> ([f32; 3], [f32; 3]) {
+    let local_pos = [
+        (v.pos[0] as f64 * FIXED_16_SCALE_F64) as f32,
+        (v.pos[1] as f64 * FIXED_16_SCALE_F64) as f32,
+        (v.pos[2] as f64 * FIXED_16_SCALE_F64) as f32,
+    ];
+    let normal = [
+        v.normal[0] as f32 / 32_767.0,
+        v.normal[1] as f32 / 32_767.0,
+        v.normal[2] as f32 / 32_767.0,
+    ];
+    (local_pos, normal)
+}
 
 impl PackedVertex12 {
     /// Vertex buffer layout descriptor for `wgpu` pipelines.
@@ -81,16 +93,7 @@ impl PackedVertex12 {
         palette_idx: u8,
         flags: u8,
     ) -> Self {
-        let local_pos = [
-            (v.pos[0] as f64 * FIXED_16_SCALE_F64) as f32,
-            (v.pos[1] as f64 * FIXED_16_SCALE_F64) as f32,
-            (v.pos[2] as f64 * FIXED_16_SCALE_F64) as f32,
-        ];
-        let normal = [
-            v.normal[0] as f32 / 32_767.0,
-            v.normal[1] as f32 / 32_767.0,
-            v.normal[2] as f32 / 32_767.0,
-        ];
+        let (local_pos, normal) = unpack_render_vertex_pos_normal(v);
         let uv = [v.uv[0] as f32 / 65_535.0, v.uv[1] as f32 / 65_535.0];
         Self::pack(local_pos, normal, uv, palette_idx, flags, quant_scale)
     }
@@ -99,12 +102,6 @@ impl PackedVertex12 {
     #[inline]
     pub fn unpack_pos(self, quant_scale: f32) -> [f32; 3] {
         dequantize_pos_i16(self.pos, quant_scale)
-    }
-
-    /// Unpack octahedral `i8x2` normal back to an approximate unit vector.
-    #[inline]
-    pub fn unpack_normal(self) -> [f32; 3] {
-        decode_octahedral_i8(self.normal_oct)
     }
 }
 
@@ -129,16 +126,7 @@ impl PackedVertex8 {
 
     /// Pack an `.lpak` [`RenderVertex`] into 8 bytes.
     pub fn from_render_vertex(v: &RenderVertex, quant_scale: f32, palette_idx: u8) -> Self {
-        let local_pos = [
-            (v.pos[0] as f64 * FIXED_16_SCALE_F64) as f32,
-            (v.pos[1] as f64 * FIXED_16_SCALE_F64) as f32,
-            (v.pos[2] as f64 * FIXED_16_SCALE_F64) as f32,
-        ];
-        let normal = [
-            v.normal[0] as f32 / 32_767.0,
-            v.normal[1] as f32 / 32_767.0,
-            v.normal[2] as f32 / 32_767.0,
-        ];
+        let (local_pos, normal) = unpack_render_vertex_pos_normal(v);
         Self::pack(local_pos, normal, palette_idx, quant_scale)
     }
 
@@ -146,12 +134,6 @@ impl PackedVertex8 {
     #[inline]
     pub fn unpack_pos(self, quant_scale: f32) -> [f32; 3] {
         dequantize_pos_i16(self.pos, quant_scale)
-    }
-
-    /// Unpack 4+4-bit octahedral normal back to an approximate unit vector.
-    #[inline]
-    pub fn unpack_normal(self) -> [f32; 3] {
-        decode_octahedral_u8(self.normal_packed)
     }
 }
 

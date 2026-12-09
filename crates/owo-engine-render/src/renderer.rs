@@ -10,8 +10,7 @@ use crate::error::RenderError;
 use crate::mega_buffer::{MegaBuffer, MeshHandle, VertexLayoutKind};
 use crate::palette::PaletteLut;
 use crate::present::{
-    FrameSignature, IdleTracker, InstanceHashInput, PresentationConfig, build_surface_config,
-    compute_frame_signature,
+    FrameSignature, IdleTracker, PresentationConfig, build_surface_config, compute_frame_signature,
 };
 use crate::rebase::{CameraState, compute_camera_matrices, model_matrix_camera_relative};
 use crate::shadow::{DEFAULT_SHADOW_MAP_SIZE, DirectionalLight, compute_texel_snapped_light_vp};
@@ -154,7 +153,6 @@ impl GpuInstance {
 }
 
 struct DrawBatch {
-    mesh: MeshHandle,
     layout: VertexLayoutKind,
     vertex_byte_offset: u64,
     index_offset: u32,
@@ -193,6 +191,7 @@ pub struct CoreRenderer {
     instance_capacity: usize,
     mega_buffer: MegaBuffer,
     palette: PaletteLut,
+    palette_hash: [u8; 32],
     palette_dirty: bool,
     idle_tracker: IdleTracker,
     offscreen: Option<OffscreenTargets>,
@@ -267,6 +266,7 @@ impl CoreRenderer {
         });
 
         let palette = PaletteLut::default_retro();
+        let palette_hash = palette.content_hash();
         let palette_uniform = palette.to_gpu_uniform();
         let palette_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("owo-palette-lut-uniform"),
@@ -455,6 +455,7 @@ impl CoreRenderer {
             instance_capacity: initial_instance_cap,
             mega_buffer,
             palette,
+            palette_hash,
             palette_dirty: false,
             idle_tracker: IdleTracker::new(),
             offscreen: None,
@@ -519,6 +520,7 @@ impl CoreRenderer {
     /// Swap the active 256-entry Palette LUT cleanly (marks GPU uniform dirty and invalidates idle).
     pub fn set_palette(&mut self, palette: PaletteLut) {
         if self.palette != palette {
+            self.palette_hash = palette.content_hash();
             self.palette = palette;
             self.palette_dirty = true;
             self.idle_tracker.mark_dirty();
@@ -528,6 +530,7 @@ impl CoreRenderer {
     /// Configure a `wgpu::Surface` for 120 Hz Metal / WebGPU presentation.
     ///
     /// Returns `Ok(false)` when `width == 0 || height == 0` (safe zero-viewport no-op).
+    /// Returns `Err(RenderError::SurfaceError)` if the surface cannot match this renderer's `color_format`.
     pub fn configure_surface(
         &mut self,
         surface: &wgpu::Surface<'_>,
@@ -535,10 +538,25 @@ impl CoreRenderer {
         width: u32,
         height: u32,
     ) -> Result<bool, RenderError> {
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(4096);
+        let clamped_w = width.min(max_dim);
+        let clamped_h = height.min(max_dim);
         let caps = surface.get_capabilities(adapter);
-        let Some(cfg) = build_surface_config(&caps, width, height, self.config.presentation) else {
+        let Some(cfg) = build_surface_config(
+            &caps,
+            clamped_w,
+            clamped_h,
+            self.config.presentation,
+            Some(self.color_format),
+        ) else {
             return Ok(false);
         };
+        if cfg.format != self.color_format {
+            return Err(RenderError::SurfaceError(format!(
+                "surface format {:?} does not match renderer pipeline format {:?}",
+                cfg.format, self.color_format
+            )));
+        }
         surface.configure(&self.device, &cfg);
         self.idle_tracker.mark_dirty();
         Ok(true)
@@ -569,22 +587,13 @@ impl CoreRenderer {
             return Ok(FrameOutcome::SkippedIdle { frame_hash: sig.0 });
         }
 
-        self.ensure_offscreen_targets(width, height);
         let (batches, gpu_instances, total_tris) = self.prepare_batches(&clamped_frame)?;
         self.upload_frame_state(&clamped_frame, &gpu_instances);
 
-        let color_view = self
-            .offscreen
-            .as_ref()
-            .expect("offscreen targets initialized")
-            .color_view
-            .clone();
-        let depth_view = self
-            .offscreen
-            .as_ref()
-            .expect("offscreen targets initialized")
-            .depth_view
-            .clone();
+        let (color_view, depth_view) = {
+            let targets = self.ensure_offscreen_targets(width, height);
+            (targets.color_view.clone(), targets.depth_view.clone())
+        };
 
         let stats = self.encode_and_submit(
             &color_view,
@@ -654,30 +663,31 @@ impl CoreRenderer {
                 )));
             }
         };
+        let tex_w = output.texture.width();
+        let tex_h = output.texture.height();
+        if tex_w == 0 || tex_h == 0 {
+            return Ok(FrameOutcome::SkippedZeroViewport);
+        }
         let color_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.ensure_surface_depth(width, height);
-        let depth_view = self
-            .surface_depth
-            .as_ref()
-            .expect("surface depth initialized")
-            .2
-            .clone();
+        let depth_view = self.ensure_surface_depth(tex_w, tex_h).clone();
 
-        let (batches, gpu_instances, total_tris) = self.prepare_batches(frame)?;
-        self.upload_frame_state(frame, &gpu_instances);
+        let mut sized_frame = *frame;
+        sized_frame.camera.viewport = [tex_w, tex_h];
+        let (batches, gpu_instances, total_tris) = self.prepare_batches(&sized_frame)?;
+        self.upload_frame_state(&sized_frame, &gpu_instances);
 
         let stats = self.encode_and_submit(
             &color_view,
             &depth_view,
-            frame.clear_color,
+            sized_frame.clear_color,
             &batches,
             gpu_instances.len() as u32,
             total_tris,
-            width,
-            height,
+            tex_w,
+            tex_h,
             sig,
         );
         self.queue.present(output);
@@ -686,35 +696,14 @@ impl CoreRenderer {
     }
 
     fn compute_signature(&self, frame: &SceneFrame<'_>) -> FrameSignature {
-        let pal_hash = self.palette.content_hash();
-        let inst_inputs: Vec<InstanceHashInput> = frame
-            .instances
-            .iter()
-            .take(MAX_INSTANCES_PER_FRAME)
-            .map(|inst| InstanceHashInput {
-                mesh_id: inst.mesh.0,
-                world_pos_bits: [
-                    inst.world_pos.x.to_bits(),
-                    inst.world_pos.y.to_bits(),
-                    inst.world_pos.z.to_bits(),
-                ],
-                rotation_bits: [
-                    inst.rotation.x().to_bits(),
-                    inst.rotation.y().to_bits(),
-                    inst.rotation.z().to_bits(),
-                    inst.rotation.w().to_bits(),
-                ],
-                scale: inst.scale,
-                palette_offset: inst.palette_offset,
-            })
-            .collect();
+        let cap = frame.instances.len().min(MAX_INSTANCES_PER_FRAME);
         compute_frame_signature(
             &frame.camera,
             &frame.light,
             frame.clear_color,
-            &pal_hash,
+            &self.palette_hash,
             self.mega_buffer.generation(),
-            &inst_inputs,
+            &frame.instances[..cap],
         )
     }
 
@@ -722,13 +711,18 @@ impl CoreRenderer {
         &self,
         frame: &SceneFrame<'_>,
     ) -> Result<(Vec<DrawBatch>, Vec<GpuInstance>, u32), RenderError> {
-        // Group instances deterministically by MeshHandle so each unique mesh takes 1 instanced draw call.
-        let mut grouped: BTreeMap<MeshHandle, Vec<&DrawInstance>> = BTreeMap::new();
+        // Group deterministically by (VertexLayoutKind, MeshHandle) so pipeline switches happen at most once per pass.
+        let mut grouped: BTreeMap<(VertexLayoutKind, MeshHandle), Vec<&DrawInstance>> =
+            BTreeMap::new();
         for inst in frame.instances.iter().take(MAX_INSTANCES_PER_FRAME) {
-            if self.mega_buffer.get(inst.mesh).is_none() {
-                return Err(RenderError::InvalidMeshHandle(inst.mesh.0));
-            }
-            grouped.entry(inst.mesh).or_default().push(inst);
+            let slice = self
+                .mega_buffer
+                .get(inst.mesh)
+                .ok_or(RenderError::InvalidMeshHandle(inst.mesh.0))?;
+            grouped
+                .entry((slice.layout, inst.mesh))
+                .or_default()
+                .push(inst);
         }
 
         let mut batches = Vec::with_capacity(grouped.len());
@@ -736,7 +730,7 @@ impl CoreRenderer {
             Vec::with_capacity(frame.instances.len().min(MAX_INSTANCES_PER_FRAME));
         let mut total_tris = 0u32;
 
-        for (mesh, list) in grouped {
+        for ((_layout, mesh), list) in grouped {
             let Some(slice) = self.mega_buffer.get(mesh) else {
                 continue;
             };
@@ -763,7 +757,6 @@ impl CoreRenderer {
             total_tris =
                 total_tris.saturating_add((slice.index_count / 3).saturating_mul(instance_count));
             batches.push(DrawBatch {
-                mesh,
                 layout: slice.layout,
                 vertex_byte_offset: slice.vertex_byte_offset,
                 index_offset: slice.index_offset,
@@ -823,14 +816,21 @@ impl CoreRenderer {
         } else {
             0.0025
         };
+        let sanitize_color = |c: f32| {
+            if c.is_finite() {
+                c.clamp(0.0, 4.0)
+            } else {
+                1.0
+            }
+        };
         let uniform = FrameUniform {
             view_proj: cam_mats.view_proj,
             light_view_proj: shadow_proj.light_view_proj,
             light_dir_and_bias: [dir[0], dir[1], dir[2], bias],
             light_color_and_ambient: [
-                frame.light.color[0].clamp(0.0, 4.0) * intensity,
-                frame.light.color[1].clamp(0.0, 4.0) * intensity,
-                frame.light.color[2].clamp(0.0, 4.0) * intensity,
+                sanitize_color(frame.light.color[0]) * intensity,
+                sanitize_color(frame.light.color[1]) * intensity,
+                sanitize_color(frame.light.color[2]) * intensity,
                 ambient,
             ],
             shadow_params: [1.0 / self.shadow_map_size as f32, 0.0, 0.0, 0.0],
@@ -884,29 +884,15 @@ impl CoreRenderer {
             ) && !batches.is_empty()
             {
                 pass.set_bind_group(0, &self.frame_palette_bg, &[]);
-                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-
-                let mut active_layout: Option<VertexLayoutKind> = None;
-                for b in batches {
-                    let _ = b.mesh;
-                    if active_layout != Some(b.layout) {
-                        match b.layout {
-                            VertexLayoutKind::Packed12 => {
-                                pass.set_pipeline(&self.shadow_pipeline_12)
-                            }
-                            VertexLayoutKind::Packed8 => pass.set_pipeline(&self.shadow_pipeline_8),
-                        }
-                        active_layout = Some(b.layout);
-                    }
-                    pass.set_vertex_buffer(0, vb.slice(b.vertex_byte_offset..));
-                    pass.draw_indexed(
-                        b.index_offset..(b.index_offset + b.index_count),
-                        0,
-                        b.instance_start..(b.instance_start + b.instance_count),
-                    );
-                    shadow_draws = shadow_draws.saturating_add(1);
-                }
+                shadow_draws = draw_batches(
+                    &mut pass,
+                    vb,
+                    ib,
+                    &self.instance_buffer,
+                    batches,
+                    &self.shadow_pipeline_12,
+                    &self.shadow_pipeline_8,
+                );
             }
         }
 
@@ -969,26 +955,15 @@ impl CoreRenderer {
             {
                 pass.set_bind_group(0, &self.frame_palette_bg, &[]);
                 pass.set_bind_group(1, &self.shadow_bg, &[]);
-                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-
-                let mut active_layout: Option<VertexLayoutKind> = None;
-                for b in batches {
-                    if active_layout != Some(b.layout) {
-                        match b.layout {
-                            VertexLayoutKind::Packed12 => pass.set_pipeline(&self.main_pipeline_12),
-                            VertexLayoutKind::Packed8 => pass.set_pipeline(&self.main_pipeline_8),
-                        }
-                        active_layout = Some(b.layout);
-                    }
-                    pass.set_vertex_buffer(0, vb.slice(b.vertex_byte_offset..));
-                    pass.draw_indexed(
-                        b.index_offset..(b.index_offset + b.index_count),
-                        0,
-                        b.instance_start..(b.instance_start + b.instance_count),
-                    );
-                    main_draws = main_draws.saturating_add(1);
-                }
+                main_draws = draw_batches(
+                    &mut pass,
+                    vb,
+                    ib,
+                    &self.instance_buffer,
+                    batches,
+                    &self.main_pipeline_12,
+                    &self.main_pipeline_8,
+                );
             }
         }
 
@@ -1006,52 +981,53 @@ impl CoreRenderer {
         }
     }
 
-    fn ensure_offscreen_targets(&mut self, width: u32, height: u32) {
+    fn ensure_offscreen_targets(&mut self, width: u32, height: u32) -> &OffscreenTargets {
         let needs_recreate = match &self.offscreen {
             Some(t) => t.width != width || t.height != height,
             None => true,
         };
-        if !needs_recreate {
-            return;
-        }
-        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("owo-offscreen-color"),
-            size: wgpu::Extent3d {
+        if needs_recreate {
+            let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("owo-offscreen-color"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.color_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_tex =
+                create_depth_texture(&self.device, width, height, "owo-offscreen-depth");
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.offscreen = Some(OffscreenTargets {
                 width,
                 height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.color_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth_tex = create_depth_texture(&self.device, width, height, "owo-offscreen-depth");
-        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.offscreen = Some(OffscreenTargets {
-            width,
-            height,
-            color_tex,
-            color_view,
-            depth_view,
-        });
+                color_tex,
+                color_view,
+                depth_view,
+            });
+        }
+        self.offscreen.as_ref().unwrap()
     }
 
-    fn ensure_surface_depth(&mut self, width: u32, height: u32) {
+    fn ensure_surface_depth(&mut self, width: u32, height: u32) -> &wgpu::TextureView {
         let needs_recreate = match &self.surface_depth {
             Some((w, h, _)) => *w != width || *h != height,
             None => true,
         };
-        if !needs_recreate {
-            return;
+        if needs_recreate {
+            let depth_tex = create_depth_texture(&self.device, width, height, "owo-surface-depth");
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.surface_depth = Some((width, height, depth_view));
         }
-        let depth_tex = create_depth_texture(&self.device, width, height, "owo-surface-depth");
-        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.surface_depth = Some((width, height, depth_view));
+        &self.surface_depth.as_ref().unwrap().2
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1105,7 +1081,9 @@ impl CoreRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
         rx.recv()
             .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?
             .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
@@ -1122,6 +1100,38 @@ impl CoreRenderer {
         readback_buf.unmap();
         Ok(pixels)
     }
+}
+
+fn draw_batches<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    vb: &'a wgpu::Buffer,
+    ib: &'a wgpu::Buffer,
+    instance_buf: &'a wgpu::Buffer,
+    batches: &[DrawBatch],
+    pipeline_12: &'a wgpu::RenderPipeline,
+    pipeline_8: &'a wgpu::RenderPipeline,
+) -> u32 {
+    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint16);
+    pass.set_vertex_buffer(1, instance_buf.slice(..));
+    let mut active_layout: Option<VertexLayoutKind> = None;
+    let mut draws = 0u32;
+    for b in batches {
+        if active_layout != Some(b.layout) {
+            match b.layout {
+                VertexLayoutKind::Packed12 => pass.set_pipeline(pipeline_12),
+                VertexLayoutKind::Packed8 => pass.set_pipeline(pipeline_8),
+            }
+            active_layout = Some(b.layout);
+        }
+        pass.set_vertex_buffer(0, vb.slice(b.vertex_byte_offset..));
+        pass.draw_indexed(
+            b.index_offset..(b.index_offset + b.index_count),
+            0,
+            b.instance_start..(b.instance_start + b.instance_count),
+        );
+        draws = draws.saturating_add(1);
+    }
+    draws
 }
 
 fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {

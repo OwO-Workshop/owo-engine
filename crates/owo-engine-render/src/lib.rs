@@ -18,14 +18,14 @@ pub use mega_buffer::{
 };
 pub use palette::{GpuPaletteUniform, PaletteLut};
 pub use present::{
-    FrameSignature, IdleTracker, InstanceHashInput, PresentationConfig, TARGET_METAL_REFRESH_HZ,
-    build_surface_config, compute_frame_signature, select_present_mode,
+    FrameSignature, IdleTracker, PresentationConfig, TARGET_METAL_REFRESH_HZ, build_surface_config,
+    compute_frame_signature, select_present_mode,
 };
 pub use rebase::{
     CameraMatrices, CameraState, DEFAULT_FAR_PLANE, DEFAULT_FOV_Y_RAD, DEFAULT_NEAR_PLANE,
     FIXED_16_SCALE_F64, camera_relative_view_matrix, compute_camera_matrices, fx_quat_to_f32,
-    mat4_mul, mat4_mul_point, mat4_ortho_rh, mat4_perspective_rh, model_matrix_camera_relative,
-    quat_to_mat3_f32, rebase_world_to_camera_f32,
+    mat4_mul, mat4_ortho_rh, mat4_perspective_rh, model_matrix_camera_relative, quat_to_mat3_f32,
+    rebase_world_to_camera_f32,
 };
 pub use renderer::{
     CoreRenderer, DEPTH_FORMAT, DrawInstance, FrameOutcome, FrameStats, MAX_DRAW_CALLS_BUDGET,
@@ -35,7 +35,6 @@ pub use shadow::{
     DEFAULT_SHADOW_MAP_SIZE, DirectionalLight, ShadowProjection, compute_texel_snapped_light_vp,
 };
 pub use vertex::{
-    DEFAULT_QUANT_SCALE, PackedVertex8, PackedVertex12, VERTEX_8_ATTRS, VERTEX_12_ATTRS,
-    decode_octahedral_i8, decode_octahedral_u8, dequantize_pos_i16, encode_octahedral_i8,
-    encode_octahedral_u8, quantize_pos_i16,
+    DEFAULT_QUANT_SCALE, PackedVertex8, PackedVertex12, decode_octahedral_i8, decode_octahedral_u8,
+    dequantize_pos_i16, encode_octahedral_i8, encode_octahedral_u8, quantize_pos_i16,
 };

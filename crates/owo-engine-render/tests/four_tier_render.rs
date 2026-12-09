@@ -21,6 +21,104 @@ use owo_engine_render::{
 };
 use owo_engine_sim::VisualCamera;
 
+fn unit_cube_faces() -> [([[f32; 3]; 4], [f32; 3]); 6] {
+    [
+        (
+            [
+                [-0.5, -0.5, 0.5],
+                [0.5, -0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            [
+                [0.5, -0.5, -0.5],
+                [-0.5, -0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [0.5, 0.5, -0.5],
+            ],
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            [
+                [-0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, 0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+            [0.0, 1.0, 0.0],
+        ),
+        (
+            [
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, -0.5, 0.5],
+                [-0.5, -0.5, 0.5],
+            ],
+            [0.0, -1.0, 0.0],
+        ),
+        (
+            [
+                [0.5, -0.5, 0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [0.5, 0.5, 0.5],
+            ],
+            [1.0, 0.0, 0.0],
+        ),
+        (
+            [
+                [-0.5, -0.5, -0.5],
+                [-0.5, -0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+            [-1.0, 0.0, 0.0],
+        ),
+    ]
+}
+
+fn push_unit_cube_12(mb: &mut MegaBuffer, palette_idx: u8) -> Result<MeshHandle, RenderError> {
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut verts = Vec::with_capacity(24);
+    let mut inds = Vec::with_capacity(36);
+    for (face_i, (corners, normal)) in unit_cube_faces().into_iter().enumerate() {
+        let base = (face_i * 4) as u16;
+        for (c, uv) in corners.into_iter().zip(uvs) {
+            verts.push(PackedVertex12::pack(
+                c,
+                normal,
+                uv,
+                palette_idx,
+                0,
+                DEFAULT_QUANT_SCALE,
+            ));
+        }
+        inds.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    mb.push_mesh_12(&verts, &inds, DEFAULT_QUANT_SCALE)
+}
+
+fn push_unit_cube_8(mb: &mut MegaBuffer, palette_idx: u8) -> Result<MeshHandle, RenderError> {
+    let mut verts = Vec::with_capacity(24);
+    let mut inds = Vec::with_capacity(36);
+    for (face_i, (corners, normal)) in unit_cube_faces().into_iter().enumerate() {
+        let base = (face_i * 4) as u16;
+        for c in corners {
+            verts.push(PackedVertex8::pack(
+                c,
+                normal,
+                palette_idx,
+                DEFAULT_QUANT_SCALE,
+            ));
+        }
+        inds.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    mb.push_mesh_8(&verts, &inds, DEFAULT_QUANT_SCALE)
+}
+
 // ============================================================================
 // Tier 1: Unit (< 1 s)
 // ============================================================================
@@ -194,12 +292,12 @@ fn tier1_texel_snapped_shadow_eliminates_subtexel_swim() {
 #[test]
 fn tier1_mega_buffer_bounds_and_present_policy() {
     let mut mb = MegaBuffer::new(128, 36);
-    let h1 = mb.push_unit_cube_8(10);
+    let h1 = push_unit_cube_8(&mut mb, 10);
     assert!(h1.is_err(), "24 * 8B = 192B must exceed 128B cap");
 
     let mut mb2 = MegaBuffer::with_default_capacities();
-    let m12 = mb2.push_unit_cube_12(249).expect("push 12B cube");
-    let m8 = mb2.push_unit_cube_8(232).expect("push 8B cube");
+    let m12 = push_unit_cube_12(&mut mb2, 249).expect("push 12B cube");
+    let m8 = push_unit_cube_8(&mut mb2, 232).expect("push 8B cube");
     assert_eq!(mb2.mesh_count(), 2);
     assert_eq!(mb2.get(m12).unwrap().layout, VertexLayoutKind::Packed12);
     assert_eq!(mb2.get(m8).unwrap().layout, VertexLayoutKind::Packed8);
@@ -219,8 +317,8 @@ fn tier1_mega_buffer_bounds_and_present_policy() {
         wgpu::PresentMode::Fifo
     );
     let empty_caps = wgpu::SurfaceCapabilities::default();
-    assert!(build_surface_config(&empty_caps, 0, 100, cfg).is_none());
-    assert!(build_surface_config(&empty_caps, 100, 0, cfg).is_none());
+    assert!(build_surface_config(&empty_caps, 0, 100, cfg, None).is_none());
+    assert!(build_surface_config(&empty_caps, 100, 0, cfg, None).is_none());
 
     // IdleTracker 0 Hz gating.
     let mut tracker = IdleTracker::new();
@@ -351,9 +449,9 @@ fn tier2_wgpu_metal_renderer_under_50_draw_calls_shadows_and_zero_hz_idle() {
     #[cfg(target_os = "macos")]
     assert_eq!(renderer.adapter_info().backend, wgpu::Backend::Metal);
 
-    let ground = renderer.mega_buffer_mut().push_unit_cube_12(236).unwrap(); // desert sand
-    let hero = renderer.mega_buffer_mut().push_unit_cube_12(249).unwrap(); // SxS red
-    let prop8 = renderer.mega_buffer_mut().push_unit_cube_8(243).unwrap(); // alpine pine
+    let ground = push_unit_cube_12(renderer.mega_buffer_mut(), 236).unwrap(); // desert sand
+    let hero = push_unit_cube_12(renderer.mega_buffer_mut(), 249).unwrap(); // SxS red
+    let prop8 = push_unit_cube_8(renderer.mega_buffer_mut(), 243).unwrap(); // alpine pine
     let lpak_sec = make_sample_lpak_render_section();
     let pal = renderer.palette().clone();
     let lpak_handles = renderer
@@ -449,8 +547,8 @@ fn tier2_directional_shadow_map_casts_visible_shadow() {
     })
     .expect("headless wgpu device");
 
-    let ground = renderer.mega_buffer_mut().push_unit_cube_12(255).unwrap(); // pure white ground
-    let occluder = renderer.mega_buffer_mut().push_unit_cube_12(249).unwrap();
+    let ground = push_unit_cube_12(renderer.mega_buffer_mut(), 255).unwrap(); // pure white ground
+    let occluder = push_unit_cube_12(renderer.mega_buffer_mut(), 249).unwrap();
 
     // Camera looking slightly downward at the ground plane centered at (0, -2, -8).
     let pitch = FxQuat::from_axis_angle(owo_engine_math::UnitVec3::X, Angle::from_degrees_int(-15));
@@ -534,9 +632,9 @@ fn tier3_large_coordinate_16000m_rebasing_zero_jitter_and_deterministic_frame() 
     })
     .expect("headless wgpu device");
 
-    let ground = renderer.mega_buffer_mut().push_unit_cube_12(236).unwrap();
-    let hero = renderer.mega_buffer_mut().push_unit_cube_12(249).unwrap();
-    let prop8 = renderer.mega_buffer_mut().push_unit_cube_8(243).unwrap();
+    let ground = push_unit_cube_12(renderer.mega_buffer_mut(), 236).unwrap();
+    let hero = push_unit_cube_12(renderer.mega_buffer_mut(), 249).unwrap();
+    let prop8 = push_unit_cube_8(renderer.mega_buffer_mut(), 243).unwrap();
     let lpak_sec = make_sample_lpak_render_section();
     let pal = renderer.palette().clone();
     let lpak_mesh = renderer
@@ -632,8 +730,8 @@ fn tier4_fuzz_extreme_cameras_zero_viewports_and_rapid_swaps() {
     .expect("headless wgpu device");
 
     let mut rng = XorShift64(0x0000_0000_C0DE_14F2);
-    let mut m12 = renderer.mega_buffer_mut().push_unit_cube_12(249).unwrap();
-    let mut m8 = renderer.mega_buffer_mut().push_unit_cube_8(236).unwrap();
+    let mut m12 = push_unit_cube_12(renderer.mega_buffer_mut(), 249).unwrap();
+    let mut m8 = push_unit_cube_8(renderer.mega_buffer_mut(), 236).unwrap();
 
     // 1. Explicit zero-sized viewports must never panic or trigger GPU validation errors.
     for vp in [[0, 0], [0, 128], [128, 0]] {
@@ -676,13 +774,9 @@ fn tier4_fuzz_extreme_cameras_zero_viewports_and_rapid_swaps() {
         // Rapid Mega-Buffer clear & re-upload every 4 steps
         if step % 4 == 0 {
             renderer.mega_buffer_mut().clear();
-            m12 = renderer
-                .mega_buffer_mut()
-                .push_unit_cube_12((rng.next_u64() & 0xFF) as u8)
+            m12 = push_unit_cube_12(renderer.mega_buffer_mut(), (rng.next_u64() & 0xFF) as u8)
                 .unwrap();
-            m8 = renderer
-                .mega_buffer_mut()
-                .push_unit_cube_8((rng.next_u64() & 0xFF) as u8)
+            m8 = push_unit_cube_8(renderer.mega_buffer_mut(), (rng.next_u64() & 0xFF) as u8)
                 .unwrap();
         }
         // Rapid Palette LUT swap every 3 steps
@@ -727,12 +821,12 @@ fn tier4_fuzz_extreme_cameras_zero_viewports_and_rapid_swaps() {
         let light = if step % 7 == 0 {
             DirectionalLight {
                 direction: [0.0, 0.0, 0.0],
+                color: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
                 intensity: f32::NAN,
                 ambient: f32::NEG_INFINITY,
                 shadow_half_extent: -5.0,
                 shadow_depth: 0.0,
                 shadow_bias: f32::NAN,
-                ..DirectionalLight::default()
             }
         } else {
             DirectionalLight::default()
@@ -745,8 +839,10 @@ fn tier4_fuzz_extreme_cameras_zero_viewports_and_rapid_swaps() {
                 rotation: FxQuat::IDENTITY,
                 scale: if step % 9 == 0 {
                     [f32::NAN, f32::INFINITY, 1.0]
+                } else if step % 11 == 0 {
+                    [0.0, 0.0, 0.0]
                 } else {
-                    [1.0, 1.0, 1.0]
+                    [1.0, 2.5, 0.5]
                 },
                 palette_offset: (step & 0xFF) as u8,
             },

@@ -5,6 +5,7 @@
 //! submission entirely (`0 Hz` idle), saving battery and thermal headroom on Apple Silicon.
 
 use crate::rebase::CameraState;
+use crate::renderer::DrawInstance;
 use crate::shadow::DirectionalLight;
 
 /// Native Apple Silicon ProMotion presentation target (`120 Hz`).
@@ -52,26 +53,27 @@ pub fn select_present_mode(available: &[wgpu::PresentMode]) -> wgpu::PresentMode
 
 /// Build a `wgpu::SurfaceConfiguration` configured for 120 Hz Metal / WebGPU presentation.
 ///
-/// Returns `None` if `width == 0 || height == 0` so callers never trigger a zero-size
-/// surface validation error.
+/// Prefers `preferred_format` when supported by `caps`, falling back to sRGB or the first
+/// advertised format. Returns `None` if `width == 0 || height == 0`.
 pub fn build_surface_config(
     caps: &wgpu::SurfaceCapabilities,
     width: u32,
     height: u32,
     config: PresentationConfig,
+    preferred_format: Option<wgpu::TextureFormat>,
 ) -> Option<wgpu::SurfaceConfiguration> {
     if width == 0 || height == 0 {
         return None;
     }
-    let format = caps
-        .formats
-        .iter()
-        .copied()
-        .find(|f| {
-            matches!(
-                f,
-                wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
-            )
+    let format = preferred_format
+        .filter(|pf| caps.formats.contains(pf))
+        .or_else(|| {
+            caps.formats.iter().copied().find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                )
+            })
         })
         .or_else(|| caps.formats.first().copied())
         .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
@@ -171,25 +173,15 @@ fn canonical_f32_bits(v: f32) -> u32 {
     }
 }
 
-/// Compact hashable projection of a draw instance for [`compute_frame_signature`].
-#[derive(Clone, Copy, Debug)]
-pub struct InstanceHashInput {
-    pub mesh_id: u32,
-    pub world_pos_bits: [i64; 3],
-    pub rotation_bits: [i32; 4],
-    pub scale: [f32; 3],
-    pub palette_offset: u8,
-}
-
-/// Hash a camera, light, clear color, palette hash, mega-buffer generation, and draw instances.
-#[allow(clippy::too_many_arguments)]
+/// Hash a camera, light, clear color, palette hash, mega-buffer generation, and draw instances
+/// without heap allocation so 120 Hz idle checks stay zero-allocation.
 pub fn compute_frame_signature(
     camera: &CameraState,
     light: &DirectionalLight,
     clear_color: [f32; 4],
     palette_hash: &[u8; 32],
     mega_generation: u64,
-    instance_data: &[InstanceHashInput],
+    instances: &[DrawInstance],
 ) -> FrameSignature {
     let mut h = blake3::Hasher::new();
     // Camera
@@ -228,15 +220,16 @@ pub fn compute_frame_signature(
     h.update(&mega_generation.to_le_bytes());
 
     // Instances
-    h.update(&(instance_data.len() as u64).to_le_bytes());
-    for inst in instance_data {
-        h.update(&inst.mesh_id.to_le_bytes());
-        for p in inst.world_pos_bits {
-            h.update(&p.to_le_bytes());
-        }
-        for r in inst.rotation_bits {
-            h.update(&r.to_le_bytes());
-        }
+    h.update(&(instances.len() as u64).to_le_bytes());
+    for inst in instances {
+        h.update(&inst.mesh.0.to_le_bytes());
+        h.update(&inst.world_pos.x.to_bits().to_le_bytes());
+        h.update(&inst.world_pos.y.to_bits().to_le_bytes());
+        h.update(&inst.world_pos.z.to_bits().to_le_bytes());
+        h.update(&inst.rotation.x().to_bits().to_le_bytes());
+        h.update(&inst.rotation.y().to_bits().to_le_bytes());
+        h.update(&inst.rotation.z().to_bits().to_le_bytes());
+        h.update(&inst.rotation.w().to_bits().to_le_bytes());
         for s in inst.scale {
             h.update(&canonical_f32_bits(s).to_le_bytes());
         }

@@ -63,6 +63,26 @@ fn decode_octahedral(oct: vec2<f32>) -> vec3<f32> {
     return normalize(vec3<f32>(x, y, z));
 }
 
+fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    if (len_sq > 1e-12) {
+        return v * inverseSqrt(len_sq);
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+// Since model = R * diag(sx, sy, sz), the inverse-transpose normal matrix is
+// [col0 / |col0|^2, col1 / |col1|^2, col2 / |col2|^2], handling non-uniform scale cleanly.
+fn transform_normal(model: mat4x4<f32>, local_normal: vec3<f32>) -> vec3<f32> {
+    let c0 = model[0].xyz;
+    let c1 = model[1].xyz;
+    let c2 = model[2].xyz;
+    let n0 = c0 / max(dot(c0, c0), 1e-12);
+    let n1 = c1 / max(dot(c1, c1), 1e-12);
+    let n2 = c2 / max(dot(c2, c2), 1e-12);
+    return safe_normalize(mat3x3<f32>(n0, n1, n2) * local_normal);
+}
+
 fn instance_model_matrix(inst: InstanceInput) -> mat4x4<f32> {
     return mat4x4<f32>(inst.model_col0, inst.model_col1, inst.model_col2, inst.model_col3);
 }
@@ -114,11 +134,10 @@ fn vs_main_12(
 
     let model = instance_model_matrix(inst);
     let cam_rel_pos = model * vec4<f32>(local_pos, 1.0);
-    let rot3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
 
     var out: VsOut;
     out.clip_pos = frame.view_proj * cam_rel_pos;
-    out.world_normal = normalize(rot3 * local_normal);
+    out.world_normal = transform_normal(model, local_normal);
     out.light_clip = frame.light_view_proj * cam_rel_pos;
     out.palette_idx = pal_idx;
     return out;
@@ -140,11 +159,10 @@ fn vs_main_8(
 
     let model = instance_model_matrix(inst);
     let cam_rel_pos = model * vec4<f32>(local_pos, 1.0);
-    let rot3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
 
     var out: VsOut;
     out.clip_pos = frame.view_proj * cam_rel_pos;
-    out.world_normal = normalize(rot3 * local_normal);
+    out.world_normal = transform_normal(model, local_normal);
     out.light_clip = frame.light_view_proj * cam_rel_pos;
     out.palette_idx = pal_idx;
     return out;
@@ -170,8 +188,8 @@ fn sample_shadow(light_clip: vec4<f32>, ndotl: f32) -> f32 {
 @fragment
 fn fs_main(vs_in: VsOut) -> @location(0) vec4<f32> {
     let base_color = palette.colors[vs_in.palette_idx & 0xFFu];
-    let n = normalize(vs_in.world_normal);
-    let to_light = normalize(-frame.light_dir_and_bias.xyz);
+    let n = safe_normalize(vs_in.world_normal);
+    let to_light = safe_normalize(-frame.light_dir_and_bias.xyz);
     let ndotl = max(dot(n, to_light), 0.0);
     let shadow = sample_shadow(vs_in.light_clip, ndotl);
     let ambient = frame.light_color_and_ambient.w;

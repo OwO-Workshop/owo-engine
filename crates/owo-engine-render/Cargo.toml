@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Optional WebGL2 fallback for dual-WASM web export (kept off by default for lean WebGPU-only builds).
+webgl = ["wgpu/webgl"]
+
 [dependencies]
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 bytemuck = { version = "1", default-features = false, features = ["derive", "min_const_generics"] }

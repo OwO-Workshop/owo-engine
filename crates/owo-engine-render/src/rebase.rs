@@ -60,15 +60,13 @@ impl CameraState {
         let pitch_q = FxQuat::from_axis_angle(owo_engine_math::UnitVec3::X, visual.orbit_pitch);
         let rotation = yaw_q.mul(pitch_q).normalized();
 
-        // Place camera behind target along its local +Z axis by zoom_distance, plus follow_offset.
-        let zoom_f = visual.zoom_distance().to_bits() as f64 * FIXED_16_SCALE_F64;
+        let zoom_bits = visual.zoom_distance().to_bits() as f64;
         let rot_m = quat_to_mat3_f32(rotation);
         // Column 2 of rotation matrix is local +Z (back direction in right-handed coords).
-        let back = [rot_m[2][0] as f64, rot_m[2][1] as f64, rot_m[2][2] as f64];
         let offset_bits = [
-            (back[0] * zoom_f * 65_536.0).round() as i64,
-            (back[1] * zoom_f * 65_536.0).round() as i64,
-            (back[2] * zoom_f * 65_536.0).round() as i64,
+            (f64::from(rot_m[2][0]) * zoom_bits).round() as i64,
+            (f64::from(rot_m[2][1]) * zoom_bits).round() as i64,
+            (f64::from(rot_m[2][2]) * zoom_bits).round() as i64,
         ];
         let cam_pos = WorldVec3::new(
             target_pos
@@ -276,15 +274,4 @@ pub fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
         }
     }
     out
-}
-
-/// Transform a 3D point `(x, y, z, 1)` by a column-major 4x4 matrix.
-#[inline]
-pub fn mat4_mul_point(m: [[f32; 4]; 4], p: [f32; 3]) -> [f32; 4] {
-    [
-        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
-        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
-        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
-        m[0][3] * p[0] + m[1][3] * p[1] + m[2][3] * p[2] + m[3][3],
-    ]
 }

@@ -7,7 +7,7 @@ use owo_engine_asset::DecodedRenderSection;
 
 use crate::error::RenderError;
 use crate::palette::PaletteLut;
-use crate::vertex::{DEFAULT_QUANT_SCALE, PackedVertex8, PackedVertex12};
+use crate::vertex::{PackedVertex8, PackedVertex12};
 
 /// Default Mega-Buffer vertex capacity (`4 MiB`).
 pub const DEFAULT_MEGA_VERTEX_CAPACITY_BYTES: usize = 4 * 1024 * 1024;
@@ -15,7 +15,7 @@ pub const DEFAULT_MEGA_VERTEX_CAPACITY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MEGA_INDEX_CAPACITY: usize = 262_144;
 
 /// Packed integer vertex format stored for a submesh slice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VertexLayoutKind {
     /// 12-byte vertex ([`PackedVertex12`]).
     Packed12,
@@ -85,7 +85,7 @@ impl MegaBuffer {
             mapped_at_creation: false,
         });
         // Pad index buffer size to 4-byte multiple for COPY_DST alignment.
-        let index_byte_size = ((self.index_capacity * 2) + 3) & !3;
+        let index_byte_size = self.index_capacity.saturating_mul(2).saturating_add(3) & !3;
         let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("owo-mega-index-buffer"),
             size: index_byte_size as u64,
@@ -300,109 +300,4 @@ impl MegaBuffer {
     pub fn gpu_index_buffer(&self) -> Option<&wgpu::Buffer> {
         self.gpu_index_buffer.as_ref()
     }
-
-    /// Build a unit cube mesh (`[-0.5, 0.5]^3`) using [`PackedVertex12`] for quick scene tests.
-    pub fn push_unit_cube_12(&mut self, palette_idx: u8) -> Result<MeshHandle, RenderError> {
-        let (verts, inds) = unit_cube_vertices_12(palette_idx, DEFAULT_QUANT_SCALE);
-        self.push_mesh_12(&verts, &inds, DEFAULT_QUANT_SCALE)
-    }
-
-    /// Build a unit cube mesh (`[-0.5, 0.5]^3`) using [`PackedVertex8`] for quick scene tests.
-    pub fn push_unit_cube_8(&mut self, palette_idx: u8) -> Result<MeshHandle, RenderError> {
-        let (verts, inds) = unit_cube_vertices_8(palette_idx, DEFAULT_QUANT_SCALE);
-        self.push_mesh_8(&verts, &inds, DEFAULT_QUANT_SCALE)
-    }
-}
-
-fn unit_cube_faces() -> [([[f32; 3]; 4], [f32; 3]); 6] {
-    [
-        (
-            [
-                [-0.5, -0.5, 0.5],
-                [0.5, -0.5, 0.5],
-                [0.5, 0.5, 0.5],
-                [-0.5, 0.5, 0.5],
-            ],
-            [0.0, 0.0, 1.0],
-        ),
-        (
-            [
-                [0.5, -0.5, -0.5],
-                [-0.5, -0.5, -0.5],
-                [-0.5, 0.5, -0.5],
-                [0.5, 0.5, -0.5],
-            ],
-            [0.0, 0.0, -1.0],
-        ),
-        (
-            [
-                [-0.5, 0.5, 0.5],
-                [0.5, 0.5, 0.5],
-                [0.5, 0.5, -0.5],
-                [-0.5, 0.5, -0.5],
-            ],
-            [0.0, 1.0, 0.0],
-        ),
-        (
-            [
-                [-0.5, -0.5, -0.5],
-                [0.5, -0.5, -0.5],
-                [0.5, -0.5, 0.5],
-                [-0.5, -0.5, 0.5],
-            ],
-            [0.0, -1.0, 0.0],
-        ),
-        (
-            [
-                [0.5, -0.5, 0.5],
-                [0.5, -0.5, -0.5],
-                [0.5, 0.5, -0.5],
-                [0.5, 0.5, 0.5],
-            ],
-            [1.0, 0.0, 0.0],
-        ),
-        (
-            [
-                [-0.5, -0.5, -0.5],
-                [-0.5, -0.5, 0.5],
-                [-0.5, 0.5, 0.5],
-                [-0.5, 0.5, -0.5],
-            ],
-            [-1.0, 0.0, 0.0],
-        ),
-    ]
-}
-
-fn unit_cube_vertices_12(palette_idx: u8, quant_scale: f32) -> (Vec<PackedVertex12>, Vec<u16>) {
-    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    let mut verts = Vec::with_capacity(24);
-    let mut inds = Vec::with_capacity(36);
-    for (face_i, (corners, normal)) in unit_cube_faces().into_iter().enumerate() {
-        let base = (face_i * 4) as u16;
-        for (c, uv) in corners.into_iter().zip(uvs) {
-            verts.push(PackedVertex12::pack(
-                c,
-                normal,
-                uv,
-                palette_idx,
-                0,
-                quant_scale,
-            ));
-        }
-        inds.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    (verts, inds)
-}
-
-fn unit_cube_vertices_8(palette_idx: u8, quant_scale: f32) -> (Vec<PackedVertex8>, Vec<u16>) {
-    let mut verts = Vec::with_capacity(24);
-    let mut inds = Vec::with_capacity(36);
-    for (face_i, (corners, normal)) in unit_cube_faces().into_iter().enumerate() {
-        let base = (face_i * 4) as u16;
-        for c in corners {
-            verts.push(PackedVertex8::pack(c, normal, palette_idx, quant_scale));
-        }
-        inds.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    (verts, inds)
 }
