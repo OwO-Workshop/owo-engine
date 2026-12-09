@@ -313,6 +313,62 @@ fn tier1_baked_bvh_validation_rejects_malformed_trees() {
         StaticBvh::from_baked(vec![tri], cyclic),
         Err(BroadphaseError::InvalidBvhNode { .. })
     ));
+
+    // Duplicate triangle reference across two sibling leaves must be rejected.
+    let dup_leaves = vec![
+        BvhNode {
+            min: [0, 0, 0],
+            max: [4 << 16, 0, 4 << 16],
+            left_or_first: 1,
+            count: 0,
+        },
+        BvhNode {
+            min: [0, 0, 0],
+            max: [4 << 16, 0, 4 << 16],
+            left_or_first: 0,
+            count: 1,
+        },
+        BvhNode {
+            min: [0, 0, 0],
+            max: [4 << 16, 0, 4 << 16],
+            left_or_first: 0,
+            count: 1,
+        },
+    ];
+    assert!(matches!(
+        StaticBvh::from_baked(vec![tri], dup_leaves),
+        Err(BroadphaseError::InvalidBvhNode { .. })
+    ));
+}
+
+#[test]
+fn tier1_grazing_ray_and_capsule_match_narrowphase_oracle() {
+    let grazing_tri = Triangle::new(
+        FxVec3::new(Fixed::from_int(50), Fixed::from_bits(100), Fixed::ZERO),
+        FxVec3::from_ints(50, 2, 0),
+        FxVec3::from_ints(50, 1, 2),
+        SurfaceTag::Rock,
+    );
+    let bvh = StaticBvh::build(&[grazing_tri]).expect("valid grazing BVH");
+    let hash = SpatialHash::with_defaults();
+    let bp = DualBroadphase::new(&bvh, &hash);
+
+    let origin = FxVec3::ZERO;
+    let delta = FxVec3::from_ints(100, 0, 0);
+
+    // Raycast must match brute-force oracle even when narrowphase accepts 1-LSB grazing contact.
+    let exp_ray = oracle_raycast_all(&bvh, &hash, origin, delta);
+    let mut got_ray = Vec::new();
+    bp.raycast_all(origin, delta, &mut got_ray);
+    assert_eq!(got_ray, exp_ray);
+    assert_eq!(bp.raycast(origin, delta), exp_ray.first().copied());
+
+    // Zero-radius capsule overlap along the same segment must also match oracle.
+    let cap = Capsule::new(origin, origin + delta, Fixed::ZERO);
+    let exp_cap = oracle_overlap_capsule(&bvh, &hash, cap);
+    let mut got_cap = Vec::new();
+    bp.overlap_capsule(cap, &mut got_cap);
+    assert_eq!(got_cap, exp_cap);
 }
 
 #[test]

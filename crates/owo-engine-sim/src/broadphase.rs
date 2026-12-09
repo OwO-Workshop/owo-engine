@@ -263,6 +263,12 @@ impl StaticBvh {
                 }
                 for (offset, tri) in triangles[start..end].iter().enumerate() {
                     let tri_idx = start + offset;
+                    if covered_tris[tri_idx] {
+                        return Err(BroadphaseError::InvalidBvhNode {
+                            node_index: node_idx,
+                            reason: "duplicate triangle reference across BVH leaves",
+                        });
+                    }
                     if !node_encloses_triangle(&node, *tri) {
                         return Err(BroadphaseError::InvalidBvhNode {
                             node_index: node_idx,
@@ -724,22 +730,21 @@ impl<'a> DualBroadphase<'a> {
         }
     }
 
-    /// Cast a zero-radius ray segment `origin -> origin + delta` (`t in [0, 1]`), returning
-    /// the earliest canonical hit.
-    pub fn raycast(&self, origin: FxVec3, delta: FxVec3) -> Option<QueryHit> {
-        let mut best: Option<QueryHit> = None;
-
+    fn visit_raycast<F>(&self, origin: FxVec3, delta: FxVec3, mut on_hit: F)
+    where
+        F: FnMut(QueryHit),
+    {
+        let delta_max = vec_delta_max_abs(delta);
         if let Some(bvh) = self.static_bvh {
             let ray_sphere = Sphere::new(origin, Fixed::ZERO);
-            let slack = sweep_cull_slack(origin, delta);
             bvh.traverse(
-                |node_aabb| ray_intersects_aabb(origin, delta, node_aabb.expand_by(slack)),
+                |node_aabb| {
+                    let slack = sweep_node_cull_slack(origin, delta_max, node_aabb, Fixed::ZERO);
+                    ray_intersects_aabb(origin, delta, node_aabb.expand_by(slack))
+                },
                 |tri_id, tri| {
                     if let Some(hit) = sweep_sphere_triangle(ray_sphere, delta, tri) {
-                        consider_best(
-                            &mut best,
-                            QueryHit::from_sweep_hit(ColliderId::StaticTri(tri_id), hit),
-                        );
+                        on_hit(QueryHit::from_sweep_hit(ColliderId::StaticTri(tri_id), hit));
                     }
                 },
             );
@@ -752,14 +757,105 @@ impl<'a> DualBroadphase<'a> {
             for idx in candidates {
                 let entry = hash.entries[idx as usize];
                 if let Some(hit) = ray_vs_aabb_hit(origin, delta, entry.aabb, entry.surface) {
-                    consider_best(
-                        &mut best,
-                        QueryHit::from_sweep_hit(ColliderId::Dynamic(entry.handle), hit),
-                    );
+                    on_hit(QueryHit::from_sweep_hit(
+                        ColliderId::Dynamic(entry.handle),
+                        hit,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn visit_sweep<F>(&self, sphere: Sphere, delta: FxVec3, mut on_hit: F)
+    where
+        F: FnMut(QueryHit),
+    {
+        let r = sphere.effective_radius();
+        let delta_max = vec_delta_max_abs(delta);
+
+        if let Some(bvh) = self.static_bvh {
+            bvh.traverse(
+                |node_aabb| {
+                    let slack = sweep_node_cull_slack(sphere.center, delta_max, node_aabb, r);
+                    ray_intersects_aabb(
+                        sphere.center,
+                        delta,
+                        node_aabb.expand_by(r.saturating_add(slack)),
+                    )
+                },
+                |tri_id, tri| {
+                    if let Some(hit) = sweep_sphere_triangle(sphere, delta, tri) {
+                        on_hit(QueryHit::from_sweep_hit(ColliderId::StaticTri(tri_id), hit));
+                    }
+                },
+            );
+        }
+
+        if let Some(hash) = self.dynamic_hash {
+            let swept_aabb = Aabb::from_min_max(sphere.center, sphere.center.saturating_add(delta));
+            let hash_slack = sweep_node_cull_slack(sphere.center, delta_max, swept_aabb, r);
+            let query_aabb = swept_aabb.expand_by(r.saturating_add(hash_slack));
+            let mut candidates = Vec::new();
+            hash.collect_candidates_for_aabb(query_aabb, &mut candidates);
+            for idx in candidates {
+                let entry = hash.entries[idx as usize];
+                if let Some(hit) = sweep_sphere_aabb(sphere, delta, entry.aabb, entry.surface) {
+                    on_hit(QueryHit::from_sweep_hit(
+                        ColliderId::Dynamic(entry.handle),
+                        hit,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn collect_overlaps<N, S, D>(
+        &self,
+        dynamic_query_aabb: Aabb,
+        mut node_pred: N,
+        mut static_test: S,
+        mut dynamic_test: D,
+        out: &mut Vec<OverlapHit>,
+    ) where
+        N: FnMut(Aabb) -> bool,
+        S: FnMut(Triangle) -> bool,
+        D: FnMut(Aabb) -> bool,
+    {
+        out.clear();
+
+        if let Some(bvh) = self.static_bvh {
+            bvh.traverse(&mut node_pred, |tri_id, tri| {
+                if static_test(tri) {
+                    out.push(OverlapHit {
+                        collider: ColliderId::StaticTri(tri_id),
+                        surface: tri.surface,
+                    });
+                }
+            });
+        }
+
+        if let Some(hash) = self.dynamic_hash {
+            let mut candidates = Vec::new();
+            hash.collect_candidates_for_aabb(dynamic_query_aabb, &mut candidates);
+            for idx in candidates {
+                let entry = hash.entries[idx as usize];
+                if dynamic_test(entry.aabb) {
+                    out.push(OverlapHit {
+                        collider: ColliderId::Dynamic(entry.handle),
+                        surface: entry.surface,
+                    });
                 }
             }
         }
 
+        out.sort_by_key(|h| h.collider);
+    }
+
+    /// Cast a zero-radius ray segment `origin -> origin + delta` (`t in [0, 1]`), returning
+    /// the earliest canonical hit.
+    pub fn raycast(&self, origin: FxVec3, delta: FxVec3) -> Option<QueryHit> {
+        let mut best: Option<QueryHit> = None;
+        self.visit_raycast(origin, delta, |hit| consider_best(&mut best, hit));
         best
     }
 
@@ -767,74 +863,14 @@ impl<'a> DualBroadphase<'a> {
     /// every hit in canonical `(toi, ColliderId)` order.
     pub fn raycast_all(&self, origin: FxVec3, delta: FxVec3, out: &mut Vec<QueryHit>) {
         out.clear();
-
-        if let Some(bvh) = self.static_bvh {
-            let ray_sphere = Sphere::new(origin, Fixed::ZERO);
-            let slack = sweep_cull_slack(origin, delta);
-            bvh.traverse(
-                |node_aabb| ray_intersects_aabb(origin, delta, node_aabb.expand_by(slack)),
-                |tri_id, tri| {
-                    if let Some(hit) = sweep_sphere_triangle(ray_sphere, delta, tri) {
-                        out.push(QueryHit::from_sweep_hit(ColliderId::StaticTri(tri_id), hit));
-                    }
-                },
-            );
-        }
-
-        if let Some(hash) = self.dynamic_hash {
-            let seg_aabb = Aabb::from_min_max(origin, origin.saturating_add(delta));
-            let mut candidates = Vec::new();
-            hash.collect_candidates_for_aabb(seg_aabb, &mut candidates);
-            for idx in candidates {
-                let entry = hash.entries[idx as usize];
-                if let Some(hit) = ray_vs_aabb_hit(origin, delta, entry.aabb, entry.surface) {
-                    out.push(QueryHit::from_sweep_hit(
-                        ColliderId::Dynamic(entry.handle),
-                        hit,
-                    ));
-                }
-            }
-        }
-
+        self.visit_raycast(origin, delta, |hit| out.push(hit));
         out.sort_by(QueryHit::canonical_cmp);
     }
 
     /// Sweep `sphere` linearly along `delta` (`t in [0, 1]`), returning the earliest canonical hit.
     pub fn sweep(&self, sphere: Sphere, delta: FxVec3) -> Option<QueryHit> {
         let mut best: Option<QueryHit> = None;
-        let r = sphere.effective_radius();
-        let cull_r = r.saturating_add(sweep_cull_slack(sphere.center, delta));
-
-        if let Some(bvh) = self.static_bvh {
-            bvh.traverse(
-                |node_aabb| ray_intersects_aabb(sphere.center, delta, node_aabb.expand_by(cull_r)),
-                |tri_id, tri| {
-                    if let Some(hit) = sweep_sphere_triangle(sphere, delta, tri) {
-                        consider_best(
-                            &mut best,
-                            QueryHit::from_sweep_hit(ColliderId::StaticTri(tri_id), hit),
-                        );
-                    }
-                },
-            );
-        }
-
-        if let Some(hash) = self.dynamic_hash {
-            let swept_aabb = Aabb::from_min_max(sphere.center, sphere.center.saturating_add(delta))
-                .expand_by(cull_r);
-            let mut candidates = Vec::new();
-            hash.collect_candidates_for_aabb(swept_aabb, &mut candidates);
-            for idx in candidates {
-                let entry = hash.entries[idx as usize];
-                if let Some(hit) = sweep_sphere_aabb(sphere, delta, entry.aabb, entry.surface) {
-                    consider_best(
-                        &mut best,
-                        QueryHit::from_sweep_hit(ColliderId::Dynamic(entry.handle), hit),
-                    );
-                }
-            }
-        }
-
+        self.visit_sweep(sphere, delta, |hit| consider_best(&mut best, hit));
         best
     }
 
@@ -842,145 +878,55 @@ impl<'a> DualBroadphase<'a> {
     /// `(toi, ColliderId)` order.
     pub fn sweep_all(&self, sphere: Sphere, delta: FxVec3, out: &mut Vec<QueryHit>) {
         out.clear();
-        let r = sphere.effective_radius();
-        let cull_r = r.saturating_add(sweep_cull_slack(sphere.center, delta));
-
-        if let Some(bvh) = self.static_bvh {
-            bvh.traverse(
-                |node_aabb| ray_intersects_aabb(sphere.center, delta, node_aabb.expand_by(cull_r)),
-                |tri_id, tri| {
-                    if let Some(hit) = sweep_sphere_triangle(sphere, delta, tri) {
-                        out.push(QueryHit::from_sweep_hit(ColliderId::StaticTri(tri_id), hit));
-                    }
-                },
-            );
-        }
-
-        if let Some(hash) = self.dynamic_hash {
-            let swept_aabb = Aabb::from_min_max(sphere.center, sphere.center.saturating_add(delta))
-                .expand_by(cull_r);
-            let mut candidates = Vec::new();
-            hash.collect_candidates_for_aabb(swept_aabb, &mut candidates);
-            for idx in candidates {
-                let entry = hash.entries[idx as usize];
-                if let Some(hit) = sweep_sphere_aabb(sphere, delta, entry.aabb, entry.surface) {
-                    out.push(QueryHit::from_sweep_hit(
-                        ColliderId::Dynamic(entry.handle),
-                        hit,
-                    ));
-                }
-            }
-        }
-
+        self.visit_sweep(sphere, delta, |hit| out.push(hit));
         out.sort_by(QueryHit::canonical_cmp);
     }
 
     /// Collect all static triangles and dynamic bodies overlapping `aabb` in canonical [`ColliderId`] order.
     pub fn overlap_aabb(&self, aabb: Aabb, out: &mut Vec<OverlapHit>) {
-        out.clear();
         let query = aabb.normalized();
-
-        if let Some(bvh) = self.static_bvh {
-            bvh.traverse(
-                |node_aabb| node_aabb.intersects(query),
-                |tri_id, tri| {
-                    if tri.intersects_aabb(query) {
-                        out.push(OverlapHit {
-                            collider: ColliderId::StaticTri(tri_id),
-                            surface: tri.surface,
-                        });
-                    }
-                },
-            );
-        }
-
-        if let Some(hash) = self.dynamic_hash {
-            let mut candidates = Vec::new();
-            hash.collect_candidates_for_aabb(query, &mut candidates);
-            for idx in candidates {
-                let entry = hash.entries[idx as usize];
-                if entry.aabb.intersects(query) {
-                    out.push(OverlapHit {
-                        collider: ColliderId::Dynamic(entry.handle),
-                        surface: entry.surface,
-                    });
-                }
-            }
-        }
-
-        out.sort_by_key(|h| h.collider);
+        self.collect_overlaps(
+            query,
+            |node_aabb| node_aabb.intersects(query),
+            |tri| tri.intersects_aabb(query),
+            |entry_aabb| entry_aabb.intersects(query),
+            out,
+        );
     }
 
     /// Collect all static triangles and dynamic bodies overlapping `sphere` in canonical [`ColliderId`] order.
     pub fn overlap_sphere(&self, sphere: Sphere, out: &mut Vec<OverlapHit>) {
-        out.clear();
         let query = sphere.aabb();
-
-        if let Some(bvh) = self.static_bvh {
-            bvh.traverse(
-                |node_aabb| node_aabb.intersects(query),
-                |tri_id, tri| {
-                    if sphere.intersects_triangle(tri) {
-                        out.push(OverlapHit {
-                            collider: ColliderId::StaticTri(tri_id),
-                            surface: tri.surface,
-                        });
-                    }
-                },
-            );
-        }
-
-        if let Some(hash) = self.dynamic_hash {
-            let mut candidates = Vec::new();
-            hash.collect_candidates_for_aabb(query, &mut candidates);
-            for idx in candidates {
-                let entry = hash.entries[idx as usize];
-                if sphere.intersects_aabb(entry.aabb) {
-                    out.push(OverlapHit {
-                        collider: ColliderId::Dynamic(entry.handle),
-                        surface: entry.surface,
-                    });
-                }
-            }
-        }
-
-        out.sort_by_key(|h| h.collider);
+        self.collect_overlaps(
+            query,
+            |node_aabb| node_aabb.intersects(query),
+            |tri| sphere.intersects_triangle(tri),
+            |entry_aabb| sphere.intersects_aabb(entry_aabb),
+            out,
+        );
     }
 
     /// Collect all static triangles and dynamic bodies overlapping `capsule` in canonical [`ColliderId`] order.
     pub fn overlap_capsule(&self, capsule: Capsule, out: &mut Vec<OverlapHit>) {
-        out.clear();
         let query = capsule.aabb();
-
-        if let Some(bvh) = self.static_bvh {
-            bvh.traverse(
-                |node_aabb| node_aabb.intersects(query),
-                |tri_id, tri| {
-                    if capsule.intersects_triangle(tri) {
-                        out.push(OverlapHit {
-                            collider: ColliderId::StaticTri(tri_id),
-                            surface: tri.surface,
-                        });
-                    }
-                },
-            );
-        }
-
-        if let Some(hash) = self.dynamic_hash {
-            let mut candidates = Vec::new();
-            hash.collect_candidates_for_aabb(query, &mut candidates);
-            for idx in candidates {
-                let entry = hash.entries[idx as usize];
-                if capsule.intersects_aabb(entry.aabb) {
-                    out.push(OverlapHit {
-                        collider: ColliderId::Dynamic(entry.handle),
-                        surface: entry.surface,
-                    });
-                }
-            }
-        }
-
-        out.sort_by_key(|h| h.collider);
+        let r = capsule.effective_radius();
+        let cap_delta_max = max_u64(
+            ((capsule.b.x.to_bits() as i64) - (capsule.a.x.to_bits() as i64)).unsigned_abs(),
+            max_u64(
+                ((capsule.b.y.to_bits() as i64) - (capsule.a.y.to_bits() as i64)).unsigned_abs(),
+                ((capsule.b.z.to_bits() as i64) - (capsule.a.z.to_bits() as i64)).unsigned_abs(),
+            ),
+        );
+        self.collect_overlaps(
+            query,
+            |node_aabb| {
+                let slack = sweep_node_cull_slack(capsule.a, cap_delta_max, node_aabb, r);
+                node_aabb.expand_by(slack).intersects(query)
+            },
+            |tri| capsule.intersects_triangle(tri),
+            |entry_aabb| capsule.intersects_aabb(entry_aabb),
+            out,
+        );
     }
 }
 
@@ -1097,11 +1043,8 @@ pub const fn sweep_sphere_aabb(
     if delta.x.to_bits() == 0 && delta.y.to_bits() == 0 && delta.z.to_bits() == 0 {
         return None;
     }
-    if !ray_intersects_aabb(
-        sphere.center,
-        delta,
-        b.expand_by(r.saturating_add(sweep_cull_slack(sphere.center, delta))),
-    ) {
+    let slack = sweep_node_cull_slack(sphere.center, vec_delta_max_abs(delta), b, r);
+    if !ray_intersects_aabb(sphere.center, delta, b.expand_by(r.saturating_add(slack))) {
         return None;
     }
     if r_u64 == 0 {
@@ -1156,29 +1099,66 @@ pub const fn sweep_sphere_aabb(
 // Internal helpers (zero floats, zero i128)
 // ---------------------------------------------------------------------------
 
-/// Conservative broadphase AABB cull slack for extreme-magnitude sweeps where
-/// `sweep_sphere_triangle` down-shifts `i64` intermediates and rounds `|b|` up by 1 LSB.
+/// Max absolute component of a `FxVec3` delta in raw `I16F16` bits (`u64`).
 #[inline]
-const fn sweep_cull_slack(origin: FxVec3, delta: FxVec3) -> Fixed {
-    let m_o = max_u64(
-        (origin.x.to_bits() as i64).unsigned_abs(),
+const fn vec_delta_max_abs(v: FxVec3) -> u64 {
+    max_u64(
+        (v.x.to_bits() as i64).unsigned_abs(),
         max_u64(
-            (origin.y.to_bits() as i64).unsigned_abs(),
-            (origin.z.to_bits() as i64).unsigned_abs(),
+            (v.y.to_bits() as i64).unsigned_abs(),
+            (v.z.to_bits() as i64).unsigned_abs(),
         ),
-    );
-    let m_d = max_u64(
-        (delta.x.to_bits() as i64).unsigned_abs(),
-        max_u64(
-            (delta.y.to_bits() as i64).unsigned_abs(),
-            (delta.z.to_bits() as i64).unsigned_abs(),
-        ),
-    );
-    if max_u64(m_o, m_d) > (1u64 << 28) {
-        Fixed::from_int(2)
-    } else {
-        Fixed::ZERO
+    )
+}
+
+/// Conservative per-node broadphase AABB cull slack matching `sweep_sphere_triangle`'s worst-case
+/// `shift` + `solve_earliest_root_01` `k`-shift rounding tolerance, so broadphase culling never
+/// drops a grazing hit that narrowphase accepts.
+#[inline]
+const fn sweep_node_cull_slack(
+    origin: FxVec3,
+    delta_max_abs: u64,
+    node_aabb: Aabb,
+    radius: Fixed,
+) -> Fixed {
+    if delta_max_abs == 0 {
+        return Fixed::ZERO;
     }
+    let b = node_aabb.normalized();
+    let ox = origin.x.to_bits() as i64;
+    let oy = origin.y.to_bits() as i64;
+    let oz = origin.z.to_bits() as i64;
+    let rel_x = max_u64(
+        ((b.min.x.to_bits() as i64) - ox).unsigned_abs(),
+        ((b.max.x.to_bits() as i64) - ox).unsigned_abs(),
+    );
+    let rel_y = max_u64(
+        ((b.min.y.to_bits() as i64) - oy).unsigned_abs(),
+        ((b.max.y.to_bits() as i64) - oy).unsigned_abs(),
+    );
+    let rel_z = max_u64(
+        ((b.min.z.to_bits() as i64) - oz).unsigned_abs(),
+        ((b.max.z.to_bits() as i64) - oz).unsigned_abs(),
+    );
+    let ext_x = ((b.max.x.to_bits() as i64) - (b.min.x.to_bits() as i64)).unsigned_abs();
+    let ext_y = ((b.max.y.to_bits() as i64) - (b.min.y.to_bits() as i64)).unsigned_abs();
+    let ext_z = ((b.max.z.to_bits() as i64) - (b.min.z.to_bits() as i64)).unsigned_abs();
+    let max_rel = max_u64(rel_x, max_u64(rel_y, rel_z));
+    let max_ext = max_u64(ext_x, max_u64(ext_y, ext_z));
+    let r_u64 = (radius.max(Fixed::ZERO).to_bits() as i64).cast_unsigned();
+    let max_coord = max_u64(max_u64(max_rel, max_ext), max_u64(delta_max_abs, r_u64));
+
+    let shift = shift_for_max(max_coord, 28);
+    let scaled_max = max_coord >> shift;
+    let quad_max = scaled_max.saturating_mul(scaled_max).saturating_mul(3);
+    let k = shift_for_max(quad_max, 31);
+    let total_shift = k.div_ceil(2) + shift;
+    let slack_u64 = if total_shift >= 30 {
+        i32::MAX as u64
+    } else {
+        2u64 << total_shift
+    };
+    Fixed::from_bits(saturate_u64_to_i32(slack_u64))
 }
 
 #[inline]
