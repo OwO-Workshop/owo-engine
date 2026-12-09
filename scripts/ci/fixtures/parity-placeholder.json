@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "kind": "wasmtime-parity-placeholder",
+  "world_seed": 20260401,
+  "ticks": 600,
+  "targets": [
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown"
+  ],
+  "expected_state_hash": "8f3c2a1b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8",
+  "expected_chain_hash": "1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f00f"
+}
