@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["games/*"]
+exclude = ["games/*", ".owo-spec/crates/owo-ctl"]
 
 [workspace.package]
 version = "0.1.0"
