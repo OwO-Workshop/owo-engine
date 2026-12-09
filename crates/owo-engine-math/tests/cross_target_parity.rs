@@ -96,6 +96,8 @@ name = "owo-math-wasm-parity-probe"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+
 [lib]
 crate-type = ["cdylib"]
 

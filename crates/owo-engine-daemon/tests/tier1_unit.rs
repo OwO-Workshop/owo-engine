@@ -10,9 +10,8 @@ use std::path::Path;
 
 use common::TempTestDir;
 use owo_ctl::{
-    AuditToken, CtlError, INVALID_AUDIT_TOKEN, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES,
-    PeerCodeSigningIdentity, validate_audit_token_fields, validate_frame_len,
-    validate_peer_code_signing,
+    AuditToken, CtlError, INVALID_AUDIT_TOKEN, MAX_FRAME_BYTES, PeerCodeSigningIdentity,
+    validate_audit_token_fields, validate_frame_len, validate_peer_code_signing,
 };
 use owo_engine_daemon::config::{EngineConfig, validate_config_path};
 use owo_engine_daemon::error::DaemonError;
@@ -173,13 +172,23 @@ fn path_traversal_nul_tilde_and_symlink_escape_fail_closed() {
     // Relative HOME must be rejected fail-closed
     assert!(resolve_tilde_path("~/foo/bar", Some(Path::new("relative/home"))).is_err());
 
-    // SUN_LEN > 103 bytes falls back to Darwin user temp dir on macOS
+    // SUN_LEN > 103 bytes falls back to Darwin user temp dir on macOS; non-macOS fails closed.
     let long_home = Path::new(
         "/a/very/long/home/directory/path/that/definitely/exceeds/sixty/one/bytes/for/sun/len",
     );
-    let resolved = resolve_direct_socket_path(&EngineConfig::default(), Some(long_home))
-        .expect("fallback socket path within 103 bytes");
-    assert!(resolved.as_os_str().len() <= MAX_SUN_PATH_BYTES);
+    #[cfg(target_os = "macos")]
+    {
+        let resolved = resolve_direct_socket_path(&EngineConfig::default(), Some(long_home))
+            .expect("fallback socket path within 103 bytes");
+        assert!(resolved.as_os_str().len() <= owo_ctl::MAX_SUN_PATH_BYTES);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(matches!(
+            resolve_direct_socket_path(&EngineConfig::default(), Some(long_home)),
+            Err(DaemonError::InvalidPath { .. })
+        ));
+    }
 
     let tmp = TempTestDir::new("t1-paths");
     let dirs = DataPlaneDirs::ensure(tmp.path()).expect("ensure 0700 dirs");
