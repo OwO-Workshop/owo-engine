@@ -7,6 +7,9 @@
 //! - [`WorldCoord`] (`I48F16`, `i64`): large-world positions (**add/sub and rebasing only**).
 //! - [`UnitFixed`] (`I2F30`, `i32`): high-precision unit normals and quaternions.
 //! - [`Angle`] (`u32` BAM): wrapping Binary Angle Measurement where `2^32` = 1 full turn.
+//! - Zero-`libm` transcendentals: [`isqrt_u64`], ~2 KB quarter-wave [`sin`]/[`cos`]/[`sin_cos`]
+//!   LUT, and CORDIC [`atan2_fixed`]/[`atan2_unit`]/[`atan2_i64`].
+//! - Spatial types: [`FxVec3`], [`WorldVec3`], [`UnitVec3`], [`FxQuat`], [`FxMat3`], [`FxAabb`].
 #![no_std]
 #![forbid(
     clippy::disallowed_types,
@@ -191,15 +194,29 @@ macro_rules! impl_saturating_mul_div_traits {
     };
 }
 
+mod aabb;
 mod angle;
 mod fixed;
+mod mat3;
+mod quat;
+mod transcendentals;
 mod unit_fixed;
+mod unit_vec3;
+mod vec3;
 mod world_coord;
+mod world_vec3;
 
+pub use aabb::FxAabb;
 pub use angle::Angle;
 pub use fixed::Fixed;
+pub use mat3::FxMat3;
+pub use quat::FxQuat;
+pub use transcendentals::{atan2_fixed, atan2_i64, atan2_unit, cos, isqrt_u64, sin, sin_cos};
 pub use unit_fixed::UnitFixed;
+pub use unit_vec3::UnitVec3;
+pub use vec3::FxVec3;
 pub use world_coord::WorldCoord;
+pub use world_vec3::WorldVec3;
 
 /// Narrow an `i64` to its low 32 bits in two's-complement form without `as` truncation.
 #[inline]
