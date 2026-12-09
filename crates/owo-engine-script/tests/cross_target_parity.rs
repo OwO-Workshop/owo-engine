@@ -48,6 +48,7 @@ fn tier3_native_and_wasm32_script_outputs_and_op_traces_are_bit_identical() {
     let native_scrp01_hash = run_scrp01_parity_corpus();
     let native_scrp02_hash = run_scrp02_parity_corpus();
     let native_scrp04_hash = run_scrp04_parity_corpus();
+    let native_scrp05_hash = run_scrp05_parity_corpus();
 
     let pid = std::process::id();
     let probe_root = scratch_dir(&format!("wasm_probe_{pid}"));
@@ -56,6 +57,13 @@ fn tier3_native_and_wasm32_script_outputs_and_op_traces_are_bit_identical() {
     fs::create_dir_all(&probe_src).expect("create wasm probe dir");
 
     let script_crate_path = crate_dir().display().to_string().replace('\\', "/");
+    let sim_crate_path = crate_dir()
+        .parent()
+        .expect("crates dir")
+        .join("owo-engine-sim")
+        .display()
+        .to_string()
+        .replace('\\', "/");
     let cargo_toml = format!(
         r#"[workspace]
 
@@ -69,6 +77,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 owo-engine-script = {{ path = "{script_crate_path}" }}
+owo-engine-sim = {{ path = "{sim_crate_path}" }}
 "#
     );
     fs::write(probe_root.join("Cargo.toml"), cargo_toml).expect("write probe Cargo.toml");
@@ -98,6 +107,11 @@ pub extern "C" fn scrp02_parity_hash() -> u64 {{
 #[unsafe(no_mangle)]
 pub extern "C" fn scrp04_parity_hash() -> u64 {{
     run_scrp04_parity_corpus()
+}}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn scrp05_parity_hash() -> u64 {{
+    run_scrp05_parity_corpus()
 }}
 "#
     );
@@ -147,7 +161,8 @@ const inst = new WebAssembly.Instance(mod, {});
 const h1 = BigInt.asUintN(64, inst.exports.scrp01_parity_hash()).toString(16).padStart(16, '0');
 const h2 = BigInt.asUintN(64, inst.exports.scrp02_parity_hash()).toString(16).padStart(16, '0');
 const h4 = BigInt.asUintN(64, inst.exports.scrp04_parity_hash()).toString(16).padStart(16, '0');
-console.log(h1 + ' ' + h2 + ' ' + h4);
+const h5 = BigInt.asUintN(64, inst.exports.scrp05_parity_hash()).toString(16).padStart(16, '0');
+console.log(h1 + ' ' + h2 + ' ' + h4 + ' ' + h5);
 "#;
     let run = Command::new("node")
         .args(["-e", js])
@@ -166,9 +181,11 @@ console.log(h1 + ' ' + h2 + ' ' + h4);
     let wasm_scrp01_hex = parts.next().expect("scrp01 wasm hash");
     let wasm_scrp02_hex = parts.next().expect("scrp02 wasm hash");
     let wasm_scrp04_hex = parts.next().expect("scrp04 wasm hash");
+    let wasm_scrp05_hex = parts.next().expect("scrp05 wasm hash");
     let native_scrp01_hex = format!("{native_scrp01_hash:016x}");
     let native_scrp02_hex = format!("{native_scrp02_hash:016x}");
     let native_scrp04_hex = format!("{native_scrp04_hash:016x}");
+    let native_scrp05_hex = format!("{native_scrp05_hash:016x}");
     assert_eq!(
         native_scrp01_hex, wasm_scrp01_hex,
         "SCRP-01 native ({native_scrp01_hex}) and wasm32 ({wasm_scrp01_hex}) parity digests diverged"
@@ -180,5 +197,9 @@ console.log(h1 + ' ' + h2 + ' ' + h4);
     assert_eq!(
         native_scrp04_hex, wasm_scrp04_hex,
         "SCRP-04 native ({native_scrp04_hex}) and wasm32 ({wasm_scrp04_hex}) parity digests diverged"
+    );
+    assert_eq!(
+        native_scrp05_hex, wasm_scrp05_hex,
+        "SCRP-05 native ({native_scrp05_hex}) and wasm32 ({wasm_scrp05_hex}) parity digests diverged"
     );
 }
