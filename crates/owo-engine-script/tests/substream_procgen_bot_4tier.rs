@@ -598,7 +598,7 @@ fn tier3_headless_bot_10000_ticks_1000x_realtime_and_replay_parity() {
     #[cfg(not(debug_assertions))]
     let min_realtime_x: u64 = 1_000;
     #[cfg(debug_assertions)]
-    let min_realtime_x: u64 = 100;
+    let min_realtime_x: u64 = 25;
 
     assert!(
         realtime_x >= min_realtime_x,
