@@ -42,8 +42,6 @@ impl InputSnapshot {
     pub const BUTTON_JUMP: u32 = 1 << 0;
     /// Sprint action bit.
     pub const BUTTON_SPRINT: u32 = 1 << 1;
-    /// Crouch action bit.
-    pub const BUTTON_CROUCH: u32 = 1 << 2;
 
     /// Construct an [`InputSnapshot`] from raw button bits and XZ movement axes.
     #[inline]
@@ -94,15 +92,6 @@ impl InputSnapshot {
             Fixed::from_bits(saturate_i64_to_i32(fx)),
             Fixed::from_bits(saturate_i64_to_i32(fz)),
         )
-    }
-
-    /// Serialize into canonical 8-byte little-endian layout.
-    #[inline]
-    pub const fn to_le_bytes(self) -> [u8; 8] {
-        let b = self.buttons.to_le_bytes();
-        let x = self.move_x.to_le_bytes();
-        let z = self.move_z.to_le_bytes();
-        [b[0], b[1], b[2], b[3], x[0], x[1], z[0], z[1]]
     }
 }
 
@@ -339,11 +328,11 @@ impl KccState {
         if !self.in_contact() {
             return None;
         }
-        UnitVec3::from_fx_vec3(FxVec3::new(
-            UnitFixed::from_bits(self.contact_normal_x).to_fixed(),
-            UnitFixed::from_bits(self.contact_normal_y).to_fixed(),
-            UnitFixed::from_bits(self.contact_normal_z).to_fixed(),
-        ))
+        UnitVec3::from_unit_components(
+            UnitFixed::from_bits(self.contact_normal_x),
+            UnitFixed::from_bits(self.contact_normal_y),
+            UnitFixed::from_bits(self.contact_normal_z),
+        )
     }
 
     /// Raw `I2F30` contact normal components `(x, y, z)` (valid when `in_contact()`).
@@ -430,6 +419,8 @@ pub struct SlideOutcome {
     pub first_hit: Option<QueryHit>,
     pub last_hit: Option<QueryHit>,
     pub hit_non_walkable: bool,
+    wall_planes: [UnitVec3; MAX_CLIP_PLANES],
+    wall_plane_count: u8,
 }
 
 /// Advance `state` by one deterministic tick using `input` and the stateless `PHYS-02` [`DualBroadphase`].
@@ -546,7 +537,7 @@ pub fn step_kcc(
     }
 
     let mut chosen_pos = horiz_outcome.position;
-    let mut horiz_iters = horiz_outcome.iterations;
+    let horiz_iters = horiz_outcome.iterations;
     let mut step_landing_hit: Option<QueryHit> = None;
 
     // Attempt step-up if grounded (not jumping), hit a non-walkable wall/riser, and step_height > 0.
@@ -565,12 +556,12 @@ pub fn step_kcc(
         primary_collider = Some(landing_hit.collider);
     }
 
-    // If horizontal motion was blocked by a wall without stepping up, damp velocity along the blocker.
-    if !stepped_up
-        && let Some(hit) = horiz_outcome.last_hit
-        && !is_walkable_normal(hit.normal, config.max_slope_cos)
-    {
-        let clipped_v = clip_velocity_fx(FxVec3::new(vel.x, Fixed::ZERO, vel.z), hit.normal);
+    // If horizontal motion was blocked by non-walkable wall(s) without stepping up, clip velocity
+    // against all non-walkable planes accumulated during the slide pass.
+    if !stepped_up && horiz_outcome.wall_plane_count > 0 {
+        let count = usize::from(horiz_outcome.wall_plane_count);
+        let h_vel = FxVec3::new(vel.x, Fixed::ZERO, vel.z);
+        let clipped_v = clip_against_planes(h_vel, &horiz_outcome.wall_planes[..count], h_vel);
         vel.x = clipped_v.x;
         vel.z = clipped_v.z;
     }
@@ -604,13 +595,17 @@ pub fn step_kcc(
             vel.y = Fixed::ZERO;
         }
 
-        // Check ground contact via vertical hit or downward ground probe when not rising.
+        // Check ground contact via downward probe when not rising.
+        // Inset probe sphere radius by skin_width (and extend probe distance by skin_width)
+        // so a flush vertical wall cannot hijack the downward floor probe at toi == 0.
         if !jumped && vel.y <= Fixed::ZERO {
-            let probe_dist = config
-                .ground_snap_distance
-                .max(config.effective_skin_width());
+            let skin = config.effective_skin_width();
+            let radius = config.effective_radius();
+            let probe_radius = radius.saturating_sub(skin).max(Fixed::from_bits(16));
+            let inset = radius.saturating_sub(probe_radius);
+            let probe_dist = config.ground_snap_distance.max(skin).saturating_add(inset);
             let probe_delta = FxVec3::new(Fixed::ZERO, probe_dist.saturating_neg(), Fixed::ZERO);
-            let sphere = Sphere::new(pos, config.effective_radius());
+            let sphere = Sphere::new(pos, probe_radius);
             let ground_hit = broadphase.sweep(sphere, probe_delta);
 
             if let Some(hit) = ground_hit {
@@ -618,17 +613,19 @@ pub fn step_kcc(
                     primary_collider = Some(hit.collider);
                 }
                 if is_walkable_normal(hit.normal, config.max_slope_cos) {
-                    // Snap smoothly onto walkable surface if separated by a small gap.
-                    if hit.penetration == Fixed::ZERO && hit.toi.to_bits() > 0 {
-                        let (snapped, _) =
-                            safe_advance(pos, probe_delta, hit.toi, config.effective_skin_width());
-                        pos = snapped;
-                    } else if hit.penetration > Fixed::ZERO {
-                        let push = hit
-                            .penetration
-                            .saturating_add(config.effective_skin_width());
+                    if hit.penetration > Fixed::ZERO {
+                        let push = hit.penetration.saturating_add(inset).saturating_add(skin);
                         pos = pos.saturating_add(hit.normal.scale(push));
                         depenetrated = true;
+                    } else {
+                        let (snapped, _) =
+                            safe_advance(pos, probe_delta, hit.toi, inset.saturating_add(skin));
+                        if snapped.y < pos.y {
+                            pos = snapped;
+                        } else if hit.toi.to_bits() == 0 {
+                            // Separate exact tangency at t = 0 so next horizontal sweep never stalls.
+                            pos = pos.saturating_add(hit.normal.scale(skin));
+                        }
                     }
                     state.set_ground_contact(hit.normal, hit.surface, config.min_grip_traction);
                     vel.y = Fixed::ZERO;
@@ -636,13 +633,10 @@ pub fn step_kcc(
                     // Steep non-walkable slope: explicitly NO ground contact and NO grip.
                     state.clear_ground_contact();
                     if hit.penetration > Fixed::ZERO {
-                        let push = hit
-                            .penetration
-                            .saturating_add(config.effective_skin_width());
+                        let push = hit.penetration.saturating_add(inset).saturating_add(skin);
                         pos = pos.saturating_add(hit.normal.scale(push));
                         depenetrated = true;
                     }
-                    // Slide velocity down the steep slope normal so character slides off steep ramps.
                     let slid = clip_velocity_fx(vel, hit.normal);
                     vel = slid;
                 }
@@ -652,11 +646,6 @@ pub fn step_kcc(
         } else {
             state.clear_ground_contact();
         }
-    }
-
-    // Clamp iteration counter to configured bound for reporting.
-    if horiz_iters > config.effective_max_iters() {
-        horiz_iters = config.effective_max_iters();
     }
 
     state.set_position(pos);
@@ -699,6 +688,8 @@ pub fn move_and_slide(
     let mut remaining = delta;
     let mut planes = [UnitVec3::Y; MAX_CLIP_PLANES];
     let mut plane_count = 0usize;
+    let mut wall_planes = [UnitVec3::Y; MAX_CLIP_PLANES];
+    let mut wall_plane_count = 0usize;
     let mut iterations = 0u8;
     let mut hit_count = 0u8;
     let mut depenetrated = false;
@@ -726,14 +717,23 @@ pub fn move_and_slide(
         last_hit = Some(hit);
         if !is_walkable_normal(hit.normal, config.max_slope_cos) {
             hit_non_walkable = true;
+            if wall_plane_count < MAX_CLIP_PLANES
+                && !has_similar_plane(&wall_planes[..wall_plane_count], hit.normal)
+            {
+                wall_planes[wall_plane_count] = hit.normal;
+                wall_plane_count += 1;
+            }
         }
 
-        if hit.penetration > Fixed::ZERO {
-            // Embedded at t = 0: push out along contact normal by penetration + skin_width.
+        if hit.penetration > Fixed::ZERO || hit.toi.to_bits() == 0 {
+            // Embedded or exactly tangent at t = 0: separate by penetration + skin_width so
+            // tangential sweeps never stall on zero-TOI surface grazing.
             let push = hit.penetration.saturating_add(skin);
             pos = pos.saturating_add(hit.normal.scale(push));
-            depenetrated = true;
-        } else if hit.toi.to_bits() > 0 {
+            if hit.penetration > Fixed::ZERO {
+                depenetrated = true;
+            }
+        } else {
             let (next_pos, rem_after) = safe_advance(pos, remaining, hit.toi, skin);
             pos = next_pos;
             remaining = rem_after;
@@ -761,6 +761,8 @@ pub fn move_and_slide(
         first_hit,
         last_hit,
         hit_non_walkable,
+        wall_planes,
+        wall_plane_count: u8::try_from(wall_plane_count).unwrap_or(MAX_SLIDE_ITERATIONS),
     }
 }
 
@@ -896,25 +898,35 @@ const fn dot_fx_unit_i64(v: FxVec3, n: UnitVec3) -> i64 {
     px + py + pz
 }
 
-/// Dot product of two `FxVec3` vectors in scaled `i64` (used only for sign checks).
+/// Dot product of two `FxVec3` vectors in `i64` (used only for sign checks; shifts only when needed).
 #[inline]
 const fn dot_fx_sign_i64(a: FxVec3, b: FxVec3) -> i64 {
-    let ax = (a.x.to_bits() as i64) >> 4;
-    let ay = (a.y.to_bits() as i64) >> 4;
-    let az = (a.z.to_bits() as i64) >> 4;
-    let bx = (b.x.to_bits() as i64) >> 4;
-    let by = (b.y.to_bits() as i64) >> 4;
-    let bz = (b.z.to_bits() as i64) >> 4;
-    ax * bx + ay * by + az * bz
+    let ax = a.x.to_bits() as i64;
+    let ay = a.y.to_bits() as i64;
+    let az = a.z.to_bits() as i64;
+    let bx = b.x.to_bits() as i64;
+    let by = b.y.to_bits() as i64;
+    let bz = b.z.to_bits() as i64;
+
+    let max_a = max_u64(
+        ax.unsigned_abs(),
+        max_u64(ay.unsigned_abs(), az.unsigned_abs()),
+    );
+    let max_b = max_u64(
+        bx.unsigned_abs(),
+        max_u64(by.unsigned_abs(), bz.unsigned_abs()),
+    );
+    let shift = if max_u64(max_a, max_b) > (1u64 << 29) {
+        2
+    } else {
+        0
+    };
+    (ax >> shift) * (bx >> shift) + (ay >> shift) * (by >> shift) + (az >> shift) * (bz >> shift)
 }
 
-/// Dot product of two `UnitVec3` normals in `I2F30` (`UnitFixed::ONE` = identical).
 #[inline]
-const fn dot_unit_unit_i64(a: UnitVec3, b: UnitVec3) -> i64 {
-    let px = ((a.x().to_bits() as i64) * (b.x().to_bits() as i64)) >> UnitFixed::FRAC_BITS;
-    let py = ((a.y().to_bits() as i64) * (b.y().to_bits() as i64)) >> UnitFixed::FRAC_BITS;
-    let pz = ((a.z().to_bits() as i64) * (b.z().to_bits() as i64)) >> UnitFixed::FRAC_BITS;
-    px + py + pz
+const fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
 }
 
 /// Normalized cross product of two [`UnitVec3`]s (`None` if parallel or anti-parallel).
@@ -977,10 +989,8 @@ const fn clip_velocity_fx(v: FxVec3, n: UnitVec3) -> FxVec3 {
 /// Returns `true` if `planes` already contains a normal nearly parallel to `n` (`dot > 0.999`).
 #[inline]
 fn has_similar_plane(planes: &[UnitVec3], n: UnitVec3) -> bool {
-    const SIMILAR_COS: i64 = (UnitFixed::SCALE as i64) - 1_073_742; // ~0.999 in I2F30
-    planes
-        .iter()
-        .any(|&p| dot_unit_unit_i64(p, n) >= SIMILAR_COS)
+    const SIMILAR_COS: i32 = UnitFixed::SCALE - 1_073_742; // ~0.999 in I2F30
+    planes.iter().any(|&p| p.dot(n).to_bits() >= SIMILAR_COS)
 }
 
 /// Multi-plane Quake/Source-style crease clipper:
@@ -1019,8 +1029,8 @@ fn clip_against_planes(v: FxVec3, planes: &[UnitVec3], original_delta: FxVec3) -
                 if dot_fx_sign_i64(candidate, original_delta) <= 0 {
                     continue;
                 }
-                // Verify candidate satisfies every active plane.
-                let valid = planes.iter().all(|&p| dot_fx_unit_i64(candidate, p) >= 0);
+                // Verify candidate satisfies every active plane (allowing 2 LSBs of Q30->Q16 truncation).
+                let valid = planes.iter().all(|&p| dot_fx_unit_i64(candidate, p) >= -2);
                 if valid {
                     clipped = candidate;
                     resolved = true;
@@ -1031,10 +1041,6 @@ fn clip_against_planes(v: FxVec3, planes: &[UnitVec3], original_delta: FxVec3) -
                 return FxVec3::ZERO;
             }
         }
-    }
-
-    if dot_fx_sign_i64(clipped, original_delta) <= 0 {
-        return FxVec3::ZERO;
     }
 
     clipped
@@ -1100,13 +1106,25 @@ fn approach_xz(vx: Fixed, vz: Fixed, tx: Fixed, tz: Fixed, max_delta: Fixed) -> 
     }
     let dx = (tx.to_bits() as i64) - (vx.to_bits() as i64);
     let dz = (tz.to_bits() as i64) - (vz.to_bits() as i64);
-    let dist_sq = dx.unsigned_abs() * dx.unsigned_abs() + dz.unsigned_abs() * dz.unsigned_abs();
-    let dist = isqrt_u64(dist_sq) as i64;
+    // Scale down by 1 bit if |delta| >= 2^31 so dx^2 + dz^2 and dx * step never overflow u64/i64.
+    let shift = if dx.unsigned_abs().max(dz.unsigned_abs()) >= (1u64 << 31) {
+        1
+    } else {
+        0
+    };
+    let sdx = dx >> shift;
+    let sdz = dz >> shift;
+    let dist_sq = sdx.unsigned_abs() * sdx.unsigned_abs() + sdz.unsigned_abs() * sdz.unsigned_abs();
+    let dist = (isqrt_u64(dist_sq) as i64) << shift;
     if dist <= step {
         return (tx, tz);
     }
-    let nx = (vx.to_bits() as i64) + (dx * step) / dist;
-    let nz = (vz.to_bits() as i64) + (dz * step) / dist;
+    let sdist = dist >> shift;
+    if sdist <= 0 {
+        return (tx, tz);
+    }
+    let nx = (vx.to_bits() as i64) + (sdx * step) / sdist;
+    let nz = (vz.to_bits() as i64) + (sdz * step) / sdist;
     (
         Fixed::from_bits(saturate_i64_to_i32(nx)),
         Fixed::from_bits(saturate_i64_to_i32(nz)),
@@ -1140,5 +1158,5 @@ fn clamp_vec_length(v: FxVec3, max_len: Fixed) -> FxVec3 {
 const fn horiz_dist_sq_u64(a: FxVec3, b: FxVec3) -> u64 {
     let dx = ((b.x.to_bits() as i64) - (a.x.to_bits() as i64)).unsigned_abs();
     let dz = ((b.z.to_bits() as i64) - (a.z.to_bits() as i64)).unsigned_abs();
-    dx * dx + dz * dz
+    dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
 }

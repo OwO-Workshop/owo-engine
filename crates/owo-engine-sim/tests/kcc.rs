@@ -475,6 +475,103 @@ fn tier1_ground_contact_vs_grip_split_by_surface_dot_tag() {
     assert!(a_mud.velocity().x > a_ice.velocity().x);
 }
 
+#[test]
+fn tier1_exact_tangency_wall_flush_contact_and_extreme_velocity_regressions() {
+    let config = KccConfig::default();
+    let f = |n: i16| Fixed::from_int(n);
+
+    // 1. Exact-tangency spawn at y == config.radius on y == 0 floor must NOT stall horizontal motion.
+    let floor_bvh = flat_floor_bvh(SurfaceTag::Ground);
+    let floor_bp = DualBroadphase::static_only(&floor_bvh);
+    let mut tangent_state = KccState::at(FxVec3::new(Fixed::ZERO, config.radius, Fixed::ZERO));
+    let push_x = InputSnapshot::new(0, 32_767, 0);
+    for _ in 0..10 {
+        step_kcc(&mut tangent_state, &config, &push_x, &floor_bp);
+    }
+    assert!(
+        tangent_state.position().x > Fixed::from_bits(Fixed::SCALE / 4),
+        "exact-tangency spawn stalled on flat floor: x={}",
+        tangent_state.position().x.to_bits()
+    );
+    assert!(tangent_state.in_contact() && tangent_state.has_grip());
+
+    // 2. Pressing flush against a vertical wall while grounded must NOT drop ground contact.
+    let mut wall_tris = Vec::new();
+    push_quad(
+        &mut wall_tris,
+        FxVec3::new(f(-10), f(0), f(-10)),
+        FxVec3::new(f(-10), f(0), f(10)),
+        FxVec3::new(f(10), f(0), f(10)),
+        FxVec3::new(f(10), f(0), f(-10)),
+        SurfaceTag::Ground,
+    );
+    push_quad(
+        &mut wall_tris,
+        FxVec3::new(f(1), f(0), f(-10)),
+        FxVec3::new(f(1), f(4), f(-10)),
+        FxVec3::new(f(1), f(4), f(10)),
+        FxVec3::new(f(1), f(0), f(10)),
+        SurfaceTag::Rock,
+    );
+    let wall_bvh = StaticBvh::build(&wall_tris).expect("wall BVH");
+    let wall_bp = DualBroadphase::static_only(&wall_bvh);
+    let mut wall_state = KccState::at(FxVec3::new(
+        f(1).saturating_sub(config.radius),
+        config.radius.saturating_add(config.skin_width),
+        Fixed::ZERO,
+    ));
+    let diag = InputSnapshot::new(0, 32_767, 16_384);
+    for _ in 0..20 {
+        step_kcc(&mut wall_state, &config, &diag, &wall_bp);
+        assert!(
+            wall_state.in_contact(),
+            "flush vertical wall hijacked ground probe"
+        );
+    }
+    assert!(
+        wall_state.position().z > Fixed::from_bits(Fixed::SCALE / 2),
+        "expected smooth slide along wall in +Z, got z={}",
+        wall_state.position().z.to_bits()
+    );
+
+    // 3. Extreme initial velocity (Fixed::MAX / Fixed::MIN) never panics or overflows in approach_xz.
+    let mut extreme = KccState::at(FxVec3::new(Fixed::ZERO, Fixed::ONE, Fixed::ZERO));
+    extreme.set_velocity(FxVec3::new(Fixed::MAX, Fixed::MIN, Fixed::MIN));
+    let rep = step_kcc(&mut extreme, &config, &push_x, &floor_bp);
+    assert!(rep.horizontal_slide_iters <= config.max_slide_iterations);
+    assert!(rep.vertical_slide_iters <= config.max_slide_iterations);
+
+    // 4. contact_normal() preserves full I2F30 precision without I16F16 truncation.
+    let mut ramp_tris = Vec::new();
+    push_quad(
+        &mut ramp_tris,
+        FxVec3::new(f(-4), f(0), f(-4)),
+        FxVec3::new(f(-4), f(0), f(4)),
+        FxVec3::new(f(4), f(4), f(4)),
+        FxVec3::new(f(4), f(4), f(-4)),
+        SurfaceTag::Ground,
+    );
+    let ramp_bvh = StaticBvh::build(&ramp_tris).expect("ramp BVH");
+    let ramp_bp = DualBroadphase::static_only(&ramp_bvh);
+    let mut ramp_state = KccState::at(FxVec3::new(f(0), f(3), f(0)));
+    for _ in 0..50 {
+        step_kcc(
+            &mut ramp_state,
+            &config,
+            &InputSnapshot::default(),
+            &ramp_bp,
+        );
+    }
+    let n = ramp_state.contact_normal().expect("ramp contact normal");
+    let (_, raw_y, _) = ramp_state.contact_normal_raw();
+    assert!(
+        (n.y().to_bits() - raw_y.to_bits()).abs() <= 2,
+        "contact_normal() lost I2F30 precision: {} vs {}",
+        n.y().to_bits(),
+        raw_y.to_bits()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tier 2: Integration with PHYS-02 DualBroadphase + CORE-04 SimDriver + InputSnapshot
 // ---------------------------------------------------------------------------
@@ -503,24 +600,27 @@ impl KccSimWorld {
     }
 }
 
-fn integration_static_bvh() -> StaticBvh {
-    let mut tris = Vec::new();
-    let f = |n: i16| Fixed::from_int(n);
-    push_quad(
-        &mut tris,
-        FxVec3::new(f(-16), f(0), f(-16)),
-        FxVec3::new(f(-16), f(0), f(16)),
-        FxVec3::new(f(16), f(0), f(16)),
-        FxVec3::new(f(16), f(0), f(-16)),
-        SurfaceTag::Ground,
-    );
-    push_box(
-        &mut tris,
-        FxVec3::new(f(1), f(0), f(-2)),
-        FxVec3::new(f(3), Fixed::from_bits(19_661), f(2)), // ~0.30 climbable step
-        SurfaceTag::Ground,
-    );
-    StaticBvh::build(&tris).expect("integration BVH")
+fn integration_static_bvh() -> &'static StaticBvh {
+    static BVH: std::sync::OnceLock<StaticBvh> = std::sync::OnceLock::new();
+    BVH.get_or_init(|| {
+        let mut tris = Vec::new();
+        let f = |n: i16| Fixed::from_int(n);
+        push_quad(
+            &mut tris,
+            FxVec3::new(f(-16), f(0), f(-16)),
+            FxVec3::new(f(-16), f(0), f(16)),
+            FxVec3::new(f(16), f(0), f(16)),
+            FxVec3::new(f(16), f(0), f(-16)),
+            SurfaceTag::Ground,
+        );
+        push_box(
+            &mut tris,
+            FxVec3::new(f(1), f(0), f(-2)),
+            FxVec3::new(f(3), Fixed::from_bits(19_661), f(2)), // ~0.30 climbable step
+            SurfaceTag::Ground,
+        );
+        StaticBvh::build(&tris).expect("integration BVH")
+    })
 }
 
 impl World for KccSimWorld {
@@ -555,7 +655,7 @@ impl World for KccSimWorld {
             ),
             SurfaceTag::Rock,
         );
-        let bp = DualBroadphase::new(&bvh, &dyn_hash);
+        let bp = DualBroadphase::new(bvh, &dyn_hash);
         let cfg = KccConfig::default();
         let rep = step_kcc(&mut self.kcc, &cfg, input, &bp);
         if rep.stepped_up {

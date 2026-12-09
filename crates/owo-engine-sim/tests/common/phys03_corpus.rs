@@ -151,10 +151,26 @@ fn build_obstacle_course_bvh() -> StaticBvh {
     StaticBvh::build(&tris).expect("valid obstacle course StaticBvh")
 }
 
-fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+fn fnv1a_mix_state(mut h: u64, state: &KccState) -> u64 {
+    let words = [
+        state.pos_x.cast_unsigned(),
+        state.pos_y.cast_unsigned(),
+        state.pos_z.cast_unsigned(),
+        state.vel_x.cast_unsigned(),
+        state.vel_y.cast_unsigned(),
+        state.vel_z.cast_unsigned(),
+        state.contact_normal_x.cast_unsigned(),
+        state.contact_normal_y.cast_unsigned(),
+        state.contact_normal_z.cast_unsigned(),
+        state.contact_traction.cast_unsigned(),
+        state.flags,
+        u32::from(state.contact_surface) | (u32::from(state.last_slide_iters) << 8),
+    ];
+    for w in words {
+        for b in w.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
     }
     h
 }
@@ -229,10 +245,10 @@ fn run_phys03_100k_obstacle_course() -> u64 {
         }
 
         if tick % 1_000 == 999 {
-            digest = fnv1a_mix(digest, bytemuck::bytes_of(&state));
+            digest = fnv1a_mix_state(digest, &state);
         }
     }
 
-    digest = fnv1a_mix(digest, bytemuck::bytes_of(&state));
+    digest = fnv1a_mix_state(digest, &state);
     if digest == 0 { 1 } else { digest }
 }

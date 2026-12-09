@@ -76,7 +76,6 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-bytemuck = {{ version = "1", default-features = false }}
 owo-engine-math = {{ path = "{math_path}" }}
 owo-engine-sim = {{ path = "{sim_path}" }}
 
