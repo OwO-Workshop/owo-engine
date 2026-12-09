@@ -480,9 +480,13 @@ mod kira_backend {
         }
 
         fn process_mock_block(&mut self) {
-            if let Self::Mock(mgr) = self {
-                mgr.backend_mut().on_start_processing();
-                mgr.backend_mut().process();
+            match self {
+                Self::Mock(mgr) => {
+                    mgr.backend_mut().on_start_processing();
+                    mgr.backend_mut().process();
+                }
+                #[cfg(any(target_os = "macos", feature = "native-cpal"))]
+                Self::Cpal(_) => {}
             }
         }
     }
