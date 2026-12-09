@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use owo_engine_editor_ir::{
     BakeError, BakedInput, BakedWorld, ComponentIr, DEFAULT_MAX_LOCAL_COORD, EditorBus,
     EditorCommand, EditorError, EditorEvent, EntityIr, IrError, IrFixedVec3, IrWorldVec3,
-    MAX_BATCH_DEPTH, MAX_IR_BYTES, MAX_LOCAL_COORD_BITS, MAX_SCENE_ENTITIES, SCENE_IR_VERSION,
-    SceneFormat, SceneIr, TransformIr, ValidationCode, ValidationContext, bake_scene,
-    level_validate, reflect_schemas_json,
+    MAX_BATCH_DEPTH, MAX_HISTORY_CAPACITY, MAX_IR_BYTES, MAX_LOCAL_COORD_BITS, MAX_SCENE_ENTITIES,
+    SCENE_IR_VERSION, SceneFormat, SceneIr, TransformIr, ValidationCode, ValidationContext,
+    bake_scene, is_safe_relative_asset_path, level_validate, reflect_schemas_json,
 };
 use owo_engine_sim::{SimDriver, World};
 
@@ -776,4 +776,76 @@ fn tier4_fuzz_malformed_ron_and_toml_never_corrupt_scene_ir() {
         MAX_LOCAL_COORD_BITS,
         i64::from(DEFAULT_MAX_LOCAL_COORD) << 16
     );
+}
+
+#[test]
+fn tier2_review_regressions_duplicate_component_history_cap_and_load_dedup() {
+    let ctx = sample_assets();
+
+    // 1. Duplicate Collider kind per entity fails closed in level_validate and bake_scene
+    let mut dup_comp = EntityIr::new("two_colliders");
+    dup_comp.components.insert(
+        "col_a".to_string(),
+        ComponentIr::Collider {
+            is_static: true,
+            surface_tag: 1,
+            half_extents: IrFixedVec3::one(),
+        },
+    );
+    dup_comp.components.insert(
+        "col_b".to_string(),
+        ComponentIr::Collider {
+            is_static: false,
+            surface_tag: 2,
+            half_extents: IrFixedVec3::from_ints(2, 2, 2),
+        },
+    );
+    let mut scene = SceneIr::new("dup_comp_scene", 1);
+    scene.entities.push(dup_comp);
+    let report = level_validate(&scene, &ctx);
+    assert!(report.has_code(ValidationCode::DuplicateComponentKind));
+    assert!(matches!(
+        bake_scene(&scene, &ctx),
+        Err(BakeError::ValidationFailed(_))
+    ));
+
+    // 2. Drive/scheme colon prefix rejected in relative asset paths
+    assert!(!is_safe_relative_asset_path("C:meshes/hero.glb"));
+    assert!(!is_safe_relative_asset_path("file:///etc/passwd"));
+    assert!(is_safe_relative_asset_path("meshes/sxs_hero.glb"));
+
+    // 3. max_local_coord == 0 still accepts origin entity with unit scale (1, 1, 1)
+    let origin_ctx = ValidationContext {
+        max_local_coord: 0,
+        ..ValidationContext::default()
+    };
+    let mut origin_scene = SceneIr::new("origin_only", 0);
+    origin_scene.entities.push(EntityIr::new("origin_ent"));
+    assert!(level_validate(&origin_scene, &origin_ctx).is_ok());
+
+    // 4. Excessive history capacity fails closed without OOM panic
+    let err = EditorBus::with_max_history(SceneIr::new("cap", 0), usize::MAX)
+        .expect_err("must reject usize::MAX history");
+    assert_eq!(
+        err,
+        EditorError::HistoryCapacityExceeded {
+            requested: usize::MAX,
+            max: MAX_HISTORY_CAPACITY,
+        }
+    );
+
+    // 5. load_from_str rejects duplicate entity IDs without corrupting existing bus state
+    let mut bus = EditorBus::new(SceneIr::new("clean", 5));
+    let before_ron = bus.scene().to_ron().expect("before ron");
+    let mut dup_scene = SceneIr::new("dup_load", 5);
+    dup_scene.entities.push(EntityIr::new("same"));
+    dup_scene.entities.push(EntityIr::new("same"));
+    let dup_ron = dup_scene.to_ron().expect("encode dup");
+    assert_eq!(
+        bus.load_from_str(&dup_ron, SceneFormat::Ron),
+        Err(IrError::DuplicateEntityId {
+            id: "same".to_string(),
+        })
+    );
+    assert_eq!(bus.scene().to_ron().expect("after ron"), before_ron);
 }

@@ -1,6 +1,6 @@
 //! Transactional `EditorCommand` / `EditorEvent` undo/redo bus with atomic rollback.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,8 @@ use crate::validate::{check_identifier, is_coord_within_bits};
 
 /// Default maximum undo history depth retained by [`EditorBus`].
 pub const DEFAULT_MAX_HISTORY: usize = 256;
+/// Hard upper bound on [`EditorBus::with_max_history`] to prevent OOM on untrusted config.
+pub const MAX_HISTORY_CAPACITY: usize = 4_096;
 /// Maximum allowed nesting depth for [`EditorCommand::Batch`].
 pub const MAX_BATCH_DEPTH: usize = 32;
 
@@ -113,8 +115,8 @@ pub enum EditorEvent {
 #[derive(Clone, Debug)]
 struct HistoryEntry {
     label: String,
-    before: SceneIr,
-    after: SceneIr,
+    /// Stores the inverse scene snapshot; swapped with `EditorBus::scene` on undo/redo.
+    scene: SceneIr,
 }
 
 /// Transactional Scene IR document and undo/redo command/event bus.
@@ -129,7 +131,6 @@ pub struct EditorBus {
     redo_stack: Vec<HistoryEntry>,
     max_history: usize,
     revision: u64,
-    events: Vec<EditorEvent>,
 }
 
 impl EditorBus {
@@ -137,26 +138,30 @@ impl EditorBus {
     pub fn new(scene: SceneIr) -> Self {
         Self {
             scene: scene.canonicalized(),
-            undo_stack: VecDeque::with_capacity(DEFAULT_MAX_HISTORY),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_history: DEFAULT_MAX_HISTORY,
             revision: 0,
-            events: Vec::new(),
         }
     }
 
-    /// Construct a bus with a custom bounded undo history depth (`>= 1`).
+    /// Construct a bus with a custom bounded undo history depth (`1..=MAX_HISTORY_CAPACITY`).
     pub fn with_max_history(scene: SceneIr, max_history: usize) -> Result<Self, EditorError> {
         if max_history == 0 {
             return Err(EditorError::ZeroHistoryCapacity);
         }
+        if max_history > MAX_HISTORY_CAPACITY {
+            return Err(EditorError::HistoryCapacityExceeded {
+                requested: max_history,
+                max: MAX_HISTORY_CAPACITY,
+            });
+        }
         Ok(Self {
             scene: scene.canonicalized(),
-            undo_stack: VecDeque::with_capacity(max_history),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_history,
             revision: 0,
-            events: Vec::new(),
         })
     }
 
@@ -194,22 +199,27 @@ impl EditorBus {
         !self.redo_stack.is_empty()
     }
 
-    /// View all accumulated events since last drain.
-    #[inline]
-    pub fn events(&self) -> &[EditorEvent] {
-        &self.events
-    }
-
-    /// Drain accumulated events in emission order.
-    pub fn drain_events(&mut self) -> Vec<EditorEvent> {
-        core::mem::take(&mut self.events)
+    fn push_undo(&mut self, entry: HistoryEntry) {
+        if self.undo_stack.len() == self.max_history {
+            let _ = self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(entry);
     }
 
     /// Replace the scene from serialized `.ron` or `.toml` text atomically.
     ///
-    /// On malformed input, the existing scene, revision, and history remain completely untouched.
+    /// On malformed input or duplicate entity IDs, the existing scene, revision, and history
+    /// remain completely untouched.
     pub fn load_from_str(&mut self, src: &str, format: SceneFormat) -> Result<(), IrError> {
         let parsed = SceneIr::from_format(src, format)?.canonicalized();
+        let mut seen = BTreeSet::new();
+        for entity in &parsed.entities {
+            if !seen.insert(entity.id.as_str()) {
+                return Err(IrError::DuplicateEntityId {
+                    id: entity.id.clone(),
+                });
+            }
+        }
         self.scene = parsed;
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -220,70 +230,56 @@ impl EditorBus {
     /// Apply `command` atomically, recording a single undoable transaction on success.
     pub fn apply(&mut self, command: EditorCommand) -> Result<EditorEvent, EditorError> {
         let label = command.label();
-        let before = self.scene.clone();
-        let mut staged = before.clone();
+        let mut staged = self.scene.clone();
         let mut inner_events = Vec::new();
 
         apply_recursive(&mut staged, &command, 0, &mut inner_events)?;
         let after = staged.canonicalized();
 
-        if self.undo_stack.len() == self.max_history {
-            let _ = self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(HistoryEntry {
+        let previous = core::mem::replace(&mut self.scene, after);
+        self.push_undo(HistoryEntry {
             label: label.clone(),
-            before,
-            after: after.clone(),
+            scene: previous,
         });
         self.redo_stack.clear();
-        self.scene = after;
         self.revision = self.revision.saturating_add(1);
 
-        let event = EditorEvent::TransactionApplied {
+        Ok(EditorEvent::TransactionApplied {
             label,
             revision: self.revision,
             events: inner_events,
-        };
-        self.events.push(event.clone());
-        Ok(event)
+        })
     }
 
     /// Undo the most recent transaction, restoring the exact prior [`SceneIr`].
     pub fn undo(&mut self) -> Result<EditorEvent, EditorError> {
-        let entry = self
+        let mut entry = self
             .undo_stack
             .pop_back()
             .ok_or(EditorError::NothingToUndo)?;
         let label = entry.label.clone();
-        self.scene = entry.before.clone();
+        core::mem::swap(&mut self.scene, &mut entry.scene);
         self.redo_stack.push(entry);
         self.revision = self.revision.saturating_add(1);
 
-        let event = EditorEvent::TransactionUndone {
+        Ok(EditorEvent::TransactionUndone {
             label,
             revision: self.revision,
-        };
-        self.events.push(event.clone());
-        Ok(event)
+        })
     }
 
     /// Redo the most recently undone transaction, restoring the exact post-edit [`SceneIr`].
     pub fn redo(&mut self) -> Result<EditorEvent, EditorError> {
-        let entry = self.redo_stack.pop().ok_or(EditorError::NothingToRedo)?;
+        let mut entry = self.redo_stack.pop().ok_or(EditorError::NothingToRedo)?;
         let label = entry.label.clone();
-        self.scene = entry.after.clone();
-        if self.undo_stack.len() == self.max_history {
-            let _ = self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(entry);
+        core::mem::swap(&mut self.scene, &mut entry.scene);
+        self.push_undo(entry);
         self.revision = self.revision.saturating_add(1);
 
-        let event = EditorEvent::TransactionRedone {
+        Ok(EditorEvent::TransactionRedone {
             label,
             revision: self.revision,
-        };
-        self.events.push(event.clone());
-        Ok(event)
+        })
     }
 }
 
@@ -300,6 +296,14 @@ fn check_transform_bounds(entity_id: &str, transform: &TransformIr) -> Result<()
         }
     }
     Ok(())
+}
+
+fn find_entity_mut<'a>(scene: &'a mut SceneIr, id: &str) -> Result<&'a mut EntityIr, EditorError> {
+    scene
+        .entities
+        .iter_mut()
+        .find(|e| e.id == id)
+        .ok_or_else(|| EditorError::EntityNotFound { id: id.to_string() })
 }
 
 fn apply_recursive(
@@ -359,11 +363,7 @@ fn apply_recursive(
         }
         EditorCommand::SetTransform { id, transform } => {
             check_transform_bounds(id, transform)?;
-            let entity = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == *id)
-                .ok_or_else(|| EditorError::EntityNotFound { id: id.clone() })?;
+            let entity = find_entity_mut(scene, id)?;
             entity.transform = *transform;
             events.push(EditorEvent::TransformUpdated { id: id.clone() });
             Ok(())
@@ -375,11 +375,7 @@ fn apply_recursive(
                     reason,
                 });
             }
-            let entity = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == *id)
-                .ok_or_else(|| EditorError::EntityNotFound { id: id.clone() })?;
+            let entity = find_entity_mut(scene, id)?;
             if !entity.components.contains_key(key)
                 && entity.components.len() >= MAX_COMPONENTS_PER_ENTITY
             {
@@ -396,11 +392,7 @@ fn apply_recursive(
             Ok(())
         }
         EditorCommand::RemoveComponent { id, key } => {
-            let entity = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == *id)
-                .ok_or_else(|| EditorError::EntityNotFound { id: id.clone() })?;
+            let entity = find_entity_mut(scene, id)?;
             if entity.components.remove(key).is_none() {
                 return Err(EditorError::ComponentNotFound {
                     entity_id: id.clone(),
@@ -414,11 +406,7 @@ fn apply_recursive(
             Ok(())
         }
         EditorCommand::SetEntityEnabled { id, enabled } => {
-            let entity = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == *id)
-                .ok_or_else(|| EditorError::EntityNotFound { id: id.clone() })?;
+            let entity = find_entity_mut(scene, id)?;
             entity.enabled = *enabled;
             events.push(EditorEvent::EntityEnabledUpdated {
                 id: id.clone(),

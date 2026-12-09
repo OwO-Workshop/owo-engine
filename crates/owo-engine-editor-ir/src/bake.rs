@@ -91,23 +91,20 @@ impl World for BakedWorld {
         if dx == 0 && dz == 0 {
             return;
         }
-        let mut active = 0u32;
         for (_, entity) in self.entities.iter_mut() {
-            if entity.flags & ENTITY_FLAG_ENABLED != 0 {
-                active = active.saturating_add(1);
-                if entity.flags & ENTITY_FLAG_COLLIDER_STATIC == 0 {
-                    entity.pos_x = entity
-                        .pos_x
-                        .saturating_add(dx)
-                        .clamp(-MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS);
-                    entity.pos_z = entity
-                        .pos_z
-                        .saturating_add(dz)
-                        .clamp(-MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS);
-                }
+            if entity.flags & ENTITY_FLAG_ENABLED != 0
+                && entity.flags & ENTITY_FLAG_COLLIDER_STATIC == 0
+            {
+                entity.pos_x = entity
+                    .pos_x
+                    .saturating_add(dx)
+                    .clamp(-MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS);
+                entity.pos_z = entity
+                    .pos_z
+                    .saturating_add(dz)
+                    .clamp(-MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS);
             }
         }
-        self.active_count = active;
     }
 }
 
@@ -139,8 +136,15 @@ pub fn bake_scene(scene: &SceneIr, ctx: &ValidationContext) -> Result<BakedScene
     }
 
     let canonical = scene.canonicalized();
-    let mut baked_entities = Vec::with_capacity(canonical.entities.len());
+    let entity_count = u32::try_from(canonical.entities.len()).unwrap_or(u32::MAX);
     let mut active_count = 0u32;
+
+    let mut world = BakedWorld {
+        header: SimHeader::new(canonical.world_seed_u64(), [0u8; 32]),
+        entity_count,
+        active_count: 0,
+        entities: Pool::new(),
+    };
 
     let mut map_hasher = blake3::Hasher::new();
     map_hasher.update(MAP_HASH_DOMAIN);
@@ -148,7 +152,7 @@ pub fn bake_scene(scene: &SceneIr, ctx: &ValidationContext) -> Result<BakedScene
     map_hasher.update(&(canonical.name.len() as u64).to_le_bytes());
     map_hasher.update(canonical.name.as_bytes());
     map_hasher.update(&canonical.world_seed.to_le_bytes());
-    map_hasher.update(&(canonical.entities.len() as u32).to_le_bytes());
+    map_hasher.update(&(canonical.entities.len() as u64).to_le_bytes());
 
     for entity in &canonical.entities {
         let mut flags = if entity.enabled {
@@ -163,7 +167,7 @@ pub fn bake_scene(scene: &SceneIr, ctx: &ValidationContext) -> Result<BakedScene
 
         // BTreeMap guarantees deterministic iteration order over components.
         for (key, component) in &entity.components {
-            map_hasher.update(&(key.len() as u32).to_le_bytes());
+            map_hasher.update(&(key.len() as u64).to_le_bytes());
             map_hasher.update(key.as_bytes());
             match component {
                 ComponentIr::MeshRef {
@@ -185,7 +189,7 @@ pub fn bake_scene(scene: &SceneIr, ctx: &ValidationContext) -> Result<BakedScene
                     script_hash = domain_hash(ASSET_PATH_DOMAIN, script_path.as_bytes());
                     map_hasher.update(b"script");
                     map_hasher.update(&script_hash);
-                    map_hasher.update(&(entry_hook.len() as u32).to_le_bytes());
+                    map_hasher.update(&(entry_hook.len() as u64).to_le_bytes());
                     map_hasher.update(entry_hook.as_bytes());
                 }
                 ComponentIr::Collider {
@@ -215,7 +219,7 @@ pub fn bake_scene(scene: &SceneIr, ctx: &ValidationContext) -> Result<BakedScene
                 } => {
                     flags |= ENTITY_FLAG_HAS_TRIGGER;
                     map_hasher.update(b"trigger");
-                    map_hasher.update(&(event_name.len() as u32).to_le_bytes());
+                    map_hasher.update(&(event_name.len() as u64).to_le_bytes());
                     map_hasher.update(event_name.as_bytes());
                     for bits in [
                         half_extents.x_bits,
@@ -227,7 +231,7 @@ pub fn bake_scene(scene: &SceneIr, ctx: &ValidationContext) -> Result<BakedScene
                 }
                 ComponentIr::Tag { value } => {
                     map_hasher.update(b"tag");
-                    map_hasher.update(&(value.len() as u32).to_le_bytes());
+                    map_hasher.update(&(value.len() as u64).to_le_bytes());
                     map_hasher.update(value.as_bytes());
                 }
             }
@@ -248,26 +252,17 @@ pub fn bake_scene(scene: &SceneIr, ctx: &ValidationContext) -> Result<BakedScene
             flags,
         };
         map_hasher.update(bytemuck::bytes_of(&baked));
-        baked_entities.push(baked);
-    }
-
-    let map_hash = *map_hasher.finalize().as_bytes();
-    let entity_count = u32::try_from(baked_entities.len()).unwrap_or(u32::MAX);
-
-    let mut world = BakedWorld {
-        header: SimHeader::new(canonical.world_seed_u64(), map_hash),
-        entity_count,
-        active_count,
-        entities: Pool::new(),
-    };
-    for entity in baked_entities {
         world
             .entities
-            .alloc(entity)
+            .alloc(baked)
             .map_err(|_| BakeError::PoolExhausted {
                 capacity: MAX_BAKED_ENTITIES,
             })?;
     }
+
+    let map_hash = *map_hasher.finalize().as_bytes();
+    world.header = SimHeader::new(canonical.world_seed_u64(), map_hash);
+    world.active_count = active_count;
 
     let world_hash = world.state_hash();
     Ok(BakedScene {

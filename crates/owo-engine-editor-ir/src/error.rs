@@ -24,6 +24,9 @@ pub enum IrError {
         count: usize,
         max: usize,
     },
+    DuplicateEntityId {
+        id: String,
+    },
     RonEncode(String),
     RonDecode(String),
     TomlEncode(String),
@@ -55,6 +58,9 @@ impl fmt::Display for IrError {
                     f,
                     "entity '{entity_id}' has {count} components, exceeding limit {max}"
                 )
+            }
+            Self::DuplicateEntityId { id } => {
+                write!(f, "scene IR contains duplicate entity id '{id}'")
             }
             Self::RonEncode(msg) => write!(f, "failed to encode RON scene IR: {msg}"),
             Self::RonDecode(msg) => write!(f, "failed to decode RON scene IR: {msg}"),
@@ -101,6 +107,10 @@ pub enum EditorError {
     NothingToUndo,
     NothingToRedo,
     ZeroHistoryCapacity,
+    HistoryCapacityExceeded {
+        requested: usize,
+        max: usize,
+    },
     EntityLimitExceeded {
         max: usize,
     },
@@ -142,6 +152,12 @@ impl fmt::Display for EditorError {
             Self::NothingToUndo => write!(f, "undo stack is empty"),
             Self::NothingToRedo => write!(f, "redo stack is empty"),
             Self::ZeroHistoryCapacity => write!(f, "editor history capacity must be >= 1"),
+            Self::HistoryCapacityExceeded { requested, max } => {
+                write!(
+                    f,
+                    "editor history capacity {requested} exceeds maximum {max}"
+                )
+            }
             Self::EntityLimitExceeded { max } => {
                 write!(f, "entity count exceeds maximum {max}")
             }

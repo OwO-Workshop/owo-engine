@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    ComponentIr, DEFAULT_MAX_LOCAL_COORD, MAX_COMPONENTS_PER_ENTITY, MAX_SCENE_ENTITIES,
-    SCENE_IR_VERSION, SceneIr,
+    ComponentIr, DEFAULT_MAX_LOCAL_COORD, MAX_COMPONENTS_PER_ENTITY, MAX_LOCAL_COORD_BITS,
+    MAX_SCENE_ENTITIES, SCENE_IR_VERSION, SceneIr,
 };
 
 const MAX_IDENTIFIER_BYTES: usize = 128;
@@ -24,6 +24,7 @@ pub enum ValidationCode {
     InvalidEntityId,
     DuplicateEntityId,
     InvalidComponentKey,
+    DuplicateComponentKind,
     CoordOutOfBounds,
     InvalidScale,
     InvalidCollider,
@@ -94,11 +95,16 @@ impl ValidationContext {
         }
     }
 
-    /// Compute the maximum allowed absolute `I48F16` raw bit coordinate (`|bits| <= max_bits`).
+    /// Clamped local coordinate ceiling in whole world units (`0..=16384`).
+    #[inline]
+    pub fn effective_max_coord(&self) -> i32 {
+        self.max_local_coord.clamp(0, DEFAULT_MAX_LOCAL_COORD)
+    }
+
+    /// Maximum allowed absolute `I48F16` raw bit coordinate (`|bits| <= max_bits`).
     #[inline]
     pub fn max_coord_bits(&self) -> i64 {
-        let clamped = self.max_local_coord.clamp(0, DEFAULT_MAX_LOCAL_COORD);
-        i64::from(clamped) << 16
+        i64::from(self.effective_max_coord()) << 16
     }
 }
 
@@ -119,9 +125,9 @@ pub(crate) fn check_identifier(id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Fail-closed relative asset path guard: rejects empty, NUL, backslash, leading `/`, `.` and `..`.
+/// Fail-closed relative asset path guard: rejects empty, NUL, control chars, `:`, `\`, leading `/`, `.` and `..`.
 pub fn is_safe_relative_asset_path(path: &str) -> bool {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+    if path.contains('\\') || path.contains(':') {
         return false;
     }
     if path.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
@@ -138,15 +144,13 @@ pub fn is_safe_relative_asset_path(path: &str) -> bool {
 /// Check whether `raw_bits` fits within `|raw_bits| <= max_abs_bits` without signed overflow.
 #[inline]
 pub(crate) fn is_coord_within_bits(raw_bits: i64, max_abs_bits: i64) -> bool {
-    if max_abs_bits < 0 {
-        return false;
-    }
     raw_bits.unsigned_abs() <= max_abs_bits.unsigned_abs()
 }
 
 /// Run static validation checks over a [`SceneIr`] and return a deterministic [`ValidationReport`].
 pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationReport {
     let mut diagnostics = Vec::new();
+    let effective_max = ctx.effective_max_coord();
     let max_bits = ctx.max_coord_bits();
 
     if scene.schema_version != SCENE_IR_VERSION {
@@ -206,8 +210,7 @@ pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationRep
                     entity_id: eid.clone(),
                     field: format!("transform.{axis}"),
                     message: format!(
-                        "{axis} raw bits {bits} exceed |coord| <= {} (|bits| <= {max_bits})",
-                        ctx.max_local_coord
+                        "{axis} raw bits {bits} exceed |coord| <= {effective_max} (|bits| <= {max_bits})"
                     ),
                 });
             }
@@ -219,7 +222,7 @@ pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationRep
             ("scale.y", scale.y_bits),
             ("scale.z", scale.z_bits),
         ] {
-            if bits <= 0 || !is_coord_within_bits(i64::from(bits), max_bits) {
+            if bits <= 0 || !is_coord_within_bits(i64::from(bits), MAX_LOCAL_COORD_BITS) {
                 diagnostics.push(ValidationDiagnostic {
                     code: ValidationCode::InvalidScale,
                     entity_id: eid.clone(),
@@ -243,6 +246,10 @@ pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationRep
             });
         }
 
+        let mut has_mesh = false;
+        let mut has_script = false;
+        let mut has_collider = false;
+
         for (key, component) in &entity.components {
             if let Err(reason) = check_identifier(key) {
                 diagnostics.push(ValidationDiagnostic {
@@ -255,6 +262,16 @@ pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationRep
 
             match component {
                 ComponentIr::MeshRef { asset_path, .. } => {
+                    if has_mesh {
+                        diagnostics.push(ValidationDiagnostic {
+                            code: ValidationCode::DuplicateComponentKind,
+                            entity_id: eid.clone(),
+                            field: format!("components.{key}"),
+                            message: "entity may declare at most one mesh_ref component"
+                                .to_string(),
+                        });
+                    }
+                    has_mesh = true;
                     validate_asset_ref(
                         &mut diagnostics,
                         eid.as_ref(),
@@ -264,6 +281,16 @@ pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationRep
                     );
                 }
                 ComponentIr::ScriptRef { script_path, .. } => {
+                    if has_script {
+                        diagnostics.push(ValidationDiagnostic {
+                            code: ValidationCode::DuplicateComponentKind,
+                            entity_id: eid.clone(),
+                            field: format!("components.{key}"),
+                            message: "entity may declare at most one script_ref component"
+                                .to_string(),
+                        });
+                    }
+                    has_script = true;
                     validate_asset_ref(
                         &mut diagnostics,
                         eid.as_ref(),
@@ -272,45 +299,37 @@ pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationRep
                         ctx,
                     );
                 }
-                ComponentIr::Collider { half_extents, .. }
-                | ComponentIr::Trigger { half_extents, .. } => {
-                    for (axis, ext_bits, pos_bits) in [
-                        ("x", half_extents.x_bits, pos.x_bits),
-                        ("y", half_extents.y_bits, pos.y_bits),
-                        ("z", half_extents.z_bits, pos.z_bits),
-                    ] {
-                        if ext_bits <= 0 {
-                            diagnostics.push(ValidationDiagnostic {
-                                code: ValidationCode::InvalidCollider,
-                                entity_id: eid.clone(),
-                                field: format!("components.{key}.half_extents.{axis}"),
-                                message: format!(
-                                    "half_extents.{axis} must be > 0 (got {ext_bits})"
-                                ),
-                            });
-                            continue;
-                        }
-                        let ext_i64 = i64::from(ext_bits);
-                        let min_bound = pos_bits.checked_sub(ext_i64);
-                        let max_bound = pos_bits.checked_add(ext_i64);
-                        let in_bounds = matches!(
-                            (min_bound, max_bound),
-                            (Some(lo), Some(hi))
-                                if is_coord_within_bits(lo, max_bits)
-                                    && is_coord_within_bits(hi, max_bits)
-                        );
-                        if !in_bounds {
-                            diagnostics.push(ValidationDiagnostic {
-                                code: ValidationCode::CoordOutOfBounds,
-                                entity_id: eid.clone(),
-                                field: format!("components.{key}.half_extents.{axis}"),
-                                message: format!(
-                                    "bounds along {axis} exceed |coord| <= {}",
-                                    ctx.max_local_coord
-                                ),
-                            });
-                        }
+                ComponentIr::Collider { half_extents, .. } => {
+                    if has_collider {
+                        diagnostics.push(ValidationDiagnostic {
+                            code: ValidationCode::DuplicateComponentKind,
+                            entity_id: eid.clone(),
+                            field: format!("components.{key}"),
+                            message: "entity may declare at most one collider component"
+                                .to_string(),
+                        });
                     }
+                    has_collider = true;
+                    validate_extents(
+                        &mut diagnostics,
+                        eid.as_ref(),
+                        key,
+                        *half_extents,
+                        pos,
+                        effective_max,
+                        max_bits,
+                    );
+                }
+                ComponentIr::Trigger { half_extents, .. } => {
+                    validate_extents(
+                        &mut diagnostics,
+                        eid.as_ref(),
+                        key,
+                        *half_extents,
+                        pos,
+                        effective_max,
+                        max_bits,
+                    );
                 }
                 ComponentIr::Tag { .. } => {}
             }
@@ -321,6 +340,48 @@ pub fn level_validate(scene: &SceneIr, ctx: &ValidationContext) -> ValidationRep
     ValidationReport {
         ok: diagnostics.is_empty(),
         diagnostics,
+    }
+}
+
+fn validate_extents(
+    diagnostics: &mut Vec<ValidationDiagnostic>,
+    entity_id: Option<&String>,
+    key: &str,
+    half_extents: crate::ir::IrFixedVec3,
+    pos: crate::ir::IrWorldVec3,
+    effective_max: i32,
+    max_bits: i64,
+) {
+    for (axis, ext_bits, pos_bits) in [
+        ("x", half_extents.x_bits, pos.x_bits),
+        ("y", half_extents.y_bits, pos.y_bits),
+        ("z", half_extents.z_bits, pos.z_bits),
+    ] {
+        if ext_bits <= 0 {
+            diagnostics.push(ValidationDiagnostic {
+                code: ValidationCode::InvalidCollider,
+                entity_id: entity_id.cloned(),
+                field: format!("components.{key}.half_extents.{axis}"),
+                message: format!("half_extents.{axis} must be > 0 (got {ext_bits})"),
+            });
+            continue;
+        }
+        let ext_i64 = i64::from(ext_bits);
+        let min_bound = pos_bits.checked_sub(ext_i64);
+        let max_bound = pos_bits.checked_add(ext_i64);
+        let in_bounds = matches!(
+            (min_bound, max_bound),
+            (Some(lo), Some(hi))
+                if is_coord_within_bits(lo, max_bits) && is_coord_within_bits(hi, max_bits)
+        );
+        if !in_bounds {
+            diagnostics.push(ValidationDiagnostic {
+                code: ValidationCode::CoordOutOfBounds,
+                entity_id: entity_id.cloned(),
+                field: format!("components.{key}.half_extents.{axis}"),
+                message: format!("bounds along {axis} exceed |coord| <= {effective_max}"),
+            });
+        }
     }
 }
 

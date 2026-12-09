@@ -8,6 +8,7 @@
     clippy::float_cmp,
     clippy::float_cmp_const
 )]
+#![deny(clippy::cast_possible_truncation)]
 
 pub mod bake;
 pub mod bus;
@@ -21,7 +22,10 @@ pub use bake::{
     ENTITY_FLAG_ENABLED, ENTITY_FLAG_HAS_COLLIDER, ENTITY_FLAG_HAS_MESH, ENTITY_FLAG_HAS_SCRIPT,
     ENTITY_FLAG_HAS_TRIGGER, MAX_BAKED_ENTITIES, bake_scene,
 };
-pub use bus::{DEFAULT_MAX_HISTORY, EditorBus, EditorCommand, EditorEvent, MAX_BATCH_DEPTH};
+pub use bus::{
+    DEFAULT_MAX_HISTORY, EditorBus, EditorCommand, EditorEvent, MAX_BATCH_DEPTH,
+    MAX_HISTORY_CAPACITY,
+};
 pub use error::{BakeError, EditorError, IrError};
 pub use ir::{
     ComponentIr, DEFAULT_MAX_LOCAL_COORD, EntityIr, IrFixedVec3, IrWorldVec3,
@@ -29,9 +33,7 @@ pub use ir::{
     SCENE_IR_VERSION, SceneFormat, SceneIr, TransformIr,
 };
 pub use schema::{
-    component_ir_schema, editor_command_schema, editor_event_schema, entity_ir_schema,
-    reflect_schemas_json, scene_ir_schema, schema_to_json, transform_ir_schema,
-    validation_report_schema,
+    component_ir_schema, editor_command_schema, reflect_schemas_json, scene_ir_schema,
 };
 pub use validate::{
     ValidationCode, ValidationContext, ValidationDiagnostic, ValidationReport,
