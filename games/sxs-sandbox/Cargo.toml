@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["."]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+
+[package]
+name = "sxs-sandbox"
+description = "SxS / UTV 4-Biome Driving Sandbox — isolated OwO Engine dogfood workspace"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/OwO-Workshop/owo-engine"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", default-features = false, features = ["derive"] }
+owo-engine-asset = { path = "../../crates/owo-engine-asset" }
+owo-engine-math = { path = "../../crates/owo-engine-math" }
+owo-engine-sim = { path = "../../crates/owo-engine-sim" }
+
+[lints]
+workspace = true

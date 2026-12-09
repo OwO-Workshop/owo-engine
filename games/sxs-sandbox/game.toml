@@ -1,0 +1,25 @@
+# SxS / UTV 4-Biome Driving Sandbox — PS1/N64 Art & LRU Memory Budgets
+# Enforced at bake time by owo-engine-asset and verified in CI.
+
+[game]
+id = "sxs-sandbox"
+title = "SxS / UTV 4-Biome Driving Sandbox"
+version = "0.1.0"
+fixed_tick_hz = 60
+biomes = ["red-rock-canyon", "desert-dunes", "alpine-mud-forest", "glacier-ridge"]
+
+[budgets.art]
+max_hero_tris = 3000
+max_prop_tris = 400
+max_scene_tris = 30000
+max_texture_dim = 128
+clut_bits = 8
+texture_filter = "nearest"
+allow_pbr_maps = false
+max_local_coord = 16384
+
+[budgets.memory]
+max_core_pack_bytes = 2097152
+max_chunk_vram_bytes = 4194304
+lru_cache_mb = 128
+frame_decode_budget_ms = 2
