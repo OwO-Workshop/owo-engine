@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "service_id": "engine",
+  "display_name": "OwO Engine",
+  "binary_path": "libexec/owo-engined",
+  "direct_socket": "~/Library/Application Support/owo/engine/control.sock",
+  "config_file": "engine.toml",
+  "config_schema_path": "share/owo/schemas/v1/engine.schema.json",
+  "ui_surface": {
+    "surface": "engine",
+    "title": "OwO Engine",
+    "description": "Deterministic low-poly 3D game engine, scene editor, replay scrubber, and live watchable agent play.",
+    "bundle_dir": "share/owo/ui/engine",
+    "icon": "owo-engine"
+  },
+  "default_policy_tier": "read-only",
+  "purge_metadata": {
+    "runtime_dir": "engine",
+    "bundle_id": "dev.constdecimalserrno.owo-engine",
+    "keychain_service": "dev.constdecimalserrno.owo-engine",
+    "tcc_reset": false
+  },
+  "cold_start": {
+    "kind": "launchd",
+    "label": "dev.constdecimalserrno.owo-engined"
+  }
+}
