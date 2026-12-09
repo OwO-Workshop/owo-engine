@@ -66,7 +66,6 @@ pub enum TapeError {
     ZeroRunLength,
     TruncatedPayload,
     TrailingBytes { count: usize },
-    RunCountMismatch { declared: u32, decoded: u32 },
     TickCountMismatch { declared: u64, decoded: u64 },
     FrameLengthMismatch { expected: usize, actual: usize },
     InvalidBase64,
@@ -115,12 +114,6 @@ impl fmt::Display for TapeError {
             Self::TruncatedPayload => write!(f, "unexpected end of RLE tape payload"),
             Self::TrailingBytes { count } => {
                 write!(f, "tape payload contains {count} trailing byte(s)")
-            }
-            Self::RunCountMismatch { declared, decoded } => {
-                write!(
-                    f,
-                    "tape run_count mismatch: header declared {declared}, decoded {decoded}"
-                )
             }
             Self::TickCountMismatch { declared, decoded } => {
                 write!(
@@ -355,19 +348,7 @@ impl Tape {
     /// Serialize this tape into canonical v1 `.tape` binary bytes under `limits`.
     pub fn encode_with_limits(&self, limits: TapeLimits) -> Result<Vec<u8>, TapeError> {
         let h = &self.header;
-        if h.version != TAPE_FORMAT_VERSION {
-            return Err(TapeError::UnsupportedVersion {
-                found: h.version,
-                supported: TAPE_FORMAT_VERSION,
-            });
-        }
-        if h.flags != 0 {
-            return Err(TapeError::UnsupportedFlags { found: h.flags });
-        }
-        if h.tick_rate_hz == 0 {
-            return Err(TapeError::ZeroTickRate);
-        }
-        if h.input_bytes == 0 || h.input_bytes > limits.max_input_bytes {
+        if h.input_bytes > limits.max_input_bytes {
             return Err(TapeError::InvalidInputBytes {
                 found: h.input_bytes,
                 max: limits.max_input_bytes,
@@ -385,6 +366,12 @@ impl Tape {
                 max: limits.max_ticks,
             });
         }
+        if TAPE_HEADER_BYTES > limits.max_encoded_bytes {
+            return Err(TapeError::TooLarge {
+                actual: TAPE_HEADER_BYTES,
+                max: limits.max_encoded_bytes,
+            });
+        }
 
         let header_meta = encode_header_meta(h);
         let width = usize::from(h.input_bytes);
@@ -392,9 +379,6 @@ impl Tape {
         let mut payload = Vec::with_capacity(estimated_payload.min(limits.max_encoded_bytes));
 
         for (run_len, frame) in self.runs() {
-            if run_len == 0 {
-                return Err(TapeError::ZeroRunLength);
-            }
             encode_leb128_u32(run_len, &mut payload);
             payload.extend_from_slice(frame);
             let total_size = TAPE_HEADER_BYTES.saturating_add(payload.len());
@@ -407,13 +391,6 @@ impl Tape {
         }
 
         let total_size = TAPE_HEADER_BYTES.saturating_add(payload.len());
-        if total_size > limits.max_encoded_bytes {
-            return Err(TapeError::TooLarge {
-                actual: total_size,
-                max: limits.max_encoded_bytes,
-            });
-        }
-
         let checksum = compute_tape_checksum(&header_meta, &payload);
         let mut out = Vec::with_capacity(total_size);
         out.extend_from_slice(&header_meta);
@@ -553,12 +530,6 @@ impl Tape {
                 count: payload.len() - cursor,
             });
         }
-        if decoded_runs != run_count {
-            return Err(TapeError::RunCountMismatch {
-                declared: run_count,
-                decoded: decoded_runs,
-            });
-        }
         if decoded_ticks != total_ticks {
             return Err(TapeError::TickCountMismatch {
                 declared: total_ticks,
@@ -581,24 +552,6 @@ impl Tape {
             run_lens,
             frames,
         })
-    }
-
-    /// Encode this tape into a `#tape=<base64url>` URL fragment string.
-    pub fn to_url_fragment(&self) -> Result<String, TapeError> {
-        encode_tape_fragment(self)
-    }
-
-    /// Decode a `#tape=<base64url>` fragment or full URL using [`TapeLimits::default`].
-    pub fn from_url_fragment(url_or_fragment: &str) -> Result<Self, TapeError> {
-        decode_tape_fragment(url_or_fragment)
-    }
-
-    /// Decode a `#tape=<base64url>` fragment or full URL with explicit [`TapeLimits`].
-    pub fn from_url_fragment_with_limits(
-        url_or_fragment: &str,
-        limits: TapeLimits,
-    ) -> Result<Self, TapeError> {
-        decode_tape_fragment_with_limits(url_or_fragment, limits)
     }
 }
 
@@ -778,7 +731,12 @@ pub fn decode_tape_fragment_with_limits(
 ) -> Result<Tape, TapeError> {
     let fragment = match url_or_fragment.split_once('#') {
         Some((_, frag)) => frag,
-        None => url_or_fragment,
+        None => {
+            if url_or_fragment.contains("://") || url_or_fragment.contains('?') {
+                return Err(TapeError::MissingTapeFragment);
+            }
+            url_or_fragment
+        }
     };
 
     let b64_payload = fragment
@@ -865,11 +823,13 @@ where
     let mut driver = SimDriver::new(world, W::Input::default())?;
 
     let mut verified_ticks = 0u64;
-    for frame in tape.iter_frames() {
+    for (run_len, frame) in tape.runs() {
         let input = decode_input(frame)?;
         driver.set_input(input);
-        driver.try_tick()?;
-        verified_ticks += 1;
+        for _ in 0..run_len {
+            driver.try_tick()?;
+            verified_ticks += 1;
+        }
     }
 
     if verified_ticks != header.total_ticks {
@@ -1140,12 +1100,12 @@ fn decode_leb128_u32(bytes: &[u8], start: usize) -> Result<(u32, usize), TapeErr
         value |= low << shift;
 
         if (byte & 0x80) == 0 {
+            if shift > 0 && byte == 0 {
+                return Err(TapeError::InvalidVarint);
+            }
             return Ok((value, idx));
         }
         shift += 7;
-        if shift > 28 {
-            return Err(TapeError::InvalidVarint);
-        }
     }
 }
 

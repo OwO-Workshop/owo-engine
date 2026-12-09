@@ -14,13 +14,14 @@ fn main() -> std::process::ExitCode {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::env;
-    use std::fs;
-    use std::path::PathBuf;
+    use std::fs::{self, File};
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
     use std::process::ExitCode;
 
     use owo_engine_sim::{
-        Tape, decode_tape_fragment, hex_decode_32, hex_encode_32, record_reference_tape,
-        verify_reference_tape,
+        DEFAULT_MAX_ENCODED_BYTES, Tape, decode_tape_fragment, hex_decode_32, hex_encode_32,
+        record_reference_tape, verify_reference_tape,
     };
 
     enum Mode {
@@ -31,7 +32,6 @@ mod native {
             ticks: u64,
             seed: u64,
             tick_rate_hz: u16,
-            map_hash: [u8; 32],
         },
         Help,
     }
@@ -60,7 +60,6 @@ mod native {
         let mut ticks: u64 = 36_000;
         let mut seed: u64 = 0x0000_0000_0000_0539;
         let mut tick_rate_hz: u16 = 60;
-        let mut map_hash = *blake3::hash(b"owo-engine-sim/reference-map/v1").as_bytes();
         let mut min_realtime_x: Option<u64> = None;
         let mut expected_override: Option<[u8; 32]> = None;
 
@@ -73,11 +72,6 @@ mod native {
                         min_realtime_x: None,
                         expected_chain_hash_override: None,
                     });
-                }
-                "--tape" => {
-                    i += 1;
-                    let val = args.get(i).ok_or("--tape requires a path")?;
-                    file_path = Some(PathBuf::from(val));
                 }
                 "--url" => {
                     i += 1;
@@ -112,12 +106,6 @@ mod native {
                         .parse::<u16>()
                         .map_err(|_| format!("invalid --tick-rate-hz value: {val}"))?;
                 }
-                "--map-hash" => {
-                    i += 1;
-                    let val = args.get(i).ok_or("--map-hash requires 64 hex chars")?;
-                    map_hash =
-                        hex_decode_32(val).map_err(|e| format!("invalid --map-hash: {e}"))?;
-                }
                 "--min-realtime-x" => {
                     i += 1;
                     let val = args.get(i).ok_or("--min-realtime-x requires a u64")?;
@@ -150,7 +138,6 @@ mod native {
                 ticks,
                 seed,
                 tick_rate_hz,
-                map_hash,
             },
             (None, Some(u), None) => Mode::VerifyUrl(u),
             (None, None, Some(p)) => Mode::VerifyFile(p),
@@ -169,6 +156,26 @@ mod native {
             min_realtime_x,
             expected_chain_hash_override: expected_override,
         })
+    }
+
+    fn read_bounded_tape_file(path: &Path) -> Result<Vec<u8>, String> {
+        let file =
+            File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        // Cap read at DEFAULT_MAX_ENCODED_BYTES + 1 so hostile multi-GB files fail closed without OOM.
+        let cap = u64::try_from(DEFAULT_MAX_ENCODED_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(cap)
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        Ok(buf)
     }
 
     // Host CLI telemetry needs monotonic wall-clock elapsed time to report realtime speedup;
@@ -201,8 +208,10 @@ mod native {
             return ExitCode::from(1);
         }
 
-        let elapsed_us = u64::try_from(elapsed.as_micros())
-            .unwrap_or(u64::MAX)
+        let elapsed_us = elapsed
+            .as_secs()
+            .saturating_mul(1_000_000)
+            .saturating_add(u64::from(elapsed.subsec_micros()))
             .max(1);
         let sim_us =
             report.ticks_verified.saturating_mul(1_000_000) / u64::from(report.tick_rate_hz.max(1));
@@ -252,8 +261,8 @@ mod native {
                 ticks,
                 seed,
                 tick_rate_hz,
-                map_hash,
             } => {
+                let map_hash = *blake3::hash(b"owo-engine-sim/reference-map/v1").as_bytes();
                 let tape = match record_reference_tape(seed, map_hash, tick_rate_hz, ticks) {
                     Ok(t) => t,
                     Err(err) => {
@@ -283,10 +292,10 @@ mod native {
                 ExitCode::SUCCESS
             }
             Mode::VerifyFile(path) => {
-                let raw = match fs::read(&path) {
+                let raw = match read_bounded_tape_file(&path) {
                     Ok(b) => b,
                     Err(err) => {
-                        eprintln!("replay_verify: failed to read {}: {err}", path.display());
+                        eprintln!("replay_verify: {err}");
                         return ExitCode::from(2);
                     }
                 };
@@ -312,10 +321,9 @@ mod native {
                         return ExitCode::from(1);
                     }
                 };
-                let encoded_len = tape.encode().map_or(0, |b| b.len());
                 verify_with_timing(
                     &tape,
-                    encoded_len,
+                    url.len(),
                     config.min_realtime_x,
                     config.expected_chain_hash_override,
                 )

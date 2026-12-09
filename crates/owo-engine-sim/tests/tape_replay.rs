@@ -4,7 +4,9 @@
 //! - Tier 3 (Sim): 36,000-tick (10-min 60 Hz) `.tape` within 15-50 KB budget with bit-exact `chain_hash`.
 //! - Tier 4 (Agent Fuzzing): Hostile/truncated/corrupt/bit-flipped/oversized/varint/RLE payloads -> zero panics, bounded memory.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 use owo_engine_sim::{
@@ -18,11 +20,36 @@ fn test_map_hash(seed: u8) -> [u8; 32] {
     *blake3::hash(&[seed; 16]).as_bytes()
 }
 
-fn scratch_file(name: &str) -> PathBuf {
-    let dir =
-        PathBuf::from("/Volumes/Tabletop/.tmp/owo-engine/27-core-05-tape-replay-verify/test-io");
-    std::fs::create_dir_all(&dir).expect("create test scratch dir");
-    dir.join(name)
+#[cfg(not(target_arch = "wasm32"))]
+struct ScratchDir(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .expect("crates/owo-engine-sim lives two levels below workspace root")
+                    .join("target")
+            });
+        let dir = base.join(format!("tape-replay-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test scratch dir");
+        Self(dir)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 // ============================================================================
@@ -184,17 +211,24 @@ fn tier1_base64url_and_hash_tape_fragment_helpers() {
         decode_tape_fragment("https://example.invalid/play/#other=123"),
         Err(TapeError::MissingTapeFragment)
     );
+    // Query-string &tape= without a # fragment must be rejected.
+    assert_eq!(
+        decode_tape_fragment(&format!("https://example.invalid/play?mode=ghost&{bare}")),
+        Err(TapeError::MissingTapeFragment)
+    );
 }
 
 // ============================================================================
 // Tier 2: Integration (1-5 s) — Headless replay_verify CLI
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn tier2_replay_verify_cli_passes_at_1000x_and_rejects_mismatch() {
     let bin = env!("CARGO_BIN_EXE_replay_verify");
-    let tape_path = scratch_file("tier2_valid_36000.tape");
-    let tampered_path = scratch_file("tier2_tampered_chain.tape");
+    let scratch = ScratchDir::new("tier2");
+    let tape_path = scratch.file("valid_36000.tape");
+    let tampered_path = scratch.file("tampered_chain.tape");
 
     // 1. Record a 36,000-tick (10-min 60 Hz) reference tape via CLI
     let rec = Command::new(bin)
@@ -278,9 +312,6 @@ fn tier2_replay_verify_cli_passes_at_1000x_and_rejects_mismatch() {
         fail_stderr.contains("chain_hash mismatch"),
         "expected chain_hash mismatch diagnostic, got: {fail_stderr}"
     );
-
-    let _ = std::fs::remove_file(&tape_path);
-    let _ = std::fs::remove_file(&tampered_path);
 }
 
 // ============================================================================
@@ -412,11 +443,16 @@ fn tier4_fuzz_hostile_rle_and_corrupt_payloads_zero_panics_bounded_memory() {
         Err(TapeError::TickLimitExceeded { .. })
     ));
 
-    // 6. Hostile varint overflow (> 5 bytes / > u32::MAX)
+    // 6. Hostile varint overflow (> 5 bytes / > u32::MAX) and non-canonical overlong varint
     let h_varint = make_header_96(60, 8, 1, 1);
     let p_varint = [0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 1, 2, 3, 4, 5, 6, 7, 8];
     assert_eq!(
         Tape::decode(&craft_signed_tape_bytes(&h_varint, &p_varint)),
+        Err(TapeError::InvalidVarint)
+    );
+    let p_overlong = [0x81, 0x00, 1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(
+        Tape::decode(&craft_signed_tape_bytes(&h_varint, &p_overlong)),
         Err(TapeError::InvalidVarint)
     );
 
