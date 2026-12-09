@@ -1,0 +1,10 @@
+//! Zero-float, zero-`i128` fixed-point math core for OwO Engine (`no_std`).
+#![no_std]
+#![forbid(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    clippy::float_arithmetic,
+    clippy::float_cmp,
+    clippy::float_cmp_const
+)]
+#![deny(clippy::cast_possible_truncation)]

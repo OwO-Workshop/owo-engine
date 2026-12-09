@@ -1,0 +1,16 @@
+[package]
+name = "owo-engine-daemon"
+description = "Zone B1 zero-network host daemon (libexec/owo-engined) for OwO Engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+owo-engine-asset = { path = "../owo-engine-asset" }
+owo-engine-editor-ir = { path = "../owo-engine-editor-ir" }
+owo-engine-sim = { path = "../owo-engine-sim" }
+
+[lints]
+workspace = true

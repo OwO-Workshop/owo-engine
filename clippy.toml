@@ -1,0 +1,7 @@
+# Engine-wide determinism guardrail: 128-bit integers are banned across all crates
+# because wasm32 lacks native 128-bit ops. Crate-specific float/map/clock/RNG bans
+# live in crates/owo-engine-{math,sim,script}/clippy.toml.
+disallowed-types = [
+  { path = "i128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+  { path = "u128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+]

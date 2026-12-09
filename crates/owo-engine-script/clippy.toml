@@ -1,0 +1,18 @@
+disallowed-types = [
+  { path = "f32", reason = "Floating-point banned in owo-engine-script; Rhai runs in no_float mode with fixed-point types" },
+  { path = "f64", reason = "Floating-point banned in owo-engine-script; Rhai runs in no_float mode with fixed-point types" },
+  { path = "i128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+  { path = "u128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+  { path = "std::collections::HashMap", reason = "RandomState breaks determinism; use BTreeMap" },
+  { path = "std::collections::HashSet", reason = "RandomState breaks determinism; use BTreeSet" },
+  { path = "std::collections::hash_map::RandomState", reason = "OS-seeded hash state breaks determinism" },
+  { path = "std::time::SystemTime", reason = "Wall-clock forbidden in script host; use SimHeader::tick_count" },
+  { path = "std::time::Instant", reason = "Monotonic host clock forbidden in script host; use SimHeader::tick_count" },
+]
+
+disallowed-methods = [
+  { path = "rand::thread_rng", reason = "OS entropy forbidden; derive substream from SimHeader::rng" },
+  { path = "rand::rng", reason = "OS entropy forbidden; derive substream from SimHeader::rng" },
+  { path = "std::time::SystemTime::now", reason = "Wall-clock forbidden in script host; use SimHeader::tick_count" },
+  { path = "std::time::Instant::now", reason = "Monotonic host clock forbidden in script host; use SimHeader::tick_count" },
+]

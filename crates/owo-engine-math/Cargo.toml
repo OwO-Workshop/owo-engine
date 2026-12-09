@@ -1,0 +1,11 @@
+[package]
+name = "owo-engine-math"
+description = "Zero-float, zero-i128 fixed-point math core for OwO Engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
