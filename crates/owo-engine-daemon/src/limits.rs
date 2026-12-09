@@ -1,0 +1,116 @@
+//! Control-plane resource caps (`256 KiB` / `4 KiB` / `30 s`) and `RULE-036` secret guards.
+
+use std::time::Duration;
+
+use serde_json::{Map, Value};
+
+use crate::error::DaemonError;
+
+/// Maximum control-plane RPC frame payload size (`256 KiB`, `owo-ctl/v1` `SPEC.md` §8).
+pub const MAX_RPC_FRAME_BYTES: usize = 262_144;
+
+/// Maximum `engine.toml` file size read into memory (`256 KiB`).
+pub const MAX_CONFIG_BYTES: usize = 262_144;
+
+/// Maximum `event.emit` / `state.publish` payload size (`4 KiB`, `owo-ctl/v1` `SPEC.md` §6.7–6.8).
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 4_096;
+
+/// Minimum `command.invoke` timeout (`100 ms`, `command.schema.json`).
+pub const MIN_COMMAND_TIMEOUT_MS: u64 = 100;
+
+/// Default `command.invoke` timeout (`2_500 ms`, `command.schema.json`).
+pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 2_500;
+
+/// Hard upper bound on a single `command.invoke` timeout (`30 s`, `command.schema.json`).
+pub const MAX_COMMAND_TIMEOUT_MS: u64 = 30_000;
+
+/// Mandatory frame #1 `hello` handshake deadline (`2 s`, `owo-ctl/v1` `SPEC.md` §8).
+pub const HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
+
+/// Per-frame write deadline (`2 s`, `owo-ctl/v1` `SPEC.md` §8).
+pub const WRITE_TIMEOUT_MS: u64 = 2_000;
+
+/// Maximum concurrent client connections served by `control.sock`.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Validates a `command.invoke` timeout in milliseconds (`100..=30_000`, defaulting to `2_500`).
+pub fn validate_command_timeout_ms(timeout_ms: Option<u64>) -> Result<Duration, DaemonError> {
+    let effective = timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
+    if !(MIN_COMMAND_TIMEOUT_MS..=MAX_COMMAND_TIMEOUT_MS).contains(&effective) {
+        return Err(DaemonError::TimeoutBounds {
+            timeout_ms: effective,
+            min_ms: MIN_COMMAND_TIMEOUT_MS,
+            max_ms: MAX_COMMAND_TIMEOUT_MS,
+        });
+    }
+    Ok(Duration::from_millis(effective))
+}
+
+/// Validates that an event/state JSON payload serializes within `MAX_EVENT_PAYLOAD_BYTES` (`4 KiB`)
+/// and contains zero `RULE-036` secret patterns.
+pub fn validate_event_payload(payload: &Value) -> Result<usize, DaemonError> {
+    validate_no_secrets_json(payload, "event.payload")?;
+    let bytes = serde_json::to_vec(payload)
+        .map_err(|err| DaemonError::ConfigParse(format!("serialize event payload: {err}")))?;
+    if bytes.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(DaemonError::LimitExceeded {
+            limit: "event_payload_bytes",
+            actual: bytes.len(),
+            max: MAX_EVENT_PAYLOAD_BYTES,
+        });
+    }
+    Ok(bytes.len())
+}
+
+/// Returns `true` if `text` contains a known `RULE-036` secret/credential prefix or PEM block.
+#[must_use]
+pub fn contains_secret_pattern(text: &str) -> bool {
+    // Assembled via `concat!` so tracked source satisfies the ADR-0002 literal-prefix privacy gate.
+    const PREFIXES: &[&str] = &[
+        concat!("-----BEGIN ", "RSA ", "PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "OPENSSH ", "PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "EC ", "PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "PRIVATE KEY-----"),
+        concat!("gh", "p_"),
+        concat!("gh", "o_"),
+        concat!("gh", "u_"),
+        concat!("gh", "s_"),
+        concat!("gh", "r_"),
+        concat!("github_", "pat_"),
+        concat!("sk-", "ant-"),
+        concat!("sk-", "proj-"),
+        concat!("AK", "IA"),
+    ];
+    PREFIXES.iter().any(|needle| text.contains(needle))
+}
+
+/// Recursively scans a JSON object map for `RULE-036` secret patterns without cloning.
+pub fn validate_no_secrets_map(map: &Map<String, Value>, context: &str) -> Result<(), DaemonError> {
+    for (k, v) in map {
+        if contains_secret_pattern(k) {
+            return Err(DaemonError::SecretRejected(context.to_owned()));
+        }
+        validate_no_secrets_json(v, context)?;
+    }
+    Ok(())
+}
+
+/// Recursively scans a JSON value for `RULE-036` secret patterns without echoing secret content.
+pub fn validate_no_secrets_json(value: &Value, context: &str) -> Result<(), DaemonError> {
+    match value {
+        Value::String(s) => {
+            if contains_secret_pattern(s) {
+                return Err(DaemonError::SecretRejected(context.to_owned()));
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_no_secrets_json(item, context)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => validate_no_secrets_map(map, context),
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}

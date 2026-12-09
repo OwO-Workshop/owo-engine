@@ -7,10 +7,20 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "owo-engined"
+path = "src/main.rs"
+
 [dependencies]
 owo-engine-asset = { path = "../owo-engine-asset" }
 owo-engine-editor-ir = { path = "../owo-engine-editor-ir" }
 owo-engine-sim = { path = "../owo-engine-sim" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+owo-ctl = { path = "../../.owo-spec/crates/owo-ctl" }
 
 [lints]
 workspace = true
