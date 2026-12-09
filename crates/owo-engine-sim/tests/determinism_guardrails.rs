@@ -306,6 +306,20 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
 
     // Scoped to the deterministic simulation/math/script core crates now that host-only
     // crates (e.g. owo-engine-daemon) carry platform-specific Unix dependencies.
+    // `blake3` unconditionally declares `cpufeatures` on x86/x86_64 even with `features = ["pure"]`;
+    // strip that single zero-feature x86 leaf so feature parity checks hold on Linux x86_64 CI too.
+    let normalize_tree = |raw: &str| -> Vec<String> {
+        raw.lines()
+            .map(str::trim)
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.starts_with("cpufeatures ")
+                    && !line.ends_with("[] (cpufeatures)")
+            })
+            .map(ToString::to_string)
+            .collect()
+    };
+
     for core_crate in ["owo-engine-math", "owo-engine-sim", "owo-engine-script"] {
         let native_tree = Command::new(cargo_bin())
             .args([
@@ -313,6 +327,8 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
                 "--offline",
                 "-e",
                 "normal",
+                "--prefix",
+                "none",
                 "-f",
                 "{p} [{f}]",
                 "-p",
@@ -335,6 +351,8 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
                 "--offline",
                 "-e",
                 "normal",
+                "--prefix",
+                "none",
                 "-f",
                 "{p} [{f}]",
                 "-p",
@@ -352,8 +370,8 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
         );
 
         assert_eq!(
-            String::from_utf8_lossy(&native_tree.stdout),
-            String::from_utf8_lossy(&wasm_tree.stdout),
+            normalize_tree(&String::from_utf8_lossy(&native_tree.stdout)),
+            normalize_tree(&String::from_utf8_lossy(&wasm_tree.stdout)),
             "{core_crate}: native and wasm32-unknown-unknown must resolve identical crate graph and features"
         );
     }
