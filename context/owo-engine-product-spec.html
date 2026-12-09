@@ -927,7 +927,7 @@
             </tr>
             <tr>
               <td><strong>Target Boundary</strong></td>
-              <td><strong>Host Toolchain &amp; Daemon:</strong> <code>aarch64-apple-darwin</code> (Pillar 3) &middot; <strong>Game Export Target:</strong> <code>wasm32-unknown-unknown</code> (plus optional native Apple Silicon playtest binary)</td>
+              <td><strong>Host Toolchain &amp; Daemon:</strong> <code>aarch64-apple-darwin</code> (Pillar 3, incl. headless Metal CI/tests) &middot; <strong>Shipped Game Target:</strong> <strong>Web Only</strong> (<code>wasm32-unknown-unknown</code> WebGPU/WASM + dual-WASM WebGL2 fallback)</td>
             </tr>
             <tr>
               <td><strong>License</strong></td>
@@ -2182,7 +2182,7 @@ strip = true
           <ul class="small">
             <li><strong>Git Stores Source Recipes Only:</strong> Text/code (<code>.rs</code>, <code>.rhai</code>, <code>.ron</code>, procedural Blender <code>.py</code>, <code>sfxr</code> JSON) + tiny 15&ndash;50 KB golden <code>.tape</code> replays. Never commit <code>dist/</code> or baked binaries.</li>
             <li><strong>Web Shipping (Primary):</strong> <code>owo engine build --game sxs-sandbox</code> bakes 100% static <code>dist/</code> (<code>index.html</code>, <code>game.wasm</code>, <code>core.lpak</code>, content-addressed <code>chunks/&lt;blake3&gt;.lpak</code>) for Cloudflare Pages / R2 or GitHub Pages with immutable chunk caching and <code>#tape=</code> replay URLs.</li>
-            <li><strong>Native Apple Silicon:</strong> <code>owo engine build --game sxs-sandbox --native</code> produces a local Metal binary + <code>.lpak</code> bundle compatible with pull-only <code>*-ship</code> / GitHub Releases workflows.</li>
+            <li><strong>Web-Only Shipping (Zero App Packaging Tax):</strong> Shipped games target the browser exclusively (no macOS <code>.app</code> signing/notarization/pull-only ship overhead). Native Apple Silicon stays strictly for <code>libexec/owo-engined</code>, the <code>.lpak</code> baker, and headless Metal CI/parity tests.</li>
           </ul>
         </div>
       </div>
