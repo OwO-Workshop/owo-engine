@@ -386,6 +386,10 @@ edition = "2024"
             ["--repo-root", str(synth), "--only", "fmt"], target_dir=scratch / "target-integ-fmt-vendored"
         )
         _assert(res_fail.returncode != 0, "expected non-zero exit on root workspace member fmt violation")
+        _assert(
+            "Diff in" in (res_fail.stdout + res_fail.stderr),
+            f"expected rustfmt diff output on root workspace member fmt violation:\n{res_fail.stdout}\n{res_fail.stderr}",
+        )
 
     def check_injected_clippy_determinism_failure() -> None:
         synth = scratch / "integ-clippy-fail"

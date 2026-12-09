@@ -344,7 +344,9 @@ run_workspace() {
     meta_json="$(run_cargo "$ws_dir" "$ws_id" metadata --no-deps --format-version 1)"
     pkg_lines="$(python3 -c 'import json, sys; print("\n".join(p["name"] for p in json.load(sys.stdin).get("packages", [])))' <<<"$meta_json")"
     while IFS= read -r pkg; do
-      [[ -n "$pkg" ]] && fmt_pkgs+=(-p "$pkg")
+      if [[ -n "$pkg" ]]; then
+        fmt_pkgs+=(-p "$pkg")
+      fi
     done <<<"$pkg_lines"
     if [[ "${#fmt_pkgs[@]}" -gt 0 ]]; then
       run_cargo "$ws_dir" "$ws_id" fmt "${fmt_pkgs[@]}" -- --check
