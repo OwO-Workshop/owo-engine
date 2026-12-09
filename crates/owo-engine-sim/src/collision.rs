@@ -523,11 +523,7 @@ impl Triangle {
         let n_raw = f0.cross(f1);
         let ns = shift_for_max(n_raw.max_abs(), 28);
         let n = n_raw.shr(ns);
-        if n.max_abs() > 0 && sat_axis_separates(n, v0, v1, v2, he) {
-            return false;
-        }
-
-        true
+        !(n.max_abs() > 0 && sat_axis_separates(n, v0, v1, v2, he))
     }
 }
 
