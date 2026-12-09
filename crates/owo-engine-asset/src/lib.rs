@@ -1,5 +1,5 @@
 //! Shared `#[repr(C)]` `.lpak` schema, `SIM`/`RENDER` split, PS1/N64 offline baker,
-//! and bounded zero-panic decoder for OwO Engine.
+//! bounded zero-panic decoder, and sim-safe progressive chunk streamer for OwO Engine.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod baker;
