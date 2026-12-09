@@ -108,10 +108,7 @@ pub fn validate_contained_path(root: &Path, untrusted_rel: &Path) -> Result<Path
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => {
-                        return Err(DaemonError::io(
-                            format!("lstat {}", current.display()),
-                            err,
-                        ));
+                        return Err(DaemonError::io(format!("lstat {}", current.display()), err));
                     }
                 }
             }
@@ -140,12 +137,12 @@ pub fn resolve_tilde_path(raw: &str, home: Option<&Path>) -> Result<PathBuf, Dae
     if let Some(rest) = raw.strip_prefix("~/") {
         let base = match home {
             Some(h) => h.to_path_buf(),
-            None => std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or_else(|| DaemonError::InvalidPath {
+            None => std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+                DaemonError::InvalidPath {
                     path: raw.to_owned(),
                     reason: "HOME is not set for '~/' expansion".into(),
-                })?,
+                }
+            })?,
         };
         reject_traversal_or_control(&base)?;
         if !base.is_absolute() {

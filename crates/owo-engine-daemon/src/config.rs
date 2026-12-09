@@ -319,17 +319,32 @@ impl EngineConfig {
 
         check_range("sim.tick_rate_hz", self.sim.tick_rate_hz, 15, 240)?;
         check_range("sim.max_entities", self.sim.max_entities, 64, 65_536)?;
-        check_range("sim.snapshot_ring_len", self.sim.snapshot_ring_len, 1, 3_600)?;
+        check_range(
+            "sim.snapshot_ring_len",
+            self.sim.snapshot_ring_len,
+            1,
+            3_600,
+        )?;
         check_range(
             "sim.rhai_max_operations",
             self.sim.rhai_max_operations,
             1_000,
             1_000_000,
         )?;
-        check_range("sim.rhai_max_call_depth", self.sim.rhai_max_call_depth, 4, 64)?;
+        check_range(
+            "sim.rhai_max_call_depth",
+            self.sim.rhai_max_call_depth,
+            4,
+            64,
+        )?;
 
         check_range("render.target_fps", self.render.target_fps, 30, 240)?;
-        check_range("render.internal_width", self.render.internal_width, 160, 1_920)?;
+        check_range(
+            "render.internal_width",
+            self.render.internal_width,
+            160,
+            1_920,
+        )?;
         check_range(
             "render.internal_height",
             self.render.internal_height,
@@ -342,7 +357,12 @@ impl EngineConfig {
             1_000,
             60_000,
         )?;
-        check_range("render.stream_cache_mb", self.render.stream_cache_mb, 16, 512)?;
+        check_range(
+            "render.stream_cache_mb",
+            self.render.stream_cache_mb,
+            16,
+            512,
+        )?;
         check_range(
             "render.frame_decode_budget_ms",
             self.render.frame_decode_budget_ms,
@@ -416,8 +436,9 @@ impl EngineConfig {
                 max: MAX_CONFIG_BYTES,
             });
         }
-        let raw = String::from_utf8(buf)
-            .map_err(|err| DaemonError::ConfigParse(format!("engine.toml is not valid UTF-8: {err}")))?;
+        let raw = String::from_utf8(buf).map_err(|err| {
+            DaemonError::ConfigParse(format!("engine.toml is not valid UTF-8: {err}"))
+        })?;
         Self::parse_toml(&raw)
     }
 

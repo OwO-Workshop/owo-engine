@@ -67,7 +67,11 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
         &server.dirs().artifacts,
         &server.dirs().jobs,
     ] {
-        let mode = fs::symlink_metadata(dir).expect("stat dir").permissions().mode() & 0o7777;
+        let mode = fs::symlink_metadata(dir)
+            .expect("stat dir")
+            .permissions()
+            .mode()
+            & 0o7777;
         assert_eq!(mode, 0o700, "dir {} must be 0700", dir.display());
     }
     let sock_mode = fs::symlink_metadata(&sock_path)
@@ -90,7 +94,9 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     assert_eq!(hello_res.max_frame_bytes, 262_144);
 
     // abilities.get conforms to AbilitiesGetResult schema
-    let abilities_raw = client.call("abilities.get", Map::new()).expect("abilities.get");
+    let abilities_raw = client
+        .call("abilities.get", Map::new())
+        .expect("abilities.get");
     let abilities: AbilitiesGetResult =
         serde_json::from_value(Value::Object(abilities_raw)).expect("parse AbilitiesGetResult");
     assert_eq!(abilities.products.len(), 1);
@@ -119,7 +125,10 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     let inv = client
         .call("command.invoke", invoke_params)
         .expect("command.invoke engine.version");
-    assert_eq!(inv.get("service_id").and_then(Value::as_str), Some("engine"));
+    assert_eq!(
+        inv.get("service_id").and_then(Value::as_str),
+        Some("engine")
+    );
 
     // Pillar 5: privileged command without approval_token fails closed
     let mut priv_params = Map::new();
@@ -184,7 +193,9 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     ok_ev.insert("topic".into(), json!("engine.play.tick"));
     ok_ev.insert("source_service".into(), json!("engine"));
     ok_ev.insert("payload".into(), json!({ "tick": 1 }));
-    let ev_ok = client.call("event.emit", ok_ev).expect("declared event.emit");
+    let ev_ok = client
+        .call("event.emit", ok_ev)
+        .expect("declared event.emit");
     assert_eq!(ev_ok.get("accepted").and_then(Value::as_bool), Some(true));
 
     let mut undeclared_ev = Map::new();
@@ -214,7 +225,9 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     // update.prepare validates target_version
     let mut prep_ok = Map::new();
     prep_ok.insert("target_version".into(), json!("0.2.0"));
-    let prep_res = client.call("update.prepare", prep_ok).expect("update.prepare");
+    let prep_res = client
+        .call("update.prepare", prep_ok)
+        .expect("update.prepare");
     assert_eq!(prep_res.get("ready").and_then(Value::as_bool), Some(true));
     assert!(matches!(
         client.call("update.prepare", Map::new()),
@@ -299,7 +312,10 @@ fn owod_sock_bridge_registers_and_serves_hub_commands() {
         match resp {
             Envelope::ResOk { id, result } => {
                 assert_eq!(id, req_id);
-                assert_eq!(result.get("service_id").and_then(Value::as_str), Some("engine"));
+                assert_eq!(
+                    result.get("service_id").and_then(Value::as_str),
+                    Some("engine")
+                );
             }
             other => panic!("expected ResOk, got {other:?}"),
         }
@@ -349,7 +365,10 @@ fn cli_binary_validate_config_and_argument_guards() {
     let bin = env!("CARGO_BIN_EXE_owo-engined");
     let tmp = TempTestDir::new("t2-cli");
 
-    let ver = Command::new(bin).arg("--version").output().expect("run --version");
+    let ver = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("run --version");
     assert!(ver.status.success());
     assert!(String::from_utf8_lossy(&ver.stdout).starts_with("owo-engined "));
 
@@ -363,7 +382,11 @@ fn cli_binary_validate_config_and_argument_guards() {
     fs::write(&good_cfg, "schema_version = 1\nlocal_only = true\n").expect("write good");
     fs::set_permissions(&good_cfg, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
     let ok = Command::new(bin)
-        .args(["--config", good_cfg.to_str().expect("utf8"), "--validate-config"])
+        .args([
+            "--config",
+            good_cfg.to_str().expect("utf8"),
+            "--validate-config",
+        ])
         .output()
         .expect("run --validate-config good");
     assert!(ok.status.success());
@@ -372,7 +395,11 @@ fn cli_binary_validate_config_and_argument_guards() {
     fs::write(&bad_cfg, "schema_version = 1\nlocal_only = false\n").expect("write bad");
     fs::set_permissions(&bad_cfg, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
     let fail = Command::new(bin)
-        .args(["--config", bad_cfg.to_str().expect("utf8"), "--validate-config"])
+        .args([
+            "--config",
+            bad_cfg.to_str().expect("utf8"),
+            "--validate-config",
+        ])
         .output()
         .expect("run --validate-config bad");
     assert!(!fail.status.success());

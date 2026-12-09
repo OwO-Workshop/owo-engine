@@ -147,7 +147,9 @@ fn fuzz_malformed_frames_and_truncated_sockets_fail_closed_without_crash() {
         capabilities: vec![],
     };
     client.handshake(&hello).expect("post-fuzz handshake");
-    let health_raw = client.call("health.get", Map::new()).expect("post-fuzz health.get");
+    let health_raw = client
+        .call("health.get", Map::new())
+        .expect("post-fuzz health.get");
     let health: HealthGetResult =
         serde_json::from_value(Value::Object(health_raw)).expect("parse HealthGetResult");
     assert_eq!(health.daemon_status, ServiceHealthStatus::Healthy);
