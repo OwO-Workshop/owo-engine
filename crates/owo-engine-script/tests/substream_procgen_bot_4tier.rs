@@ -28,6 +28,7 @@ struct BotWorld {
     terrain_checksum: u64,
     spawn_count: u64,
     bot_decisions: u64,
+    last_step_counter: i64,
     corrupt_tick_on_step: u64,
 }
 
@@ -44,6 +45,7 @@ impl BotWorld {
             terrain_checksum: 0,
             spawn_count: 0,
             bot_decisions: 0,
+            last_step_counter: 0,
             corrupt_tick_on_step: 0,
         }
     }
@@ -82,6 +84,9 @@ impl BotWorld {
                 }
                 if let Some(CommandValue::Int(s)) = cmd.payload.get("steer") {
                     self.steer = (*s).clamp(-100, 100);
+                }
+                if let Some(CommandValue::Int(step)) = cmd.payload.get("step") {
+                    self.last_step_counter = *step;
                 }
                 self.bot_decisions = self.bot_decisions.wrapping_add(1);
             }
@@ -393,7 +398,7 @@ fn tier2_bot_runner_on_input_wiring_zero_side_channel_and_rollback() {
             let r = q.rng("bot_brain");
             let throttle = r.range(-20, 50) + input["bias"];
             let steer = r.range(-15, 15);
-            cmds.emit("bot.control", #{ throttle: throttle, steer: steer });
+            cmds.emit("bot.control", #{ throttle: throttle, steer: steer, step: step_counter });
         }
         "#,
         ScriptLimits::default(),
@@ -469,6 +474,23 @@ fn tier2_bot_runner_on_input_wiring_zero_side_channel_and_rollback() {
         .unwrap_err();
     assert_eq!(sim_err.code(), ScriptErrorCode::SimError);
     assert_eq!(corrupt_driver.state_hash(), corrupt_hash);
+
+    // One clean tick after both rollbacks proves `step_counter` stayed at 5 -> 6.
+    let mut after_in = OrderedMap::new();
+    after_in.insert("fault".into(), false.into());
+    after_in.insert("bias".into(), 0_i64.into());
+    bot.step(
+        &mut driver,
+        NativeTickInput::default(),
+        after_in,
+        BotWorld::populate_query,
+    )
+    .expect("clean tick after rollbacks");
+    assert_eq!(
+        driver.world().last_step_counter,
+        6,
+        "bot scope step_counter must roll back on both script faults and SimError"
+    );
 }
 
 // ============================================================================
@@ -566,7 +588,7 @@ fn tier3_headless_bot_10000_ticks_1000x_realtime_and_replay_parity() {
     assert_eq!(world1, world2, "final POD World must be bit-identical");
     assert_eq!(rep1.ticks_executed, TICKS);
     assert_eq!(rep1.final_tick, TICKS);
-    assert_eq!(rep1.total_commands, usize::try_from(TICKS).expect("fits"));
+    assert_eq!(rep1.total_commands, TICKS);
     assert_eq!(world1.bot_decisions, TICKS);
 
     // Realtime multiplier: simulated_ns / elapsed_ns (60 Hz = 166.67 s for 10k ticks).

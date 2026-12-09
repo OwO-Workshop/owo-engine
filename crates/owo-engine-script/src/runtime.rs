@@ -205,6 +205,12 @@ impl ScriptRuntime {
         self.scripts.keys()
     }
 
+    pub(crate) fn script_has_fn(&self, id: &ScriptId, fn_name: &str) -> bool {
+        self.scripts
+            .get(id)
+            .is_some_and(|slot| slot.compiled.has_fn(fn_name))
+    }
+
     /// Dispatches a single [`HookInvocation`] atomically across all registered
     /// scripts in canonical `ScriptId` order.
     ///

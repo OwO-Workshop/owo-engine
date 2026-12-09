@@ -37,13 +37,7 @@ impl SubstreamRng {
     /// Creates a deterministic substream for `(world_seed, tick_count, stream_id)`.
     #[must_use]
     pub fn new(world_seed: u64, tick_count: u64, stream_id: &str) -> Self {
-        Self::from_bytes(world_seed, tick_count, stream_id.as_bytes())
-    }
-
-    /// Creates a deterministic substream from arbitrary `stream_id` bytes.
-    #[must_use]
-    pub fn from_bytes(world_seed: u64, tick_count: u64, stream_id: &[u8]) -> Self {
-        let seed = Self::derive_seed(world_seed, tick_count, stream_id);
+        let seed = Self::derive_seed(world_seed, tick_count, stream_id.as_bytes());
         Self {
             state: RngState::from_seed(seed),
         }
@@ -98,7 +92,7 @@ impl SubstreamRng {
                 format!("rng range requires min < max, got [{min}, {max})"),
             ));
         }
-        let span = u64::from_le_bytes(max.wrapping_sub(min).to_le_bytes());
+        let span = max.abs_diff(min);
         // Rejection threshold = (2^64) % span without u128 arithmetic.
         let threshold = span.wrapping_neg() % span;
         loop {

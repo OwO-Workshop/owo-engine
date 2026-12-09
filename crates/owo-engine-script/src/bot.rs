@@ -1,24 +1,22 @@
 //! 1,000x headless deterministic AI bot `on_input` seam wired into [`SimDriver`].
 //!
-//! Executes a sandboxed Rhai `fn on_input(query, input, cmds)` bot script
-//! against an immutable [`ScriptQueryView`] with isolated per-tick
-//! [`SubstreamRng`] and atomic rollback on any script or simulation fault.
+//! Wraps [`ScriptRuntime`] to execute a sandboxed Rhai
+//! `fn on_input(query, input, cmds)` bot script against an immutable
+//! [`ScriptQueryView`] with isolated per-tick [`SubstreamRng`] and atomic
+//! rollback on any script or simulation fault.
 
 use core::fmt;
-use std::cell::Cell;
-use std::rc::Rc;
 
 use owo_engine_sim::{SimDriver, World};
-use rhai::{Dynamic, Scope};
 
 use crate::OrderedMap;
-use crate::command::{CommandBatch, CommandBufferLimits, CommandSink, ScriptId};
+use crate::command::{CommandBufferLimits, ScriptId};
 use crate::config::ScriptLimits;
 use crate::error::{ScriptError, ScriptErrorCode};
-use crate::host::{CompiledScript, ScriptHost};
-use crate::query::{ScriptQueryView, ScriptQueryViewBuilder};
+use crate::host::ScriptHost;
+use crate::query::ScriptQueryViewBuilder;
 use crate::rng::SubstreamRng;
-use crate::runtime::{ScriptedInput, ScriptedTickReceipt};
+use crate::runtime::{HookInvocation, ScriptRuntime, ScriptedInput, ScriptedTickReceipt};
 
 const BOT_HOOK_FN: &str = "on_input";
 
@@ -34,7 +32,7 @@ pub struct BotRunReport {
     /// Final running `chain_hash` on the [`SimDriver`].
     pub final_chain_hash: [u8; 32],
     /// Cumulative number of bot commands emitted and committed.
-    pub total_commands: usize,
+    pub total_commands: u64,
     /// Cumulative Rhai VM operations executed across all ticks.
     pub total_ops: u64,
 }
@@ -42,18 +40,15 @@ pub struct BotRunReport {
 /// Headless deterministic AI bot runner executing a Rhai `on_input(query, input, cmds)`
 /// script directly against [`SimDriver`].
 pub struct BotRunner {
-    host: ScriptHost,
-    cmd_limits: CommandBufferLimits,
+    runtime: ScriptRuntime,
     bot_id: ScriptId,
-    compiled: CompiledScript,
-    scope: Scope<'static>,
 }
 
 impl fmt::Debug for BotRunner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BotRunner")
             .field("bot_id", &self.bot_id)
-            .field("cmd_limits", &self.cmd_limits)
+            .field("command_limits", &self.runtime.command_limits())
             .finish()
     }
 }
@@ -69,10 +64,9 @@ impl BotRunner {
         script_limits: ScriptLimits,
         cmd_limits: CommandBufferLimits,
     ) -> Result<Self, ScriptError> {
-        cmd_limits.validate()?;
-        let host = ScriptHost::new(script_limits)?;
-        let compiled = host.compile(source)?;
-        if !compiled.has_fn(BOT_HOOK_FN) {
+        let mut runtime = ScriptRuntime::new(script_limits, cmd_limits)?;
+        runtime.register_script(bot_id.clone(), source)?;
+        if !runtime.script_has_fn(&bot_id, BOT_HOOK_FN) {
             return Err(ScriptError::new(
                 ScriptErrorCode::NotFound,
                 None,
@@ -80,15 +74,7 @@ impl BotRunner {
                 format!("AI bot '{bot_id}' must define fn {BOT_HOOK_FN}(query, input, cmds)"),
             ));
         }
-        let mut scope = Scope::new();
-        let _ = host.eval_with_scope::<Dynamic>(&mut scope, &compiled)?;
-        Ok(Self {
-            host,
-            cmd_limits,
-            bot_id,
-            compiled,
-            scope,
-        })
+        Ok(Self { runtime, bot_id })
     }
 
     /// Identifier of this AI bot script.
@@ -100,14 +86,19 @@ impl BotRunner {
     /// Read-only access to the underlying [`ScriptHost`].
     #[must_use]
     pub const fn host(&self) -> &ScriptHost {
-        &self.host
+        self.runtime.host()
     }
 
     /// Advances `driver` by one tick using the bot's `on_input(query, bot_input, cmds)` hook.
     ///
-    /// Guarantees atomic rollback: if the bot script faults, overflows the command
-    /// buffer, or `driver.try_tick()` returns `Err`, both `driver` and the bot's
-    /// persistent [`Scope`] remain unchanged.
+    /// Guarantees end-to-end atomicity via [`ScriptRuntime::step_driver`]:
+    /// - If the bot script faults or overflows the command buffer, `driver`
+    ///   (`World`, `tick_count`, `state_hash`, `chain_hash`) and the bot's
+    ///   persistent `Scope` remain untouched.
+    /// - If `driver.try_tick()` rejects the tick (`SimError`), `SimDriver`
+    ///   rolls back `World` and the bot's staged scope is discarded. (Note:
+    ///   `driver`'s `pending_input` was set for the attempted tick; callers
+    ///   retrying a raw `driver.try_tick()` should call `driver.set_input` first.)
     pub fn step<W, I>(
         &mut self,
         driver: &mut SimDriver<W>,
@@ -118,49 +109,9 @@ impl BotRunner {
     where
         W: World<Input = ScriptedInput<I>>,
     {
-        let query = ScriptQueryView::from_driver(driver, build_query);
-        let tick_emitted = Rc::new(Cell::new(0_usize));
-        let sink = CommandSink::new(self.bot_id.clone(), 0, self.cmd_limits, tick_emitted);
-
-        let mut working_scope = self.scope.clone();
-        let report = match self.host.call_fn::<Dynamic>(
-            &mut working_scope,
-            &self.compiled,
-            BOT_HOOK_FN,
-            (query, bot_input, sink.clone()),
-        ) {
-            Ok(rep) => rep,
-            Err(err) => {
-                sink.close_and_discard();
-                return Err(err);
-            }
-        };
-
-        let (cmds, _) = sink.close_and_take();
-        let commands = CommandBatch::from_unsorted(cmds);
-        let commands_emitted = commands.len();
-
-        driver.set_input(ScriptedInput {
-            input: native_input,
-            commands,
-        });
-
-        match driver.try_tick() {
-            Ok(tick_receipt) => {
-                self.scope = working_scope;
-                Ok(ScriptedTickReceipt {
-                    tick_receipt,
-                    commands_emitted,
-                    total_ops: report.ops_executed,
-                })
-            }
-            Err(sim_err) => Err(ScriptError::new(
-                ScriptErrorCode::SimError,
-                None,
-                None,
-                sim_err.to_string(),
-            )),
-        }
+        let invocation = [HookInvocation::Input(bot_input)];
+        self.runtime
+            .step_driver(driver, native_input, &invocation, build_query)
     }
 
     /// Executes `ticks` consecutive headless bot ticks against `driver`.
@@ -179,7 +130,7 @@ impl BotRunner {
     where
         W: World<Input = ScriptedInput<I>>,
     {
-        let mut total_commands: usize = 0;
+        let mut total_commands: u64 = 0;
         let mut total_ops: u64 = 0;
 
         for _ in 0..ticks {
@@ -187,7 +138,8 @@ impl BotRunner {
             let mut rng = SubstreamRng::from_header(&header, stream_id);
             let (native_input, bot_input) = build_input(header.tick_count, &mut rng);
             let receipt = self.step(driver, native_input, bot_input, &mut build_query)?;
-            total_commands = total_commands.saturating_add(receipt.commands_emitted);
+            let emitted = u64::try_from(receipt.commands_emitted).unwrap_or(u64::MAX);
+            total_commands = total_commands.saturating_add(emitted);
             total_ops = total_ops.saturating_add(receipt.total_ops);
         }
 

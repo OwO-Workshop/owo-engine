@@ -144,17 +144,7 @@ impl ProcgenRunner {
         driver: &SimDriver<W>,
         build_query: impl FnOnce(&W, &mut ScriptQueryViewBuilder),
     ) -> Result<ProcgenOutput, ScriptError> {
-        let tick = driver.tick_count();
-        if tick != 0 {
-            return Err(ScriptError::new(
-                ScriptErrorCode::InvalidConfig,
-                None,
-                None,
-                format!("tick-0 procgen runner requires tick_count == 0, got {tick}"),
-            ));
-        }
-        let query = ScriptQueryView::from_driver(driver, build_query);
-        self.run_with_query(&query)
+        self.run_on_world(driver.world(), build_query)
     }
 
     /// Runs pure tick-0 procgen recipes against `world`, lets Layer 2 apply the
