@@ -77,6 +77,10 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - name: Prefetch locked wasm32-unknown-unknown crates for offline parity probes
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target wasm32-unknown-unknown
       - name: Run root CI orchestrator (./ci.sh)
         run: |
           set -euo pipefail
