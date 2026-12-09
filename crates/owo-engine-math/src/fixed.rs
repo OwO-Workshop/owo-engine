@@ -198,6 +198,16 @@ impl Fixed {
         let delta = (diff * (t.to_bits() as i64)) >> UnitFixed::FRAC_BITS;
         Self(saturate_i64_to_i32((self.0 as i64) + delta))
     }
+
+    /// Zero-`libm` integer square root (`self <= 0 -> ZERO`, total).
+    #[inline]
+    pub const fn sqrt(self) -> Self {
+        if self.0 <= 0 {
+            return Self::ZERO;
+        }
+        let scaled = (self.0.cast_unsigned() as u64) << Self::FRAC_BITS;
+        Self(crate::isqrt_u64(scaled).cast_signed())
+    }
 }
 
 impl From<i16> for Fixed {

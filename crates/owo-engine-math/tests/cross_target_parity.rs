@@ -7,7 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use owo_engine_math::{Angle, Fixed, UnitFixed, WorldCoord};
+use owo_engine_math::{
+    Angle, Fixed, FxAabb, FxQuat, FxVec3, UnitFixed, UnitVec3, WorldCoord, WorldVec3, atan2_fixed,
+    atan2_unit, isqrt_u64, sin_cos,
+};
 
 const GOLDEN_CORPUS_HASH: u64 = 0xefef_eabb_e3f6_2c8e;
 
@@ -107,7 +110,10 @@ owo-engine-math = {{ path = "{math_path}" }}
         r#"#![no_std]
 
 use core::panic::PanicInfo;
-use owo_engine_math::{{Angle, Fixed, UnitFixed, WorldCoord}};
+use owo_engine_math::{{
+    Angle, Fixed, FxAabb, FxQuat, FxVec3, UnitFixed, UnitVec3, WorldCoord, WorldVec3,
+    atan2_fixed, atan2_unit, isqrt_u64, sin_cos,
+}};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {{
@@ -119,6 +125,11 @@ fn panic(_: &PanicInfo) -> ! {{
 #[unsafe(no_mangle)]
 pub extern "C" fn corpus_hash() -> u64 {{
     run_scalar_corpus()
+}}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn core02_corpus_hash() -> u64 {{
+    run_core02_corpus()
 }}
 "#
     );
@@ -165,8 +176,9 @@ if (imports.length !== 0) {
   process.exit(2);
 }
 const inst = new WebAssembly.Instance(mod, {});
-const hash = BigInt.asUintN(64, inst.exports.corpus_hash());
-console.log(hash.toString(16).padStart(16, '0'));
+const h1 = BigInt.asUintN(64, inst.exports.corpus_hash()).toString(16).padStart(16, '0');
+const h2 = BigInt.asUintN(64, inst.exports.core02_corpus_hash()).toString(16).padStart(16, '0');
+console.log(h1 + ' ' + h2);
 "#;
     let run = Command::new("node")
         .args(["-e", js])
@@ -180,10 +192,102 @@ console.log(hash.toString(16).padStart(16, '0'));
         String::from_utf8_lossy(&run.stderr)
     );
 
-    let wasm_hex = String::from_utf8_lossy(&run.stdout).trim().to_string();
-    let native_hex = format!("{native_hash:016x}");
+    let out_str = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    let mut parts = out_str.split_whitespace();
+    let wasm_scalar_hex = parts.next().expect("scalar hash");
+    let wasm_core02_hex = parts.next().expect("core02 hash");
+
+    let native_scalar_hex = format!("{native_hash:016x}");
     assert_eq!(
-        native_hex, wasm_hex,
-        "native ({native_hex}) and wasm32 ({wasm_hex}) corpus hashes diverged"
+        native_scalar_hex, wasm_scalar_hex,
+        "native ({native_scalar_hex}) and wasm32 ({wasm_scalar_hex}) scalar hashes diverged"
     );
+
+    let native_core02_hash = run_core02_corpus();
+    let native_core02_hex = format!("{native_core02_hash:016x}");
+    assert_eq!(
+        native_core02_hex, wasm_core02_hex,
+        "native ({native_core02_hex}) and wasm32 ({wasm_core02_hex}) CORE-02 100k hashes diverged"
+    );
+}
+
+#[test]
+fn zero_libm_symbols_in_compiled_rlib() {
+    let target_dir = scratch_dir("rlib_symbol_check");
+    let build = Command::new(cargo_bin())
+        .args(["build", "--release", "-p", "owo-engine-math"])
+        .current_dir(crate_dir())
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("build owo-engine-math release rlib");
+    assert!(
+        build.status.success(),
+        "release build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let rlib = target_dir.join("release").join("libowo_engine_math.rlib");
+    assert!(rlib.exists(), "missing rlib at {}", rlib.display());
+
+    // Extract `.o` members before running `nm -u`: GNU binutils `nm` on Linux exits non-zero
+    // when invoked directly on `.rlib` archives containing non-ELF `lib.rmeta`.
+    let extract_dir = scratch_dir(&format!("rlib_objs_{}", std::process::id()));
+    let _extract_guard = DirGuard(extract_dir.clone());
+    fs::create_dir_all(&extract_dir).expect("create rlib extract dir");
+    let ar = Command::new("ar")
+        .args(["x"])
+        .arg(&rlib)
+        .current_dir(&extract_dir)
+        .output()
+        .expect("extract rlib archive with ar");
+    assert!(
+        ar.status.success(),
+        "ar x failed: {}",
+        String::from_utf8_lossy(&ar.stderr)
+    );
+
+    let obj_files: Vec<PathBuf> = fs::read_dir(&extract_dir)
+        .expect("read extract dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("o"))
+        .collect();
+    assert!(
+        !obj_files.is_empty(),
+        "expected at least one .o member in {}",
+        rlib.display()
+    );
+
+    let banned = [
+        "sin", "sinf", "cos", "cosf", "tan", "tanf", "atan", "atanf", "atan2", "atan2f", "sqrt",
+        "sqrtf", "pow", "powf", "fma", "fmaf", "fmod", "fmodf", "libm",
+    ];
+    for obj in &obj_files {
+        let nm = Command::new("nm")
+            .args(["-u"])
+            .arg(obj)
+            .output()
+            .expect("run nm -u on object file");
+        assert!(
+            nm.status.success(),
+            "nm -u failed on {}: {}",
+            obj.display(),
+            String::from_utf8_lossy(&nm.stderr)
+        );
+        let symbols = String::from_utf8_lossy(&nm.stdout);
+        for line in symbols.lines() {
+            let sym = line
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches('_');
+            for &b in &banned {
+                assert_ne!(
+                    sym,
+                    b,
+                    "forbidden libm symbol `{sym}` found in {}:\n{line}",
+                    obj.display()
+                );
+            }
+        }
+    }
 }

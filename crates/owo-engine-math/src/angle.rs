@@ -123,6 +123,24 @@ impl Angle {
         let step = (diff * (t.to_bits() as i64)) >> UnitFixed::FRAC_BITS;
         Self(self.0.wrapping_add(truncate_i64_to_u32(step)))
     }
+
+    /// Quarter-wave LUT `(sin(self), cos(self))` in `I2F30`.
+    #[inline]
+    pub const fn sin_cos(self) -> (UnitFixed, UnitFixed) {
+        crate::sin_cos(self)
+    }
+
+    /// Quarter-wave LUT `sin(self)` in `I2F30`.
+    #[inline]
+    pub const fn sin(self) -> UnitFixed {
+        crate::sin(self)
+    }
+
+    /// Quarter-wave LUT `cos(self)` in `I2F30`.
+    #[inline]
+    pub const fn cos(self) -> UnitFixed {
+        crate::cos(self)
+    }
 }
 
 impl Add for Angle {
