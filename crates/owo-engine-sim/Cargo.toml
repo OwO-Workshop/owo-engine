@@ -14,5 +14,8 @@ owo-engine-math = { path = "../owo-engine-math" }
 rand_chacha = { version = "0.9", default-features = false }
 rand_core = { version = "0.9", default-features = false }
 
+[dev-dependencies]
+owo-engine-asset = { path = "../owo-engine-asset" }
+
 [lints]
 workspace = true

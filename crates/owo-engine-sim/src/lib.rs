@@ -9,6 +9,7 @@
 #![deny(clippy::cast_possible_truncation)]
 
 mod bisect;
+mod broadphase;
 mod camera;
 mod collision;
 mod driver;
@@ -22,6 +23,12 @@ mod world;
 pub use bisect::{
     BisectError, BisectOutcome, BisectReport, BisectSearch, DivergenceDetail, FieldDiff, WorldDiff,
     bisect_earliest_divergence, ceil_log2, diff_sim_header, replay_bisect,
+};
+pub use broadphase::{
+    BroadphaseError, BvhNode, ColliderId, DEFAULT_BUCKET_COUNT, DEFAULT_CELL_SHIFT, DualBroadphase,
+    DynamicEntry, MAX_LOCAL_COORD, MAX_LOCAL_COORD_BITS, OverlapHit, QueryHit, SpatialHash,
+    StaticBvh, is_valid_local_coord, is_valid_local_coord_bits, ray_intersects_aabb,
+    ray_vs_aabb_hit, sweep_sphere_aabb,
 };
 pub use camera::{VisualCamera, VisualCameraMode};
 pub use collision::{
