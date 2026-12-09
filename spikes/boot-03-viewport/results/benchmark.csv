@@ -1,0 +1,8 @@
+path,metric,count,min_ms,mean_ms,p50_ms,p95_ms,p99_ms,max_ms,jitter_ms,dropped_60hz,dropped_120hz
+path_a_wkwebview,frame_time_ms,60,15.0000,16.6667,17.0000,18.0000,19.0000,19.0000,1.3729,10,60
+path_a_wkwebview,resize_sync_ms,24,14.7120,16.6292,16.6385,18.4854,18.5921,18.6223,1.5546,6,24
+path_a_wkwebview,input_latency_ms,24,14.9139,16.6965,16.6589,18.2577,18.4117,18.4574,1.6708,6,24
+path_b_metal_stage,frame_time_ms,120,7.8301,8.3340,8.3333,8.5056,8.6554,8.9833,0.1869,0,1
+path_b_metal_stage,gpu_exec_ms,121,0.5690,2.0189,2.0672,2.1334,2.4359,3.5123,0.1597,0,0
+path_b_metal_stage,resize_sync_ms,24,1.6785,8.0802,8.6888,8.8767,9.2678,9.3840,1.2147,0,9
+path_b_metal_stage,input_latency_ms,24,5.9743,8.1844,8.1812,9.4573,9.6086,9.6416,0.6420,0,4
