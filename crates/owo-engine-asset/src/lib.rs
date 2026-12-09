@@ -1,1 +1,33 @@
-//! Shared `#[repr(C)]` `.lpak` schema, offline baker, and progressive chunk streamer.
+//! Shared `#[repr(C)]` `.lpak` schema, `SIM`/`RENDER` split, PS1/N64 offline baker,
+//! and bounded zero-panic decoder for OwO Engine.
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod baker;
+pub mod budget;
+pub mod codec;
+pub mod error;
+pub mod schema;
+pub mod sim_bvh;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use baker::{
+    BakeOutput, BakedChunk, BakerInput, ChunkInput, GlbMeshInput, RawTextureInput, bake_project,
+    extract_sim_colliders_from_glb,
+};
+pub use budget::{
+    BakeBudgets, DEFAULT_MAX_CHUNK_VRAM_BYTES, DEFAULT_MAX_CORE_PACK_BYTES, DEFAULT_MAX_HERO_TRIS,
+    DEFAULT_MAX_LOCAL_COORD, DEFAULT_MAX_PROP_TRIS, DEFAULT_MAX_SCENE_TRIS,
+    DEFAULT_MAX_TEXTURE_DIM, MeshClass, PbrChannel, TextureFilter, is_valid_local_coord_bits,
+};
+pub use codec::{
+    DecodedPaletteSection, DecodedRenderSection, DecodedSimSection, LpakArchive, SectionPayload,
+    chunk_filename, encode_lpak, encode_palette_section, encode_render_section, encode_sim_section,
+};
+pub use error::{BakeError, LpakError};
+pub use schema::{
+    Compression, LPAK_MAGIC, LPAK_VERSION, LpakHeader, MAX_SECTION_RAW_BYTES, MAX_SECTIONS,
+    PALETTE_BYTES, PALETTE_ENTRIES, PackKind, RENDER_SECTION_VERSION, RenderMeshDesc,
+    RenderSectionHeader, RenderTextureDesc, RenderVertex, SIM_SECTION_VERSION, SectionEntry,
+    SectionTag, SimBvhNode, SimColliderTri, SimSectionHeader, SimTrigger, hash_asset_name,
+};
+pub use sim_bvh::build_static_bvh;
