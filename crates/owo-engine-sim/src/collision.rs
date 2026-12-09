@@ -96,25 +96,16 @@ pub struct Sphere {
 impl Sphere {
     #[inline]
     pub const fn new(center: FxVec3, radius: Fixed) -> Self {
-        let clamped = if radius.to_bits() < 0 {
-            Fixed::ZERO
-        } else {
-            radius
-        };
         Self {
             center,
-            radius: clamped,
+            radius: radius.max(Fixed::ZERO),
         }
     }
 
     /// Non-negative radius used by all collision queries.
     #[inline]
     pub const fn effective_radius(self) -> Fixed {
-        if self.radius.to_bits() < 0 {
-            Fixed::ZERO
-        } else {
-            self.radius
-        }
+        self.radius.max(Fixed::ZERO)
     }
 
     /// Tight bounding [`Aabb`] enclosing this sphere.
@@ -186,26 +177,17 @@ pub struct Capsule {
 impl Capsule {
     #[inline]
     pub const fn new(a: FxVec3, b: FxVec3, radius: Fixed) -> Self {
-        let clamped = if radius.to_bits() < 0 {
-            Fixed::ZERO
-        } else {
-            radius
-        };
         Self {
             a,
             b,
-            radius: clamped,
+            radius: radius.max(Fixed::ZERO),
         }
     }
 
     /// Non-negative radius used by all collision queries.
     #[inline]
     pub const fn effective_radius(self) -> Fixed {
-        if self.radius.to_bits() < 0 {
-            Fixed::ZERO
-        } else {
-            self.radius
-        }
+        self.radius.max(Fixed::ZERO)
     }
 
     /// Tight bounding [`Aabb`] enclosing this capsule.
@@ -508,7 +490,17 @@ impl Triangle {
         let v0 = v0_raw.shr(s);
         let v1 = v1_raw.shr(s);
         let v2 = v2_raw.shr(s);
-        let he = e.shr(s);
+        // Round half-extents up and add +1 slack when s > 0 to cover floor-shift rounding of v0/v1/v2.
+        let he = if s == 0 {
+            e
+        } else {
+            let round = (1i64 << s) - 1;
+            Vec3I64::new(
+                ((e.x + round) >> s) + 1,
+                ((e.y + round) >> s) + 1,
+                ((e.z + round) >> s) + 1,
+            )
+        };
         let f0 = f0_raw.shr(s);
         let f1 = f1_raw.shr(s);
         let f2 = f2_raw.shr(s);
@@ -592,11 +584,8 @@ const fn sweep_sphere_triangle_i64(
     delta_raw: Vec3I64,
     tri: Triangle,
 ) -> Option<SweepHit> {
-    let r_bits = if radius.to_bits() < 0 {
-        0i64
-    } else {
-        radius.to_bits() as i64
-    };
+    let r = radius.max(Fixed::ZERO);
+    let r_bits = r.to_bits() as i64;
     let r_u64 = r_bits.cast_unsigned();
 
     // Step 0: Check embedded / already-touching contact at t = 0.
@@ -714,7 +703,7 @@ const fn sweep_sphere_triangle_i64(
 
             if point_in_triangle_i64(p_plane, va, vb, vc, n_raw) {
                 let contact_center = eval_center_at_toi(center, delta_raw, t_plane);
-                let point = contact_center.saturating_sub(n.scale(radius));
+                let point = contact_center.saturating_sub(n.scale(r));
                 return Some(SweepHit {
                     toi: t_plane,
                     point,
@@ -1063,11 +1052,7 @@ const fn ratio_to_unit_fixed(num: i64, den: i64) -> UnitFixed {
 const fn mul_shift_round_q30(a: i64, b_q30: i64) -> i64 {
     let prod = a * b_q30;
     let half = 1i64 << (UnitFixed::FRAC_BITS - 1);
-    if prod >= 0 {
-        (prod + half) >> UnitFixed::FRAC_BITS
-    } else {
-        (prod - half) >> UnitFixed::FRAC_BITS
-    }
+    (prod + half) >> UnitFixed::FRAC_BITS
 }
 
 /// Evaluate `center + toi * delta_raw` without saturating intermediate `delta`.
@@ -1137,12 +1122,8 @@ const fn solve_earliest_root_01(a: i64, b: i64, c: i64, zero_radius: bool) -> Op
     if denom == 0 || c_s > denom {
         return None;
     }
-    // Check that the smaller root t = c_s / (b_s + sqrt_disc) <= 1.0 (already ensured by c_s <= denom).
     let t_q30 = (c_s << UnitFixed::FRAC_BITS) / denom;
-    if t_q30 > UnitFixed::ONE.to_bits().cast_unsigned() as u64 {
-        return None;
-    }
-    Some(UnitFixed::from_bits(saturate_u64_to_i32(t_q30)).clamp_unit())
+    Some(UnitFixed::from_bits(saturate_u64_to_i32(t_q30)))
 }
 
 /// Same-side point-in-triangle test in scaled `i64` coordinates against unflipped `tri_normal`.
@@ -1171,6 +1152,18 @@ const fn dot_unit_vec_scaled_sign(u: UnitVec3, v: Vec3I64) -> i64 {
 }
 
 #[inline]
+const fn lerp_round_fx(a: FxVec3, b: FxVec3, t: UnitFixed) -> FxVec3 {
+    let va = Vec3I64::from_fx(a);
+    let diff = Vec3I64::from_fx(b).sub(va);
+    let tb = t.to_bits() as i64;
+    FxVec3::new(
+        Fixed::from_bits(saturate_i64_to_i32(va.x + mul_shift_round_q30(diff.x, tb))),
+        Fixed::from_bits(saturate_i64_to_i32(va.y + mul_shift_round_q30(diff.y, tb))),
+        Fixed::from_bits(saturate_i64_to_i32(va.z + mul_shift_round_q30(diff.z, tb))),
+    )
+}
+
+#[inline]
 const fn closest_point_on_segment(a: FxVec3, b: FxVec3, p: FxVec3) -> FxVec3 {
     let va = Vec3I64::from_fx(a);
     let ab_raw = Vec3I64::from_fx(b).sub(va);
@@ -1189,7 +1182,7 @@ const fn closest_point_on_segment(a: FxVec3, b: FxVec3, p: FxVec3) -> FxVec3 {
     if t_num >= ab_sq {
         return b;
     }
-    a.lerp(b, ratio_to_unit_fixed(t_num, ab_sq))
+    lerp_round_fx(a, b, ratio_to_unit_fixed(t_num, ab_sq))
 }
 
 /// Closest points between two line segments `(p1, q1)` and `(p2, q2)` (Ericson 5.1.9, pure `i64`).
@@ -1248,8 +1241,10 @@ const fn closest_points_segments(
         UnitFixed::ZERO
     };
 
-    // t = (b * s + f) / e
-    let t_num = ((b * (s_u.to_bits() as i64)) >> UnitFixed::FRAC_BITS) + f;
+    // t = (b * s + f) / e; pre-shift b by kb <= 27 so (b >> kb) * s_u never overflows i64.
+    let kb = shift_for_max(b.unsigned_abs(), 31);
+    let bs = ((b >> kb) * (s_u.to_bits() as i64)) >> (UnitFixed::FRAC_BITS - kb);
+    let t_num = bs + f;
     let t_u = if t_num <= 0 {
         s_u = ratio_to_unit_fixed(-c, a);
         UnitFixed::ZERO
@@ -1260,7 +1255,7 @@ const fn closest_points_segments(
         ratio_to_unit_fixed(t_num, e)
     };
 
-    (p1.lerp(q1, s_u), p2.lerp(q2, t_u))
+    (lerp_round_fx(p1, q1, s_u), lerp_round_fx(p2, q2, t_u))
 }
 
 #[inline]

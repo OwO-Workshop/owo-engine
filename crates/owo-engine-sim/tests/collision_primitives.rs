@@ -96,8 +96,7 @@ fn tier1_swept_sphere_vertex_hit() {
         FxVec3::from_ints(10, 0, 0),
         SurfaceTag::Ice,
     );
-    // Sphere starts at (-3, 0, -3), r=0? No, let's hit vertex (0,0,0) directly along (1,0,0)
-    // from (-4, 0, 0) moving +X by +4 with r=1 -> hits vertex A at x=-1, t = 3/4 = 0.75.
+    // Approach vertex A (0,0,0) directly along +X from (-4,0,0) with r=1 -> hits at x=-1, t=0.75.
     let sphere = Sphere::new(FxVec3::from_ints(-4, 0, 0), Fixed::ONE);
     let hit = sweep_sphere_triangle(sphere, FxVec3::from_ints(4, 0, 0), tri)
         .expect("should hit vertex A");
@@ -296,6 +295,63 @@ fn tier2_analytical_primitives_integration() {
     assert!(tri.intersects_sphere(Sphere::new(FxVec3::from_ints(2, 1, 2), Fixed::ONE)));
     assert!(!tri.intersects_sphere(Sphere::new(FxVec3::from_ints(2, 3, 2), Fixed::ONE)));
 
+    // Negative-coordinate triangle interior closest_point (guards negative mul_shift_round_q30).
+    let neg_tri = Triangle::new(
+        FxVec3::from_ints(0, 0, 0),
+        FxVec3::from_ints(0, 0, -10),
+        FxVec3::from_ints(-10, 0, 0),
+        SurfaceTag::Rock,
+    );
+    let q_neg = neg_tri.closest_point(FxVec3::new(
+        Fixed::from_int(-2),
+        Fixed::HALF,
+        Fixed::from_int(-2),
+    ));
+    assert_eq!(q_neg, FxVec3::from_ints(-2, 0, -2));
+
+    // Large triangle vs tiny AABB (guards conservative half-extent rounding when shift s > 0).
+    let big_tri = Triangle::new(
+        FxVec3::from_ints(-20_000, 0, -20_000),
+        FxVec3::from_ints(20_000, 0, -20_000),
+        FxVec3::from_ints(0, 0, 20_000),
+        SurfaceTag::Ground,
+    );
+    let tiny_box = Aabb::from_min_max(
+        FxVec3::new(Fixed::ZERO, Fixed::from_bits(-1), Fixed::ZERO),
+        FxVec3::new(Fixed::ZERO, Fixed::from_bits(30), Fixed::ZERO),
+    );
+    assert!(big_tri.intersects_aabb(tiny_box));
+
+    // Skewed/non-parallel capsules of length >= 2 and extreme extents (guards b * s_u overflow).
+    let skew_a = Capsule::new(
+        FxVec3::from_ints(0, 0, 0),
+        FxVec3::from_ints(10, 0, 0),
+        Fixed::HALF,
+    );
+    let skew_b = Capsule::new(
+        FxVec3::from_ints(1, 1, 0),
+        FxVec3::from_ints(11, 1, 5),
+        Fixed::HALF,
+    );
+    assert!(skew_a.intersects_capsule(skew_b));
+    let skew_far = Capsule::new(
+        FxVec3::from_ints(1, 5, 0),
+        FxVec3::from_ints(11, 5, 5),
+        Fixed::HALF,
+    );
+    assert!(!skew_a.intersects_capsule(skew_far));
+    let extreme_a = Capsule::new(
+        FxVec3::splat(Fixed::MIN),
+        FxVec3::splat(Fixed::MAX),
+        Fixed::ONE,
+    );
+    let extreme_b = Capsule::new(
+        FxVec3::new(Fixed::MIN, Fixed::MAX, Fixed::ZERO),
+        FxVec3::new(Fixed::MAX, Fixed::MIN, Fixed::ZERO),
+        Fixed::ONE,
+    );
+    assert!(extreme_a.intersects_capsule(extreme_b));
+
     // Negative radius is clamped to 0 (total, never panics).
     let neg_s = Sphere::new(FxVec3::ZERO, Fixed::from_int(-5));
     assert_eq!(neg_s.effective_radius(), Fixed::ZERO);
@@ -366,7 +422,7 @@ fn tier4_fuzz_degenerate_zero_radius_extreme_and_coplanar() {
         SurfaceTag::Ground,
     );
     for _ in 0..1_000 {
-        // Pick random interior point (u, v) with u, v in [1..40] so (-100+u, 0, -100+v) is strictly inside
+        // Pick random interior point (u, v) with u, v in [1..80] so (-100+u, 0, -100+v) is strictly inside
         let u = ((splitmix64(&mut rng) % 80) + 1) as i16;
         let v = ((splitmix64(&mut rng) % 80) + 1) as i16;
         let px = -100 + u;

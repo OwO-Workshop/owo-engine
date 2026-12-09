@@ -46,8 +46,8 @@ pub fn run_phys01_parity_corpus() -> u64 {
     for i in 0..PARITY_TRAJECTORY_COUNT {
         let surface = SurfaceTag::ALL[(i as usize) % SurfaceTag::ALL.len()];
 
-        // Mix normal-scale trajectories, large-coordinate trajectories, zero-radius sweeps,
-        // and degenerate/sliver triangles across the 10k corpus.
+        // Mix face hits, edge/vertex approaches, zero-radius sweeps, large-coordinate
+        // trajectories, and general random trajectories across the 10k corpus.
         let (tri, sphere, delta) = match i % 10 {
             0 => {
                 // Guaranteed face hit on a tilted triangle
@@ -56,7 +56,7 @@ pub fn run_phys01_parity_corpus() -> u64 {
                 let b = base + FxVec3::from_ints(4, 0, 0);
                 let c = base + FxVec3::from_ints(0, 0, 4);
                 let center = base + FxVec3::new(Fixed::ONE, Fixed::from_int(3), Fixed::ONE);
-                let radius = Fixed::from_ratio(1, 2).unwrap_or(Fixed::HALF);
+                let radius = Fixed::HALF;
                 let delta = FxVec3::from_ints(0, -6, 0);
                 (Triangle::new(a, b, c, surface), Sphere::new(center, radius), delta)
             }

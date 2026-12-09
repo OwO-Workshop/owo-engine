@@ -73,6 +73,8 @@ crate-type = ["cdylib"]
 [dependencies]
 owo-engine-math = {{ path = "{math_path}" }}
 owo-engine-sim = {{ path = "{sim_path}" }}
+
+[workspace]
 "#
     );
     fs::write(probe_root.join("Cargo.toml"), cargo_toml).expect("write probe Cargo.toml");
