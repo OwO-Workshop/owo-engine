@@ -9,7 +9,7 @@
 use core::cmp::Reverse;
 use core::fmt;
 use core::mem::size_of;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use bytemuck::cast_slice;
 
@@ -35,7 +35,7 @@ pub const DEFAULT_DECODE_COST_US: u64 = 150;
 pub const DEFAULT_BACKOFF_BASE_US: u64 = 100_000;
 /// Default maximum exponential backoff delay (`10 s` = `10_000_000 us`).
 pub const DEFAULT_BACKOFF_MAX_US: u64 = 10_000_000;
-/// Default maximum consecutive fetch retries before holding placeholder fallback.
+/// Default maximum consecutive failed attempts before holding placeholder fallback.
 pub const DEFAULT_MAX_RETRIES: u32 = 5;
 /// Default maximum concurrent in-flight chunk fetches.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 4;
@@ -156,6 +156,10 @@ pub enum StreamerError {
         max: usize,
     },
     ZeroFrameUploadBudget,
+    DecodeCostExceedsFrameBudget {
+        decode_cost_us: u64,
+        frame_upload_budget_us: u64,
+    },
     ZeroUploadSliceBytes,
     ZeroMaxInFlight,
     InvalidBackoffConfig,
@@ -231,7 +235,9 @@ pub enum ChunkRenderState<'a> {
 /// Configuration for [`AssetStreamer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamerConfig {
-    /// VRAM LRU eviction ceiling in bytes (must be within `64 MiB..=256 MiB`).
+    /// Committed resident VRAM LRU eviction ceiling in bytes (`64 MiB..=256 MiB`).
+    /// Eviction runs immediately before [`UploadSlice::Commit`] so cancelled or failed
+    /// in-flight uploads never evict currently visible resident chunks prematurely.
     pub vram_budget_bytes: usize,
     /// Per-frame decode + GPU upload time budget in microseconds (default `2_000` = `2 ms`).
     pub frame_upload_budget_us: u64,
@@ -243,7 +249,7 @@ pub struct StreamerConfig {
     pub backoff_base_us: u64,
     /// Maximum exponential backoff delay in microseconds.
     pub backoff_max_us: u64,
-    /// Maximum consecutive failures before holding [`ChunkRenderState::Placeholder`].
+    /// Maximum consecutive failed attempts before holding [`ChunkRenderState::Placeholder`].
     pub max_retries: u32,
     /// Maximum concurrent in-flight fetches.
     pub max_in_flight: usize,
@@ -278,6 +284,12 @@ impl StreamerConfig {
         }
         if self.frame_upload_budget_us == 0 {
             return Err(StreamerError::ZeroFrameUploadBudget);
+        }
+        if self.decode_cost_us > self.frame_upload_budget_us {
+            return Err(StreamerError::DecodeCostExceedsFrameBudget {
+                decode_cost_us: self.decode_cost_us,
+                frame_upload_budget_us: self.frame_upload_budget_us,
+            });
         }
         if self.upload_slice_bytes == 0 {
             return Err(StreamerError::ZeroUploadSliceBytes);
@@ -388,12 +400,13 @@ enum ChunkEntry {
 pub struct AssetStreamer {
     config: StreamerConfig,
     frame_index: u64,
+    last_now_us: u64,
     desired: BTreeMap<ChunkId, ChunkPriority>,
     entries: BTreeMap<ChunkId, ChunkEntry>,
     resident: BTreeMap<ChunkId, ResidentChunk>,
     resident_bytes: usize,
-    last_slice_us: u64,
-    last_commit_us: u64,
+    max_slice_us: u64,
+    max_commit_us: u64,
 }
 
 impl AssetStreamer {
@@ -403,12 +416,13 @@ impl AssetStreamer {
         Ok(Self {
             config,
             frame_index: 0,
+            last_now_us: 0,
             desired: BTreeMap::new(),
             entries: BTreeMap::new(),
             resident: BTreeMap::new(),
             resident_bytes: 0,
-            last_slice_us: 0,
-            last_commit_us: 0,
+            max_slice_us: 0,
+            max_commit_us: 0,
         })
     }
 
@@ -418,7 +432,7 @@ impl AssetStreamer {
         &self.config
     }
 
-    /// Total GPU VRAM bytes currently accounted to resident chunks.
+    /// Total committed GPU VRAM bytes currently accounted to resident chunks.
     #[inline]
     pub const fn resident_bytes(&self) -> usize {
         self.resident_bytes
@@ -490,18 +504,16 @@ impl AssetStreamer {
 
     /// Advance streaming for one frame at monotonic timestamp `now_us` (microseconds).
     ///
-    /// Enforces:
-    /// 1. Cancellation of undesired in-flight fetches and partial uploads.
-    /// 2. Non-blocking polling of in-flight fetches.
-    /// 3. Priority-ordered fetch dispatch up to `max_in_flight` (respecting backoff).
-    /// 4. Time-sliced decode and GPU upload capped at `frame_upload_budget_us` (`<= 2 ms`).
-    /// 5. LRU eviction enforcing `resident_bytes <= vram_budget_bytes` (`64–256 MiB`).
+    /// Non-monotonic timestamps are clamped to the highest observed `now_us` so backoff
+    /// timers cannot stall on clock rollback.
     pub fn step_frame<F: ChunkFetcher, S: GpuUploadSink>(
         &mut self,
         now_us: u64,
         fetcher: &mut F,
         sink: &mut S,
     ) -> FrameReport {
+        let now_us = now_us.max(self.last_now_us);
+        self.last_now_us = now_us;
         self.frame_index = self.frame_index.saturating_add(1);
         let current_frame = self.frame_index;
         let mut report = FrameReport::default();
@@ -513,42 +525,30 @@ impl AssetStreamer {
             }
         }
 
-        // 1. Cancel undesired in-flight fetches, queued decodes, and partial uploads.
-        let undesired_active: Vec<ChunkId> = self
-            .entries
-            .iter()
-            .filter_map(|(&id, entry)| {
-                if self.desired.contains_key(&id) {
-                    return None;
+        // 1. Cancel undesired active work and prune expired undesired backoff entries.
+        let mut undesired_active = Vec::new();
+        let mut expired_undesired_backoff = Vec::new();
+        for (&id, entry) in &self.entries {
+            if self.desired.contains_key(&id) {
+                continue;
+            }
+            match *entry {
+                ChunkEntry::InFlight { .. }
+                | ChunkEntry::ReadyToDecode { .. }
+                | ChunkEntry::Uploading { .. } => undesired_active.push(id),
+                ChunkEntry::Backoff { next_retry_us, .. } if now_us >= next_retry_us => {
+                    expired_undesired_backoff.push(id);
                 }
-                match entry {
-                    ChunkEntry::InFlight { .. }
-                    | ChunkEntry::ReadyToDecode { .. }
-                    | ChunkEntry::Uploading { .. } => Some(id),
-                    ChunkEntry::Backoff { .. } | ChunkEntry::FailedFallback => None,
-                }
-            })
-            .collect();
+                ChunkEntry::Backoff { .. } | ChunkEntry::FailedFallback => {}
+            }
+        }
 
         for id in undesired_active {
-            if let Some(entry) = self.entries.remove(&id) {
-                match entry {
-                    ChunkEntry::InFlight { handle, .. } => {
-                        fetcher.cancel_fetch(handle);
-                        report.fetches_cancelled += 1;
-                    }
-                    ChunkEntry::Uploading { upload, .. } => {
-                        if upload.uploaded_any_slice {
-                            sink.evict_chunk(id);
-                        }
-                        report.fetches_cancelled += 1;
-                    }
-                    ChunkEntry::ReadyToDecode { .. } => {
-                        report.fetches_cancelled += 1;
-                    }
-                    ChunkEntry::Backoff { .. } | ChunkEntry::FailedFallback => {}
-                }
-            }
+            self.cancel_chunk(id, fetcher, sink);
+            report.fetches_cancelled += 1;
+        }
+        for id in expired_undesired_backoff {
+            self.entries.remove(&id);
         }
 
         // 2. Poll all currently in-flight fetches.
@@ -562,22 +562,7 @@ impl AssetStreamer {
             .collect();
 
         for (id, handle, failures) in in_flight_ids {
-            match fetcher.poll_fetch(handle) {
-                FetchPoll::Pending => {}
-                FetchPoll::Ready(raw_bytes) => {
-                    self.entries.insert(
-                        id,
-                        ChunkEntry::ReadyToDecode {
-                            raw_bytes,
-                            failures,
-                        },
-                    );
-                }
-                FetchPoll::Failed(_err) => {
-                    report.fetch_failures += 1;
-                    self.schedule_backoff(id, failures, now_us);
-                }
-            }
+            let _ = self.poll_fetch_entry(id, handle, failures, now_us, fetcher, &mut report);
         }
 
         // 3. Dispatch new fetches in strict priority order up to `max_in_flight`.
@@ -628,27 +613,12 @@ impl AssetStreamer {
                         failures: prev_failures,
                     },
                 );
-                active_in_flight += 1;
                 report.fetches_started += 1;
 
-                // Poll once immediately so instant/cached fetchers can start decoding this frame.
-                match fetcher.poll_fetch(handle) {
-                    FetchPoll::Pending => {}
-                    FetchPoll::Ready(raw_bytes) => {
-                        active_in_flight -= 1;
-                        self.entries.insert(
-                            p.id,
-                            ChunkEntry::ReadyToDecode {
-                                raw_bytes,
-                                failures: prev_failures,
-                            },
-                        );
-                    }
-                    FetchPoll::Failed(_err) => {
-                        active_in_flight -= 1;
-                        report.fetch_failures += 1;
-                        self.schedule_backoff(p.id, prev_failures, now_us);
-                    }
+                // Poll once immediately so instant/cached fetchers can decode in the same frame.
+                if self.poll_fetch_entry(p.id, handle, prev_failures, now_us, fetcher, &mut report)
+                {
+                    active_in_flight += 1;
                 }
             }
         }
@@ -665,8 +635,10 @@ impl AssetStreamer {
 
         for id in ready_ids {
             let decode_cost = self.config.decode_cost_us;
-            if report.spent_us > 0
-                && report.spent_us.saturating_add(decode_cost) > self.config.frame_upload_budget_us
+            if report.spent_us >= self.config.frame_upload_budget_us
+                || (report.spent_us > 0
+                    && report.spent_us.saturating_add(decode_cost)
+                        > self.config.frame_upload_budget_us)
             {
                 break;
             }
@@ -716,19 +688,20 @@ impl AssetStreamer {
                 let needed_vram = upload.vram_bytes;
 
                 let est_us = match next_stage {
-                    UploadStage::Commit => self.last_commit_us,
-                    _ => self.last_slice_us,
+                    UploadStage::Commit => self.max_commit_us,
+                    _ => self.max_slice_us,
                 };
-                if report.spent_us > 0
-                    && report.spent_us.saturating_add(est_us) > self.config.frame_upload_budget_us
+                if report.spent_us >= self.config.frame_upload_budget_us
+                    || (report.spent_us > 0
+                        && report.spent_us.saturating_add(est_us)
+                            > self.config.frame_upload_budget_us)
                 {
                     break 'upload_loop;
                 }
 
-                // If we are about to commit, evict LRU resident chunks first so VRAM never exceeds budget.
+                // Evict LRU resident chunks right before Commit so VRAM never exceeds budget.
                 if matches!(next_stage, UploadStage::Commit) {
-                    let evicted = self.evict_lru_for(needed_vram, sink);
-                    report.chunks_evicted += evicted;
+                    report.chunks_evicted += self.evict_lru_for(needed_vram, sink);
                 }
 
                 match self.upload_next_slice(id, sink) {
@@ -739,11 +712,14 @@ impl AssetStreamer {
                         report.spent_us = report.spent_us.saturating_add(elapsed_us);
                         report.slices_uploaded += 1;
                         if committed {
-                            self.last_commit_us = elapsed_us;
+                            self.max_commit_us = self.max_commit_us.max(elapsed_us);
                             report.chunks_committed += 1;
+                            if report.spent_us >= self.config.frame_upload_budget_us {
+                                break 'upload_loop;
+                            }
                             break;
                         }
-                        self.last_slice_us = elapsed_us;
+                        self.max_slice_us = self.max_slice_us.max(elapsed_us);
                         if report.spent_us >= self.config.frame_upload_budget_us {
                             break 'upload_loop;
                         }
@@ -759,6 +735,36 @@ impl AssetStreamer {
         }
 
         report
+    }
+
+    /// Poll a single in-flight fetch; returns `true` if still pending.
+    fn poll_fetch_entry<F: ChunkFetcher>(
+        &mut self,
+        id: ChunkId,
+        handle: ChunkRequestHandle,
+        failures: u32,
+        now_us: u64,
+        fetcher: &mut F,
+        report: &mut FrameReport,
+    ) -> bool {
+        match fetcher.poll_fetch(handle) {
+            FetchPoll::Pending => true,
+            FetchPoll::Ready(raw_bytes) => {
+                self.entries.insert(
+                    id,
+                    ChunkEntry::ReadyToDecode {
+                        raw_bytes,
+                        failures,
+                    },
+                );
+                false
+            }
+            FetchPoll::Failed(_err) => {
+                report.fetch_failures += 1;
+                self.schedule_backoff(id, failures, now_us);
+                false
+            }
+        }
     }
 
     fn priority_key_for(&self, id: ChunkId) -> (Reverse<bool>, u64, ChunkId) {
@@ -794,19 +800,15 @@ impl AssetStreamer {
 
     fn evict_lru_for<S: GpuUploadSink>(&mut self, incoming_bytes: usize, sink: &mut S) -> usize {
         let mut evicted = 0usize;
-        let visible_set: BTreeSet<ChunkId> = self
-            .desired
-            .values()
-            .filter(|p| p.visible)
-            .map(|p| p.id)
-            .collect();
-
         while self.resident_bytes.saturating_add(incoming_bytes) > self.config.vram_budget_bytes {
             // Prefer evicting non-visible LRU chunks first; fall back to oldest visible chunk.
             let victim = self
                 .resident
                 .iter()
-                .min_by_key(|&(&id, chunk)| (visible_set.contains(&id), chunk.last_used_frame, id))
+                .min_by_key(|&(&id, chunk)| {
+                    let is_visible = self.desired.get(&id).is_some_and(|p| p.visible);
+                    (is_visible, chunk.last_used_frame, id)
+                })
                 .map(|(&id, _)| id);
 
             let Some(victim_id) = victim else {
@@ -828,151 +830,95 @@ impl AssetStreamer {
         };
         let failures_copy = *failures;
 
-        // Advance past empty sections deterministically so we never emit 0-byte slices.
-        loop {
-            match upload.stage {
-                UploadStage::Vertices(off) => {
-                    let bytes: &[u8] = cast_slice(&upload.render.vertices);
-                    if off >= bytes.len() {
-                        upload.stage = UploadStage::Indices(0);
-                        continue;
-                    }
-                    let end = off.saturating_add(slice_limit).min(bytes.len());
-                    match sink.upload_slice(UploadSlice::Vertices {
-                        chunk_id: id,
-                        offset_bytes: off,
-                        data: &bytes[off..end],
-                    }) {
-                        Ok(elapsed_us) => {
-                            upload.uploaded_any_slice = true;
-                            upload.stage = if end >= bytes.len() {
-                                UploadStage::Indices(0)
-                            } else {
-                                UploadStage::Vertices(end)
-                            };
-                            return SliceOutcome::Uploaded {
-                                elapsed_us,
-                                committed: false,
-                            };
-                        }
-                        Err(_) => {
-                            if upload.uploaded_any_slice {
-                                sink.evict_chunk(id);
-                            }
-                            self.entries.remove(&id);
-                            return SliceOutcome::Failed {
-                                failures: failures_copy,
-                            };
-                        }
-                    }
+        let (result, next_stage) = match upload.stage {
+            UploadStage::Vertices(off) => {
+                let bytes: &[u8] = cast_slice(&upload.render.vertices);
+                let end = off.saturating_add(slice_limit).min(bytes.len());
+                let res = sink.upload_slice(UploadSlice::Vertices {
+                    chunk_id: id,
+                    offset_bytes: off,
+                    data: &bytes[off..end],
+                });
+                let next = if end >= bytes.len() {
+                    UploadStage::Indices(0)
+                } else {
+                    UploadStage::Vertices(end)
+                };
+                (res, Some(next))
+            }
+            UploadStage::Indices(off) => {
+                let bytes: &[u8] = cast_slice(&upload.render.indices);
+                let end = off.saturating_add(slice_limit).min(bytes.len());
+                let res = sink.upload_slice(UploadSlice::Indices {
+                    chunk_id: id,
+                    offset_bytes: off,
+                    data: &bytes[off..end],
+                });
+                let next = if end >= bytes.len() {
+                    UploadStage::TextureBlob(0)
+                } else {
+                    UploadStage::Indices(end)
+                };
+                (res, Some(next))
+            }
+            UploadStage::TextureBlob(off) => {
+                let bytes = upload.render.texture_blob.as_slice();
+                let end = off.saturating_add(slice_limit).min(bytes.len());
+                let res = sink.upload_slice(UploadSlice::TextureBlob {
+                    chunk_id: id,
+                    offset_bytes: off,
+                    data: &bytes[off..end],
+                });
+                let next = if end >= bytes.len() {
+                    UploadStage::Commit
+                } else {
+                    UploadStage::TextureBlob(end)
+                };
+                (res, Some(next))
+            }
+            UploadStage::Commit => {
+                let res = sink.upload_slice(UploadSlice::Commit {
+                    chunk_id: id,
+                    vram_bytes: upload.vram_bytes,
+                });
+                (res, None)
+            }
+        };
+
+        match (result, next_stage) {
+            (Ok(elapsed_us), Some(next)) => {
+                upload.uploaded_any_slice = true;
+                upload.stage = next;
+                SliceOutcome::Uploaded {
+                    elapsed_us,
+                    committed: false,
                 }
-                UploadStage::Indices(off) => {
-                    let bytes: &[u8] = cast_slice(&upload.render.indices);
-                    if off >= bytes.len() {
-                        upload.stage = UploadStage::TextureBlob(0);
-                        continue;
-                    }
-                    let end = off.saturating_add(slice_limit).min(bytes.len());
-                    match sink.upload_slice(UploadSlice::Indices {
-                        chunk_id: id,
-                        offset_bytes: off,
-                        data: &bytes[off..end],
-                    }) {
-                        Ok(elapsed_us) => {
-                            upload.uploaded_any_slice = true;
-                            upload.stage = if end >= bytes.len() {
-                                UploadStage::TextureBlob(0)
-                            } else {
-                                UploadStage::Indices(end)
-                            };
-                            return SliceOutcome::Uploaded {
-                                elapsed_us,
-                                committed: false,
-                            };
-                        }
-                        Err(_) => {
-                            if upload.uploaded_any_slice {
-                                sink.evict_chunk(id);
-                            }
-                            self.entries.remove(&id);
-                            return SliceOutcome::Failed {
-                                failures: failures_copy,
-                            };
-                        }
-                    }
+            }
+            (Ok(elapsed_us), None) => {
+                let Some(ChunkEntry::Uploading { upload, .. }) = self.entries.remove(&id) else {
+                    return SliceOutcome::Missing;
+                };
+                self.resident_bytes = self.resident_bytes.saturating_add(upload.vram_bytes);
+                self.resident.insert(
+                    id,
+                    ResidentChunk {
+                        render: upload.render,
+                        vram_bytes: upload.vram_bytes,
+                        last_used_frame: self.frame_index,
+                    },
+                );
+                SliceOutcome::Uploaded {
+                    elapsed_us,
+                    committed: true,
                 }
-                UploadStage::TextureBlob(off) => {
-                    let bytes = upload.render.texture_blob.as_slice();
-                    if off >= bytes.len() {
-                        upload.stage = UploadStage::Commit;
-                        continue;
-                    }
-                    let end = off.saturating_add(slice_limit).min(bytes.len());
-                    match sink.upload_slice(UploadSlice::TextureBlob {
-                        chunk_id: id,
-                        offset_bytes: off,
-                        data: &bytes[off..end],
-                    }) {
-                        Ok(elapsed_us) => {
-                            upload.uploaded_any_slice = true;
-                            upload.stage = if end >= bytes.len() {
-                                UploadStage::Commit
-                            } else {
-                                UploadStage::TextureBlob(end)
-                            };
-                            return SliceOutcome::Uploaded {
-                                elapsed_us,
-                                committed: false,
-                            };
-                        }
-                        Err(_) => {
-                            if upload.uploaded_any_slice {
-                                sink.evict_chunk(id);
-                            }
-                            self.entries.remove(&id);
-                            return SliceOutcome::Failed {
-                                failures: failures_copy,
-                            };
-                        }
-                    }
+            }
+            (Err(_), _) => {
+                if upload.uploaded_any_slice {
+                    sink.evict_chunk(id);
                 }
-                UploadStage::Commit => {
-                    let vram_bytes = upload.vram_bytes;
-                    match sink.upload_slice(UploadSlice::Commit {
-                        chunk_id: id,
-                        vram_bytes,
-                    }) {
-                        Ok(elapsed_us) => {
-                            let Some(ChunkEntry::Uploading { upload, .. }) =
-                                self.entries.remove(&id)
-                            else {
-                                return SliceOutcome::Missing;
-                            };
-                            self.resident_bytes =
-                                self.resident_bytes.saturating_add(upload.vram_bytes);
-                            self.resident.insert(
-                                id,
-                                ResidentChunk {
-                                    render: upload.render,
-                                    vram_bytes: upload.vram_bytes,
-                                    last_used_frame: self.frame_index,
-                                },
-                            );
-                            return SliceOutcome::Uploaded {
-                                elapsed_us,
-                                committed: true,
-                            };
-                        }
-                        Err(_) => {
-                            if upload.uploaded_any_slice {
-                                sink.evict_chunk(id);
-                            }
-                            self.entries.remove(&id);
-                            return SliceOutcome::Failed {
-                                failures: failures_copy,
-                            };
-                        }
-                    }
+                self.entries.remove(&id);
+                SliceOutcome::Failed {
+                    failures: failures_copy,
                 }
             }
         }

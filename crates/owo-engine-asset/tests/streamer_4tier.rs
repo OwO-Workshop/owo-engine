@@ -736,6 +736,60 @@ fn tier1_corrupt_or_mismatched_hash_chunk_fails_closed() {
     ));
 }
 
+#[test]
+fn tier1_ratchet_cold_start_budget_exhaustion_and_config_bounds() {
+    // Reject decode_cost_us > frame_upload_budget_us fail-closed.
+    let bad_cfg = StreamerConfig {
+        frame_upload_budget_us: 2_000,
+        decode_cost_us: 2_001,
+        ..StreamerConfig::default()
+    };
+    assert_eq!(
+        AssetStreamer::new(bad_cfg).unwrap_err(),
+        StreamerError::DecodeCostExceedsFrameBudget {
+            decode_cost_us: 2_001,
+            frame_upload_budget_us: 2_000,
+        }
+    );
+
+    // Cold-start decode exhausting exact 2_000 us budget must NOT run any Step 5 upload slice.
+    let (id, bytes) = build_test_chunk_lpak(91, 64, 4096);
+    let mut fetcher = MockFetcher::new();
+    fetcher.insert_instant(id, bytes);
+
+    let cfg = StreamerConfig {
+        frame_upload_budget_us: 2_000,
+        decode_cost_us: 2_000,
+        ..StreamerConfig::default()
+    };
+    let mut streamer = AssetStreamer::new(cfg).expect("valid config");
+    let mut sink = MockGpuSink::new(500);
+
+    streamer.set_desired_chunks(&[ChunkPriority {
+        id,
+        distance_sq: 1,
+        visible: true,
+    }]);
+
+    // Frame 0: decode consumes exact 2_000 us -> 0 upload slices must run this frame.
+    let r0 = streamer.step_frame(100_000, &mut fetcher, &mut sink);
+    assert_eq!(r0.spent_us, 2_000);
+    assert_eq!(r0.slices_uploaded, 0);
+    assert!(matches!(
+        streamer.chunk_render_state(id),
+        ChunkRenderState::Placeholder
+    ));
+
+    // Frame 1 (with non-monotonic now_us rollback): uploads cleanly and commits within 2_000 us.
+    let r1 = streamer.step_frame(50_000, &mut fetcher, &mut sink);
+    assert!(r1.spent_us <= 2_000);
+    assert_eq!(r1.chunks_committed, 1);
+    assert!(matches!(
+        streamer.chunk_render_state(id),
+        ChunkRenderState::Resident(_)
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // Tier 2: Integration Tests (1–5 s)
 // ---------------------------------------------------------------------------
