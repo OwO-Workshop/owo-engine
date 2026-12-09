@@ -185,8 +185,17 @@ impl<W: World> SimDriver<W> {
     /// `world_seed`/`map_hash`), `self.world` is atomically rolled back to its pre-tick snapshot
     /// and `Err(SimError)` is returned so bad state is never silently committed.
     pub fn try_tick(&mut self) -> Result<TickReceipt, SimError> {
+        self.try_tick_with_hook(|_, _| {})
+    }
+
+    /// Advance one tick and invoke `post_step(tick, &mut world)` after stamp validation and before
+    /// hashing `state_hash`/`chain_hash`. Used by [`crate::replay_bisect`] for candidate fault runs.
+    pub(crate) fn try_tick_with_hook<F>(&mut self, post_step: F) -> Result<TickReceipt, SimError>
+    where
+        F: FnOnce(u64, &mut W),
+    {
         let rollback = self.world.snapshot();
-        match self.step_and_validate() {
+        match self.step_and_validate_with_hook(post_step) {
             Ok(receipt) => Ok(receipt),
             Err(err) => {
                 self.world.restore(&rollback);
@@ -200,13 +209,16 @@ impl<W: World> SimDriver<W> {
     ///
     /// Avoids taking a rollback copy of `World` on the hot path because violations abort.
     pub fn tick(&mut self) -> TickReceipt {
-        match self.step_and_validate() {
+        match self.step_and_validate_with_hook(|_, _| {}) {
             Ok(receipt) => receipt,
             Err(err) => panic!("SimDriver tick stamp-assert failed: {err}"),
         }
     }
 
-    fn step_and_validate(&mut self) -> Result<TickReceipt, SimError> {
+    fn step_and_validate_with_hook<F>(&mut self, post_step: F) -> Result<TickReceipt, SimError>
+    where
+        F: FnOnce(u64, &mut W),
+    {
         if !self.world.header_is_at_offset_zero() {
             return Err(SimError::HeaderNotAtOffsetZero);
         }
@@ -235,6 +247,8 @@ impl<W: World> SimDriver<W> {
                 tick: expected_tick,
             });
         }
+
+        post_step(expected_tick, &mut self.world);
 
         let state_hash = self.world.state_hash();
         let chain_hash = compute_step_chain_hash(self.chain_hash, expected_tick, state_hash);
