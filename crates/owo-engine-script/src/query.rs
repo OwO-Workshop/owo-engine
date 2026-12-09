@@ -289,6 +289,12 @@ pub(crate) fn register_query_view(engine: &mut Engine) {
     engine.register_fn("world_seed", |q: &mut ScriptQueryView| -> i64 {
         i64::from_le_bytes(q.inner.world_seed.to_le_bytes())
     });
+    engine.register_fn(
+        "rng",
+        |q: &mut ScriptQueryView, stream_id: &str| -> crate::rng::SubstreamRng {
+            crate::rng::SubstreamRng::new(q.inner.world_seed, q.inner.tick, stream_id)
+        },
+    );
     engine.register_fn("has", |q: &mut ScriptQueryView, key: &str| -> bool {
         q.inner.values.contains_key(key)
     });

@@ -87,6 +87,7 @@ impl ScriptHost {
         engine.register_global_module(StandardPackage::new().as_shared_module());
         crate::math_bindings::register_math_types(&mut engine);
         crate::map_helpers::register_ordered_map_helpers(&mut engine);
+        crate::rng::register_substream_rng(&mut engine);
         crate::query::register_query_view(&mut engine);
         crate::command::register_command_buffer(&mut engine);
 
