@@ -384,7 +384,10 @@ pub fn dispatch_request(
             if parsed.file != "engine.toml" {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidParams,
-                    format!("unsupported config file `{}` (only `engine.toml` is served)", parsed.file),
+                    format!(
+                        "unsupported config file `{}` (only `engine.toml` is served)",
+                        parsed.file
+                    ),
                 ));
             }
             let cfg_map = to_object_map(&state.config)?;
@@ -406,8 +409,8 @@ pub fn dispatch_request(
             Ok(out)
         }
         "update.prepare" => {
-            let parsed: UpdatePrepareParams =
-                serde_json::from_value(Value::Object(params)).map_err(|err| {
+            let parsed: UpdatePrepareParams = serde_json::from_value(Value::Object(params))
+                .map_err(|err| {
                     ErrorObject::new(
                         ErrorCode::InvalidParams,
                         format!("invalid update.prepare params: {err}"),

@@ -104,7 +104,9 @@ local_only = true
         assert_eq!(hello_res.max_frame_bytes, 262_144);
 
         let abilities = serde_json::to_string(
-            &client.call("abilities.get", Map::new()).expect("abilities.get"),
+            &client
+                .call("abilities.get", Map::new())
+                .expect("abilities.get"),
         )
         .expect("ser abilities");
 

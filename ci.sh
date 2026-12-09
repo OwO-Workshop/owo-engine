@@ -337,7 +337,20 @@ run_workspace() {
   printf 'ci.sh: === workspace: %s ===\n' "$ws_id"
 
   if should_run "fmt"; then
-    run_cargo "$ws_dir" "$ws_id" fmt --all -- --check
+    # Scope rustfmt to workspace members so `cargo fmt --all` never recurses into
+    # read-only vendored path dependencies (e.g. .owo-spec/crates/owo-ctl).
+    local meta_json pkg_lines pkg
+    local fmt_pkgs=()
+    meta_json="$(run_cargo "$ws_dir" "$ws_id" metadata --no-deps --format-version 1)"
+    pkg_lines="$(python3 -c 'import json, sys; print("\n".join(p["name"] for p in json.load(sys.stdin).get("packages", [])))' <<<"$meta_json")"
+    while IFS= read -r pkg; do
+      if [[ -n "$pkg" ]]; then
+        fmt_pkgs+=(-p "$pkg")
+      fi
+    done <<<"$pkg_lines"
+    if [[ "${#fmt_pkgs[@]}" -gt 0 ]]; then
+      run_cargo "$ws_dir" "$ws_id" fmt "${fmt_pkgs[@]}" -- --check
+    fi
     printf 'ci.sh: [fmt] PASS workspace=%s\n' "$ws_id"
   fi
 

@@ -331,6 +331,66 @@ def run_tier_2_integration(scratch: Path, target_dir: Path) -> list[dict[str, An
         res = _run_ci(["--repo-root", str(synth), "--only", "fmt"], target_dir=scratch / "target-integ-fmt")
         _assert(res.returncode != 0, "expected non-zero exit on injected fmt violation")
 
+    def check_fmt_excludes_vendored_path_dep_and_checks_root_members() -> None:
+        synth = scratch / "integ-fmt-vendored"
+        _create_minimal_rust_repo(synth, with_game="demo-game")
+        # Add an intentionally unformatted read-only vendored path dependency outside workspace members.
+        _write_file(
+            synth / ".owo-spec" / "crates" / "vendored-dep" / "Cargo.toml",
+            """[package]
+name = "vendored-dep"
+version = "0.1.0"
+edition = "2024"
+""",
+        )
+        _write_file(
+            synth / ".owo-spec" / "crates" / "vendored-dep" / "src" / "lib.rs",
+            "pub fn   vendored_unformatted(  x:i64 )->i64{x+1}\n",
+        )
+        root_toml = synth / "Cargo.toml"
+        root_toml.write_text(
+            root_toml.read_text(encoding="utf-8").replace(
+                'exclude = ["games/*"]',
+                'exclude = ["games/*", ".owo-spec/crates/vendored-dep"]',
+            ),
+            encoding="utf-8",
+        )
+        daemon_toml = synth / "crates" / "owo-engine-daemon" / "Cargo.toml"
+        daemon_toml.write_text(
+            daemon_toml.read_text(encoding="utf-8").replace(
+                'owo-engine-math = { path = "../owo-engine-math", features = ["host_only"] }',
+                'owo-engine-math = { path = "../owo-engine-math", features = ["host_only"] }\n'
+                'vendored-dep = { path = "../../.owo-spec/crates/vendored-dep" }',
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["cargo", "generate-lockfile"],
+            cwd=str(synth),
+            env=_base_env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        res_ok = _run_ci(["--repo-root", str(synth), "--only", "fmt"], target_dir=scratch / "target-integ-fmt-vendored")
+        _assert(
+            res_ok.returncode == 0,
+            f"fmt must not recurse into vendored path deps (rc={res_ok.returncode}):\n{res_ok.stdout}\n{res_ok.stderr}",
+        )
+        # Confirm root workspace member formatting drift is still caught.
+        _write_file(
+            synth / "crates" / "owo-engine-math" / "src" / "lib.rs",
+            "pub fn   root_unformatted(  a:i64,b:i64 )->i64{a+b}\n",
+        )
+        res_fail = _run_ci(
+            ["--repo-root", str(synth), "--only", "fmt"], target_dir=scratch / "target-integ-fmt-vendored"
+        )
+        _assert(res_fail.returncode != 0, "expected non-zero exit on root workspace member fmt violation")
+        _assert(
+            "Diff in" in (res_fail.stdout + res_fail.stderr),
+            f"expected rustfmt diff output on root workspace member fmt violation:\n{res_fail.stdout}\n{res_fail.stderr}",
+        )
+
     def check_injected_clippy_determinism_failure() -> None:
         synth = scratch / "integ-clippy-fail"
         _create_minimal_rust_repo(synth)
@@ -367,6 +427,11 @@ mod tests {
     _record(checks, "isolated_game_workspace_no_feature_leak", check_isolated_game_workspace_no_feature_leak)
     _record(checks, "unset_target_dir_and_unlocked_game_bash32_safe", check_unset_target_dir_and_unlocked_game_bash32_safe)
     _record(checks, "injected_fmt_failure_caught", check_injected_fmt_failure)
+    _record(
+        checks,
+        "fmt_excludes_vendored_path_dep_and_checks_root_members",
+        check_fmt_excludes_vendored_path_dep_and_checks_root_members,
+    )
     _record(checks, "injected_clippy_determinism_failure_caught", check_injected_clippy_determinism_failure)
     _record(checks, "injected_test_failure_caught", check_injected_test_failure)
     return checks

@@ -162,17 +162,21 @@ fn path_traversal_nul_tilde_and_symlink_escape_fail_closed() {
         );
     }
 
-    assert!(validate_config_path(
-        "~/Library/Application Support/owo/engine/control.sock",
-        "ok"
-    )
-    .is_ok());
+    assert!(
+        validate_config_path(
+            "~/Library/Application Support/owo/engine/control.sock",
+            "ok"
+        )
+        .is_ok()
+    );
 
     // Relative HOME must be rejected fail-closed
     assert!(resolve_tilde_path("~/foo/bar", Some(Path::new("relative/home"))).is_err());
 
     // SUN_LEN > 103 bytes falls back to Darwin user temp dir on macOS
-    let long_home = Path::new("/a/very/long/home/directory/path/that/definitely/exceeds/sixty/one/bytes/for/sun/len");
+    let long_home = Path::new(
+        "/a/very/long/home/directory/path/that/definitely/exceeds/sixty/one/bytes/for/sun/len",
+    );
     let resolved = resolve_direct_socket_path(&EngineConfig::default(), Some(long_home))
         .expect("fallback socket path within 103 bytes");
     assert!(resolved.as_os_str().len() <= MAX_SUN_PATH_BYTES);
@@ -181,8 +185,14 @@ fn path_traversal_nul_tilde_and_symlink_escape_fail_closed() {
     let dirs = DataPlaneDirs::ensure(tmp.path()).expect("ensure 0700 dirs");
 
     assert!(reject_traversal_or_control(Path::new("../escape")).is_err());
-    assert!(dirs.resolve_artifact_path(Path::new("../escape.lpak")).is_err());
-    assert!(dirs.resolve_artifact_path(Path::new("/etc/passwd")).is_err());
+    assert!(
+        dirs.resolve_artifact_path(Path::new("../escape.lpak"))
+            .is_err()
+    );
+    assert!(
+        dirs.resolve_artifact_path(Path::new("/etc/passwd"))
+            .is_err()
+    );
 
     let outside = tmp.path().join("outside.txt");
     fs::write(&outside, b"secret").expect("write outside");
