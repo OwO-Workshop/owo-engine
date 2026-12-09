@@ -20,6 +20,7 @@ mod command;
 mod config;
 mod error;
 mod host;
+mod hot_reload;
 mod map_helpers;
 mod math_bindings;
 mod procgen;
@@ -34,6 +35,13 @@ pub use command::{
 pub use config::ScriptLimits;
 pub use error::{ScriptError, ScriptErrorCode};
 pub use host::{CompiledScript, EvalReport, ScriptHost};
+pub use hot_reload::{
+    AstCache, AstCacheLookup, AstCacheStats, DEFAULT_AST_CACHE_CAPACITY, FaultPolicy,
+    ReloadApplied, ReloadDiagnostic, ReloadStageOutcome, ScriptFault, ScriptHealth,
+    ScriptReloadInbox,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use hot_reload::{FileHotReloader, FileReloadReport};
 pub use owo_engine_math::{Angle, Fixed, FxVec3, WorldCoord};
 pub use procgen::{ProcgenOutput, ProcgenRunner};
 pub use query::{QueryValue, ScriptQueryView, ScriptQueryViewBuilder};

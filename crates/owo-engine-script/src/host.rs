@@ -14,9 +14,16 @@ use crate::error::{ScriptError, ScriptErrorCode};
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
     ast: AST,
+    source_hash: [u8; 32],
 }
 
 impl CompiledScript {
+    /// Returns the `blake3` digest of the exact source bytes compiled into this AST.
+    #[must_use]
+    pub const fn source_hash(&self) -> [u8; 32] {
+        self.source_hash
+    }
+
     /// Returns `true` if the compiled script defines a function named `name`
     /// (intentionally ignoring arity so wrong-arity lifecycle hooks fail closed
     /// with [`ScriptErrorCode::NotFound`] rather than being silently skipped).
@@ -180,9 +187,10 @@ impl ScriptHost {
             ));
         }
 
+        let source_hash = *blake3::hash(source.as_bytes()).as_bytes();
         self.engine
             .compile(source)
-            .map(|ast| CompiledScript { ast })
+            .map(|ast| CompiledScript { ast, source_hash })
             .map_err(|err| ScriptError::from_parse_error(source, err))
     }
 

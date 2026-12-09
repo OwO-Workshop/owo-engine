@@ -259,3 +259,74 @@ pub fn run_scrp04_parity_corpus() -> u64 {
 
     hash
 }
+
+/// Executes `SCRP-05` `blake3` AST cache, between-tick hot-reload with LKG
+/// preservation, and deterministic fault quarantine, folding all hashes,
+/// cache stats, emitted commands, and op counts into a single 64-bit digest.
+pub fn run_scrp05_parity_corpus() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+    let mut rt = owo_engine_script::ScriptRuntime::new(
+        owo_engine_script::ScriptLimits::default(),
+        owo_engine_script::CommandBufferLimits::default(),
+    )
+    .expect("runtime")
+    .with_fault_policy(owo_engine_script::FaultPolicy::Quarantine)
+    .with_ast_cache_capacity(4)
+    .expect("cache cap");
+
+    let sid_a = owo_engine_script::ScriptId::try_new("a_hot").expect("sid a");
+    let sid_b = owo_engine_script::ScriptId::try_new("b_faulty").expect("sid b");
+    let v1 = "fn on_tick(q, cmds) { cmds.emit(\"hot.add\", #{ delta: 10 }); }";
+    let v2 = "fn on_tick(q, cmds) { cmds.emit(\"hot.add\", #{ delta: 25 }); }";
+    let faulty = "fn on_tick(q, cmds) { cmds.emit(\"bad\", #{ delta: 9 }); let z = 1 / 0; }";
+
+    rt.register_script(sid_a.clone(), v1).expect("reg a");
+    rt.register_script(sid_b.clone(), faulty).expect("reg b");
+
+    let header = owo_engine_sim::SimHeader::new(77, [0x42; 32]);
+    let query = owo_engine_script::ScriptQueryView::builder(&header, [0x11; 32], [0x22; 32]).build();
+
+    // Tick 1: a emits 10, b faults and gets quarantined.
+    let rep1 = rt
+        .dispatch_hook(&owo_engine_script::HookInvocation::Tick, &query)
+        .expect("tick 1");
+    hash = fnv1a_u64(hash, rep1.total_ops);
+    hash = fnv1a_u64(hash, u64::try_from(rep1.commands.len()).expect("len"));
+    hash = fnv1a_u64(hash, u64::try_from(rt.last_tick_faults().len()).expect("faults"));
+
+    // Stage syntax error -> LKG preserved.
+    let bad = rt
+        .stage_reload(sid_a.clone(), "fn on_tick(q, cmds) { let x = ; }")
+        .expect("stage bad");
+    hash = fnv1a_u64(
+        hash,
+        u64::from(matches!(
+            bad,
+            owo_engine_script::ReloadStageOutcome::RejectedPreservedLkg(_)
+        )),
+    );
+
+    // Stage v2 -> swap -> tick -> revert to v1 (cache hit!) -> swap -> tick.
+    let _ = rt.stage_reload(sid_a.clone(), v2).expect("stage v2");
+    let applied_v2 = rt.apply_pending_swaps();
+    hash = fnv1a_step(hash, &applied_v2[0].new_hash);
+    hash = fnv1a_u64(hash, u64::from(applied_v2[0].cache_hit));
+
+    let rep2 = rt
+        .dispatch_hook(&owo_engine_script::HookInvocation::Tick, &query)
+        .expect("tick 2");
+    hash = fnv1a_u64(hash, rep2.total_ops);
+
+    let _ = rt.stage_reload(sid_a, v1).expect("stage v1 hit");
+    let applied_v1 = rt.apply_pending_swaps();
+    hash = fnv1a_step(hash, &applied_v1[0].new_hash);
+    hash = fnv1a_u64(hash, u64::from(applied_v1[0].cache_hit));
+
+    let stats = rt.ast_cache_stats();
+    hash = fnv1a_u64(hash, stats.hits);
+    hash = fnv1a_u64(hash, stats.misses);
+    hash = fnv1a_u64(hash, stats.evictions);
+
+    hash
+}
