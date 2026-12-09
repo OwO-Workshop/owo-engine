@@ -1,0 +1,18 @@
+disallowed-types = [
+  { path = "f32", reason = "Floating-point banned in owo-engine-editor-ir; use fixed-point types from owo-engine-math" },
+  { path = "f64", reason = "Floating-point banned in owo-engine-editor-ir; use fixed-point types from owo-engine-math" },
+  { path = "i128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+  { path = "u128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+  { path = "std::collections::HashMap", reason = "RandomState breaks determinism; use BTreeMap" },
+  { path = "std::collections::HashSet", reason = "RandomState breaks determinism; use BTreeSet" },
+  { path = "std::collections::hash_map::RandomState", reason = "OS-seeded hash state breaks determinism" },
+  { path = "std::time::SystemTime", reason = "Wall-clock forbidden in deterministic IR/bake" },
+  { path = "std::time::Instant", reason = "Monotonic host clock forbidden in deterministic IR/bake" },
+]
+
+disallowed-methods = [
+  { path = "rand::thread_rng", reason = "OS entropy forbidden in deterministic IR/bake" },
+  { path = "rand::rng", reason = "OS entropy forbidden in deterministic IR/bake" },
+  { path = "std::time::SystemTime::now", reason = "Wall-clock forbidden in deterministic IR/bake" },
+  { path = "std::time::Instant::now", reason = "Monotonic host clock forbidden in deterministic IR/bake" },
+]
