@@ -30,6 +30,10 @@ pub enum ScriptErrorCode {
     OutOfBounds,
     /// Script terminated early by progress hook or explicit `throw`/runtime error.
     RuntimeError,
+    /// Script exceeded bounded command buffer capacity.
+    CommandBufferOverflow,
+    /// Underlying simulation driver rejected the tick (`SimError`).
+    SimError,
     /// Host or unexpected internal scripting error.
     InternalError,
 }
@@ -51,6 +55,8 @@ impl ScriptErrorCode {
             Self::NotFound => "SCRP_E_NOT_FOUND",
             Self::OutOfBounds => "SCRP_E_OUT_OF_BOUNDS",
             Self::RuntimeError => "SCRP_E_RUNTIME",
+            Self::CommandBufferOverflow => "SCRP_E_CMD_OVERFLOW",
+            Self::SimError => "SCRP_E_SIM",
             Self::InternalError => "SCRP_E_INTERNAL",
         }
     }
@@ -130,6 +136,11 @@ impl ScriptError {
         // preserving the innermost non-empty source position.
         let (root, pos) = unwrap_eval_error(err);
         let (line, column) = position_coords(pos);
+        if let EvalAltResult::ErrorTerminated(token, _) = root
+            && let Some(detail) = crate::command::extract_cmd_overflow_detail(token)
+        {
+            return Self::new(ScriptErrorCode::CommandBufferOverflow, line, column, detail);
+        }
         let code = match root {
             EvalAltResult::ErrorTooManyOperations(_) => ScriptErrorCode::OpLimitExceeded,
             EvalAltResult::ErrorTerminated(token, _) if crate::host::is_op_limit_abort(token) => {

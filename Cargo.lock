@@ -510,6 +510,7 @@ dependencies = [
 name = "owo-engine-script"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "owo-engine-math",
  "owo-engine-sim",
  "rhai",
