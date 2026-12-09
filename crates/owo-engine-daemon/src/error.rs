@@ -33,6 +33,27 @@ pub enum DaemonError {
         max_ms: u64,
     },
     SecretRejected(String),
+    UnlistedBinary(String),
+    UnsafeArgument {
+        arg: String,
+        reason: String,
+    },
+    SubprocessTimeout {
+        binary: String,
+        timeout_ms: u64,
+    },
+    SubprocessFailed {
+        binary: String,
+        exit_code: i32,
+        stderr: String,
+    },
+    JobQueueFull {
+        queued: usize,
+        max: usize,
+    },
+    JobNotFound(String),
+    JobCancelled(String),
+    WatcherError(String),
     Io {
         context: String,
         source: std::io::Error,
@@ -62,6 +83,14 @@ impl DaemonError {
             Self::LimitExceeded { .. } => "FRAME_TOO_LARGE",
             Self::TimeoutBounds { .. } => "INVALID_PARAMS",
             Self::SecretRejected(_) => "SECRET_REJECTED",
+            Self::UnlistedBinary(_) => "UNLISTED_BINARY",
+            Self::UnsafeArgument { .. } => "UNSAFE_ARGUMENT",
+            Self::SubprocessTimeout { .. } => "TIMEOUT",
+            Self::SubprocessFailed { .. } => "SUBPROCESS_FAILED",
+            Self::JobQueueFull { .. } => "QUEUE_FULL",
+            Self::JobNotFound(_) => "NOT_FOUND",
+            Self::JobCancelled(_) => "CANCELLED",
+            Self::WatcherError(_) => "WATCHER_ERROR",
             Self::Io { .. } => "IO_ERROR",
             #[cfg(unix)]
             Self::Ctl(err) => err.error_code().as_str(),
@@ -100,6 +129,31 @@ impl fmt::Display for DaemonError {
             Self::SecretRejected(field) => {
                 write!(f, "RULE-036 secret pattern rejected in `{field}`")
             }
+            Self::UnlistedBinary(bin) => {
+                write!(f, "binary `{bin}` is not on the argv subprocess allowlist")
+            }
+            Self::UnsafeArgument { arg, reason } => {
+                write!(f, "unsafe subprocess argument `{arg}`: {reason}")
+            }
+            Self::SubprocessTimeout { binary, timeout_ms } => {
+                write!(f, "subprocess `{binary}` timed out after {timeout_ms} ms")
+            }
+            Self::SubprocessFailed {
+                binary,
+                exit_code,
+                stderr,
+            } => {
+                write!(
+                    f,
+                    "subprocess `{binary}` exited with status {exit_code}: {stderr}"
+                )
+            }
+            Self::JobQueueFull { queued, max } => {
+                write!(f, "job queue full ({queued} queued >= max {max})")
+            }
+            Self::JobNotFound(id) => write!(f, "job `{id}` not found"),
+            Self::JobCancelled(id) => write!(f, "job `{id}` cancelled"),
+            Self::WatcherError(msg) => write!(f, "workspace watcher error: {msg}"),
             Self::Io { context, source } => write!(f, "I/O error ({context}): {source}"),
             #[cfg(unix)]
             Self::Ctl(err) => write!(f, "owo-ctl error: {err}"),
