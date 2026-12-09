@@ -34,6 +34,27 @@ pub enum RenderError {
     ShaderHotReload(String),
     /// CLUT texture violated power-of-two, `<= 128x128`, 4/8-bit, or `Nearest` constraints.
     InvalidClutTexture(String),
+    /// Requested capture dimensions were zero or exceeded the safe texture dimension ceiling.
+    InvalidCaptureDimensions {
+        width: u32,
+        height: u32,
+        max_dim: u32,
+    },
+    /// RGBA8 pixel buffer length did not equal `width * height * 4`.
+    ImageBufferLengthMismatch { expected: usize, actual: usize },
+    /// Reference and actual images had different dimensions during visual comparison.
+    ImageDimensionMismatch {
+        expected: [u32; 2],
+        actual: [u32; 2],
+    },
+    /// SSIM threshold was non-finite or outside `(0.0, 1.0]`.
+    InvalidSsimThreshold(String),
+    /// PNG encoding or decoding failed.
+    PngCodec(String),
+    /// Scene identifier contained unsafe path characters (`..`, `/`, `\`, NUL, or empty).
+    InvalidSceneId(String),
+    /// Filesystem write failed while saving a visual diff bundle.
+    IoError(String),
 }
 
 impl fmt::Display for RenderError {
@@ -71,6 +92,27 @@ impl fmt::Display for RenderError {
                 )
             }
             Self::InvalidClutTexture(msg) => write!(f, "invalid CLUT texture: {msg}"),
+            Self::InvalidCaptureDimensions {
+                width,
+                height,
+                max_dim,
+            } => write!(
+                f,
+                "invalid capture dimensions {width}x{height} (expected 1..={max_dim})"
+            ),
+            Self::ImageBufferLengthMismatch { expected, actual } => write!(
+                f,
+                "RGBA8 image buffer length mismatch: expected {expected} bytes, got {actual}"
+            ),
+            Self::ImageDimensionMismatch { expected, actual } => write!(
+                f,
+                "image dimension mismatch: expected {}x{}, got {}x{}",
+                expected[0], expected[1], actual[0], actual[1]
+            ),
+            Self::InvalidSsimThreshold(msg) => write!(f, "invalid SSIM threshold: {msg}"),
+            Self::PngCodec(msg) => write!(f, "PNG codec error: {msg}"),
+            Self::InvalidSceneId(msg) => write!(f, "invalid scene_id: {msg}"),
+            Self::IoError(msg) => write!(f, "I/O error: {msg}"),
         }
     }
 }

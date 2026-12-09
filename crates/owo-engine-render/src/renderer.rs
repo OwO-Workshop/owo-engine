@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use bytemuck::{Pod, Zeroable};
 use owo_engine_math::{FxQuat, WorldVec3};
 
+use crate::capture::HeadlessBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::capture::{MAX_CAPTURE_DIM, RgbaImage, ViewportCaptureResult};
 use crate::clut::ClutTexture;
 use crate::error::RenderError;
 use crate::mega_buffer::{MegaBuffer, MeshHandle, VertexLayoutKind};
@@ -230,16 +233,54 @@ pub struct CoreRenderer {
 impl CoreRenderer {
     /// Initialize a headless `wgpu` v31.x renderer (works on Apple Silicon Metal, Linux Vulkan/Lavapipe, and WebGPU).
     pub async fn init_headless(config: RendererConfig) -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-            .map_err(|_| RenderError::NoAdapter)?;
+        Self::init_headless_with_backend(config, HeadlessBackend::Auto).await
+    }
+
+    /// Initialize a headless `wgpu` v31.x renderer (`compatible_surface: None`) with explicit
+    /// backend preference and automatic software fallback (Linux Mesa Lavapipe) when appropriate.
+    pub async fn init_headless_with_backend(
+        config: RendererConfig,
+        backend: HeadlessBackend,
+    ) -> Result<Self, RenderError> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = backend.wgpu_backends();
+        let instance = wgpu::Instance::new(desc);
+
+        let adapter = if backend == HeadlessBackend::Fallback {
+            instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|_| RenderError::NoAdapter)?
+        } else {
+            match instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                })
+                .await
+            {
+                Ok(adapter) => adapter,
+                Err(_) if matches!(backend, HeadlessBackend::Auto | HeadlessBackend::Vulkan) => {
+                    instance
+                        .request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::LowPower,
+                            compatible_surface: None,
+                            force_fallback_adapter: true,
+                            apply_limit_buckets: false,
+                        })
+                        .await
+                        .map_err(|_| RenderError::NoAdapter)?
+                }
+                Err(_) => return Err(RenderError::NoAdapter),
+            }
+        };
 
         let adapter_info = adapter.get_info();
         let (device, queue) = adapter
@@ -269,6 +310,15 @@ impl CoreRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn init_headless_sync(config: RendererConfig) -> Result<Self, RenderError> {
         pollster::block_on(Self::init_headless(config))
+    }
+
+    /// Synchronous headless initializer with explicit backend preference (Metal / Vulkan / Lavapipe fallback).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn init_headless_with_backend_sync(
+        config: RendererConfig,
+        backend: HeadlessBackend,
+    ) -> Result<Self, RenderError> {
+        pollster::block_on(Self::init_headless_with_backend(config, backend))
     }
 
     /// Construct a [`CoreRenderer`] from an externally created `wgpu::Device` and `wgpu::Queue`.
@@ -999,6 +1049,46 @@ impl CoreRenderer {
             return Err(RenderError::GpuValidation(err.to_string()));
         }
         Ok(OffscreenCapture { outcome, rgba8 })
+    }
+
+    /// Capture an offscreen viewport frame (`compatible_surface: None`) into a validated [`RgbaImage`].
+    ///
+    /// Rejects zero or oversized dimensions with [`RenderError::InvalidCaptureDimensions`] and
+    /// bypasses `0 Hz` idle skipping so repeated captures of identical sim ticks always render.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn viewport_capture(
+        &mut self,
+        frame: &SceneFrame<'_>,
+    ) -> Result<ViewportCaptureResult, RenderError> {
+        let [width, height] = frame.camera.viewport;
+        let max_dim = self
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_CAPTURE_DIM);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::InvalidCaptureDimensions {
+                width,
+                height,
+                max_dim,
+            });
+        }
+        self.idle_tracker.mark_dirty();
+        let capture = self.render_offscreen_rgba8(frame)?;
+        match (capture.outcome, capture.rgba8) {
+            (FrameOutcome::Rendered(stats), Some(rgba)) => {
+                let image = RgbaImage::new(stats.width, stats.height, rgba)?;
+                Ok(ViewportCaptureResult {
+                    image,
+                    stats,
+                    adapter_backend: self.adapter_info.backend,
+                    adapter_name: self.adapter_info.name.clone(),
+                })
+            }
+            _ => Err(RenderError::ReadbackFailed(
+                "viewport_capture produced no RGBA8 frame".into(),
+            )),
+        }
     }
 
     /// Render a frame directly to a configured `wgpu::Surface`, respecting `0 Hz` idle skip.

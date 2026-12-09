@@ -3,18 +3,24 @@
 //! crash-free atomic hot-reload, indexed CLUT sampling, Built-In Retro Stylization Suite,
 //! texel-snapped directional shadows, and 120 Hz Metal / `0 Hz` idle presentation.
 
+pub mod capture;
 pub mod clut;
 pub mod error;
 pub mod mega_buffer;
 pub mod palette;
+pub mod png;
 pub mod present;
 pub mod rebase;
 pub mod renderer;
 pub mod retro;
 pub mod shader_registry;
 pub mod shadow;
+pub mod ssim;
 pub mod vertex;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use capture::viewport_capture;
+pub use capture::{HeadlessBackend, MAX_CAPTURE_DIM, RgbaImage, ViewportCaptureResult};
 pub use clut::{ClutBitDepth, ClutTexture, MAX_CLUT_TEXTURE_DIM, VERTEX_FLAG_USE_CLUT};
 pub use error::RenderError;
 pub use mega_buffer::{
@@ -22,6 +28,7 @@ pub use mega_buffer::{
     SubmeshSlice, VertexLayoutKind,
 };
 pub use palette::{GpuPaletteUniform, PaletteLut};
+pub use png::{decode_rgba8_png, encode_rgba8_png};
 pub use present::{
     FrameSignature, IdleTracker, PresentationConfig, TARGET_METAL_REFRESH_HZ, build_surface_config,
     compute_frame_signature, compute_frame_signature_with_state, select_present_mode,
@@ -44,6 +51,12 @@ pub use shader_registry::{
 };
 pub use shadow::{
     DEFAULT_SHADOW_MAP_SIZE, DirectionalLight, ShadowProjection, compute_texel_snapped_light_vp,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use ssim::DiffBundlePaths;
+pub use ssim::{
+    DEFAULT_SSIM_THRESHOLD, DiffBundle, SsimReport, VisualRegressionOutcome,
+    VisualRegressionRunner, compute_ssim,
 };
 pub use vertex::{
     DEFAULT_QUANT_SCALE, PackedVertex8, PackedVertex12, decode_octahedral_i8, decode_octahedral_u8,
