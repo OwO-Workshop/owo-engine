@@ -40,22 +40,11 @@ impl PlayParams {
     /// Returns a sanitized copy with all fields finite and clamped to valid ranges.
     #[must_use]
     pub fn sanitized(self) -> Self {
-        let gain = if self.gain.is_finite() {
-            self.gain.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let pan = if self.pan.is_finite() {
-            self.pan.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        let pitch = if self.pitch.is_finite() {
-            self.pitch.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
-        Self { gain, pan, pitch }
+        Self {
+            gain: clamp_finite(self.gain, 0.0, 1.0, 0.0),
+            pan: clamp_finite(self.pan, -1.0, 1.0, 0.0),
+            pitch: clamp_finite(self.pitch, 0.25, 4.0, 1.0),
+        }
     }
 }
 
@@ -206,12 +195,16 @@ fn check_buffer_budget(
     Ok(base_samples + new_samples)
 }
 
-fn sanitize_gain(gain: f32) -> f32 {
-    if gain.is_finite() {
-        gain.clamp(0.0, 1.0)
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
     } else {
-        0.0
+        fallback
     }
+}
+
+fn sanitize_gain(gain: f32) -> f32 {
+    clamp_finite(gain, 0.0, 1.0, 0.0)
 }
 
 /// Bounded one-way fire-and-forget queue decoupling sim/game events from an [`AudioBackend`].
@@ -641,8 +634,12 @@ mod kira_backend {
                     }
                 }
                 AudioCommand::StopAll => {
+                    let instant = Tween {
+                        duration: std::time::Duration::ZERO,
+                        ..Tween::default()
+                    };
                     for handle in &mut self.active_handles {
-                        handle.stop(Tween::default());
+                        handle.stop(instant);
                     }
                     self.active_handles.clear();
                     self.events_accepted = self.events_accepted.saturating_add(1);
@@ -680,7 +677,9 @@ pub use kira_backend::KiraAudioBackend;
 mod web_backend {
     use std::collections::BTreeMap;
 
-    use web_sys::{AudioContext, AudioContextState, GainNode};
+    use web_sys::{
+        AudioBufferSourceNode, AudioContext, AudioContextState, AudioScheduledSourceNode, GainNode,
+    };
 
     use super::{
         AudioBackend, AudioBackendError, AudioCommand, AudioLimits, AudioStats, SoundId,
@@ -696,7 +695,7 @@ mod web_backend {
         limits: AudioLimits,
         buffers: BTreeMap<SoundId, PcmBuffer>,
         total_samples: usize,
-        active_voices: usize,
+        active_sources: Vec<AudioBufferSourceNode>,
         master_gain: f32,
         events_accepted: u64,
         events_dropped: u64,
@@ -719,7 +718,7 @@ mod web_backend {
                 limits,
                 buffers: BTreeMap::new(),
                 total_samples: 0,
-                active_voices: 0,
+                active_sources: Vec::with_capacity(limits.max_active_voices.min(256)),
                 master_gain: 1.0,
                 events_accepted: 0,
                 events_dropped: 0,
@@ -744,7 +743,7 @@ mod web_backend {
         fn execute_command(&mut self, cmd: AudioCommand) {
             match cmd {
                 AudioCommand::Play { sound_id, params } => {
-                    if self.active_voices >= self.limits.max_active_voices {
+                    if self.active_sources.len() >= self.limits.max_active_voices {
                         self.events_dropped = self.events_dropped.saturating_add(1);
                         return;
                     }
@@ -792,16 +791,15 @@ mod web_backend {
                         self.events_dropped = self.events_dropped.saturating_add(1);
                         return;
                     }
-                    self.active_voices += 1;
+                    self.active_sources.push(source);
                     self.events_accepted = self.events_accepted.saturating_add(1);
                 }
                 AudioCommand::StopAll => {
-                    // Dropping and recreating the context cleanly halts all active one-shot nodes.
-                    if let Some(ctx) = self.context.take() {
-                        let _ = ctx.close();
+                    // Keep the unlocked AudioContext alive; stop retained source nodes directly.
+                    for source in self.active_sources.drain(..) {
+                        let _ = AudioScheduledSourceNode::stop(&source);
+                        let _ = source.disconnect();
                     }
-                    self.master_gain_node = None;
-                    self.active_voices = 0;
                     self.events_accepted = self.events_accepted.saturating_add(1);
                 }
                 AudioCommand::SetMasterGain(gain) => {
@@ -848,8 +846,8 @@ mod web_backend {
         }
 
         fn flush(&mut self) {
-            // One-shot AudioBufferSourceNodes self-reclaim; reset burst voice counter per flush.
-            self.active_voices = 0;
+            // One-shot AudioBufferSourceNodes self-reclaim; reset burst source list per flush.
+            self.active_sources.clear();
         }
 
         fn unlock(&mut self) {
@@ -868,7 +866,7 @@ mod web_backend {
             AudioStats {
                 loaded_buffers: self.buffers.len(),
                 total_samples: self.total_samples,
-                active_voices: self.active_voices,
+                active_voices: self.active_sources.len(),
                 events_accepted: self.events_accepted,
                 events_dropped: self.events_dropped + self.unlock_state.dropped(),
                 unlocked: self.unlock_state.is_unlocked(),

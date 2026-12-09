@@ -1529,13 +1529,11 @@ name = "owo-engine-audio"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "js-sys",
  "kira",
  "owo-engine-math",
  "owo-engine-sim",
  "serde",
  "serde_json",
- "wasm-bindgen",
  "web-sys",
 ]
 

@@ -429,6 +429,12 @@ fn check_sample_rate(sample_rate: u32) -> Result<(), RecipeError> {
     Ok(())
 }
 
+#[inline]
+fn ms_to_samples(sample_rate: u32, ms: u32) -> usize {
+    let count = (u64::from(sample_rate) * u64::from(ms)) / 1_000;
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
 fn compute_sample_count(
     sample_rate: u32,
     duration_ms: u32,
@@ -443,8 +449,7 @@ fn compute_sample_count(
             max_ms: limits.max_duration_ms,
         });
     }
-    let samples_u64 = (u64::from(sample_rate) * u64::from(duration_ms)) / 1_000;
-    let samples = usize::try_from(samples_u64).unwrap_or(usize::MAX);
+    let samples = ms_to_samples(sample_rate, duration_ms);
     if samples == 0 {
         return Err(RecipeError::ZeroDuration);
     }
@@ -532,6 +537,18 @@ fn one_pole_alpha(cutoff_hz: f64, sample_rate: f64) -> f64 {
 }
 
 #[inline]
+fn hpf_alpha(cutoff_hz: f64, sample_rate: f64) -> f64 {
+    let dt = 1.0 / sample_rate;
+    let rc = 1.0 / (TAU * cutoff_hz);
+    rc / (rc + dt)
+}
+
+#[inline]
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
 fn quantize_i16(sample: f64) -> i16 {
     let clamped = sample.clamp(-1.0, 1.0) * 32_767.0;
     let rounded = if clamped >= 0.0 {
@@ -568,12 +585,10 @@ fn compile_sfxr(recipe: &SfxrRecipe, limits: RecipeLimits) -> Result<PcmBuffer, 
         }
         None => None,
     };
-    let hpf_alpha = match recipe.hpf_cutoff_hz {
+    let hpf_coeff = match recipe.hpf_cutoff_hz {
         Some(hz) => {
             let cutoff = check_finite_range("hpf_cutoff_hz", hz, 20.0, 20_000.0)?;
-            let dt = 1.0 / f64::from(recipe.sample_rate);
-            let rc = 1.0 / (TAU * cutoff);
-            Some(rc / (rc + dt))
+            Some(hpf_alpha(cutoff, f64::from(recipe.sample_rate)))
         }
         None => None,
     };
@@ -585,14 +600,11 @@ fn compile_sfxr(recipe: &SfxrRecipe, limits: RecipeLimits) -> Result<PcmBuffer, 
     let total_samples = compute_sample_count(recipe.sample_rate, total_ms, limits)?;
 
     let sr_f = f64::from(recipe.sample_rate);
-    let attack_samples =
-        ((u64::from(recipe.sample_rate) * u64::from(recipe.attack_ms)) / 1_000) as usize;
-    let sustain_samples =
-        ((u64::from(recipe.sample_rate) * u64::from(recipe.sustain_ms)) / 1_000) as usize;
-    let decay_samples =
-        total_samples.saturating_sub(attack_samples.saturating_add(sustain_samples));
-    let arp_trigger_sample =
-        ((u64::from(recipe.sample_rate) * u64::from(recipe.arp_speed_ms)) / 1_000) as usize;
+    let attack_samples = ms_to_samples(recipe.sample_rate, recipe.attack_ms);
+    let sustain_samples = ms_to_samples(recipe.sample_rate, recipe.sustain_ms);
+    let attack_plus_sustain = attack_samples.saturating_add(sustain_samples);
+    let decay_samples = total_samples.saturating_sub(attack_plus_sustain);
+    let arp_trigger_sample = ms_to_samples(recipe.sample_rate, recipe.arp_speed_ms);
 
     let mut samples = Vec::with_capacity(total_samples);
     let mut phase: u32 = 0;
@@ -634,7 +646,7 @@ fn compile_sfxr(recipe: &SfxrRecipe, limits: RecipeLimits) -> Result<PcmBuffer, 
 
         let env = if i < attack_samples && attack_samples > 0 {
             (i as f64) / (attack_samples as f64)
-        } else if i < attack_samples + sustain_samples {
+        } else if i < attack_plus_sustain {
             let s_idx = i - attack_samples;
             let progress = if sustain_samples > 0 {
                 (s_idx as f64) / (sustain_samples as f64)
@@ -643,7 +655,7 @@ fn compile_sfxr(recipe: &SfxrRecipe, limits: RecipeLimits) -> Result<PcmBuffer, 
             };
             1.0 + (1.0 - progress) * 2.0 * sustain_punch
         } else if decay_samples > 0 {
-            let d_idx = i.saturating_sub(attack_samples + sustain_samples);
+            let d_idx = i.saturating_sub(attack_plus_sustain);
             (1.0 - (d_idx as f64) / (decay_samples as f64)).max(0.0)
         } else {
             0.0
@@ -654,7 +666,7 @@ fn compile_sfxr(recipe: &SfxrRecipe, limits: RecipeLimits) -> Result<PcmBuffer, 
             lpf_state += alpha * (sig - lpf_state);
             sig = lpf_state;
         }
-        if let Some(alpha) = hpf_alpha {
+        if let Some(alpha) = hpf_coeff {
             let y = alpha * (hpf_state + sig - hpf_prev_in);
             hpf_prev_in = sig;
             hpf_state = y;
@@ -725,10 +737,7 @@ fn topo_sort_graph(nodes: &[FundspNode], output: usize) -> Result<Vec<usize>, Re
                 state[node_idx] = 1;
                 stack.push((node_idx, true));
                 for dep in node_inputs(&nodes[node_idx]).into_iter().flatten() {
-                    if state[dep] == 1 {
-                        return Err(RecipeError::CycleDetected { node: dep });
-                    }
-                    if state[dep] == 0 {
+                    if state[dep] != 2 {
                         stack.push((dep, false));
                     }
                 }
@@ -740,22 +749,11 @@ fn topo_sort_graph(nodes: &[FundspNode], output: usize) -> Result<Vec<usize>, Re
 }
 
 enum CompiledNode {
-    Sine {
-        phase: u32,
-        step: u32,
-    },
-    Saw {
-        phase: u32,
-        step: u32,
-    },
-    Square {
+    Osc {
+        waveform: Waveform,
         phase: u32,
         step: u32,
         duty: f64,
-    },
-    Triangle {
-        phase: u32,
-        step: u32,
     },
     Noise {
         rng: XorShift64,
@@ -820,22 +818,27 @@ fn compile_fundsp(recipe: &FundspRecipe, limits: RecipeLimits) -> Result<PcmBuff
         let cn = match *node {
             FundspNode::Sine { freq_hz } => {
                 let f = check_finite_range("freq_hz", freq_hz, 0.0, 20_000.0)?;
-                CompiledNode::Sine {
+                CompiledNode::Osc {
+                    waveform: Waveform::Sine,
                     phase: 0,
                     step: phase_step(f, sr_f),
+                    duty: 0.5,
                 }
             }
             FundspNode::Saw { freq_hz } => {
                 let f = check_finite_range("freq_hz", freq_hz, 0.0, 20_000.0)?;
-                CompiledNode::Saw {
+                CompiledNode::Osc {
+                    waveform: Waveform::Sawtooth,
                     phase: 0,
                     step: phase_step(f, sr_f),
+                    duty: 0.5,
                 }
             }
             FundspNode::Square { freq_hz, duty } => {
                 let f = check_finite_range("freq_hz", freq_hz, 0.0, 20_000.0)?;
                 let d = check_finite_range("duty", duty, 0.05, 0.95)?;
-                CompiledNode::Square {
+                CompiledNode::Osc {
+                    waveform: Waveform::Square,
                     phase: 0,
                     step: phase_step(f, sr_f),
                     duty: d,
@@ -843,9 +846,11 @@ fn compile_fundsp(recipe: &FundspRecipe, limits: RecipeLimits) -> Result<PcmBuff
             }
             FundspNode::Triangle { freq_hz } => {
                 let f = check_finite_range("freq_hz", freq_hz, 0.0, 20_000.0)?;
-                CompiledNode::Triangle {
+                CompiledNode::Osc {
+                    waveform: Waveform::Triangle,
                     phase: 0,
                     step: phase_step(f, sr_f),
+                    duty: 0.5,
                 }
             }
             FundspNode::Noise { seed } => {
@@ -868,17 +873,11 @@ fn compile_fundsp(recipe: &FundspRecipe, limits: RecipeLimits) -> Result<PcmBuff
                 release_ms,
             } => {
                 let s = check_finite_range("sustain_level", sustain_level, 0.0, 1.0)?;
-                let attack =
-                    ((u64::from(recipe.sample_rate) * u64::from(attack_ms)) / 1_000) as usize;
-                let decay =
-                    ((u64::from(recipe.sample_rate) * u64::from(decay_ms)) / 1_000) as usize;
-                let release =
-                    ((u64::from(recipe.sample_rate) * u64::from(release_ms)) / 1_000) as usize;
                 CompiledNode::Adsr {
-                    attack,
-                    decay,
+                    attack: ms_to_samples(recipe.sample_rate, attack_ms),
+                    decay: ms_to_samples(recipe.sample_rate, decay_ms),
                     sustain_level: s,
-                    release,
+                    release: ms_to_samples(recipe.sample_rate, release_ms),
                 }
             }
             FundspNode::Add { a, b } => CompiledNode::Add { a, b },
@@ -897,11 +896,9 @@ fn compile_fundsp(recipe: &FundspRecipe, limits: RecipeLimits) -> Result<PcmBuff
             }
             FundspNode::Highpass { input, cutoff_hz } => {
                 let c = check_finite_range("cutoff_hz", cutoff_hz, 20.0, 20_000.0)?;
-                let dt = 1.0 / sr_f;
-                let rc = 1.0 / (TAU * c);
                 CompiledNode::Highpass {
                     input,
-                    alpha: rc / (rc + dt),
+                    alpha: hpf_alpha(c, sr_f),
                     state: 0.0,
                     prev_in: 0.0,
                 }
@@ -931,23 +928,19 @@ fn compile_fundsp(recipe: &FundspRecipe, limits: RecipeLimits) -> Result<PcmBuff
     for sample_idx in 0..total_samples {
         for &node_idx in &order {
             let out = match &mut compiled[node_idx] {
-                CompiledNode::Sine { phase, step } => {
-                    let v = eval_sine(*phase);
-                    *phase = phase.wrapping_add(*step);
-                    v
-                }
-                CompiledNode::Saw { phase, step } => {
-                    let v = eval_saw(*phase);
-                    *phase = phase.wrapping_add(*step);
-                    v
-                }
-                CompiledNode::Square { phase, step, duty } => {
-                    let v = eval_square(*phase, *duty);
-                    *phase = phase.wrapping_add(*step);
-                    v
-                }
-                CompiledNode::Triangle { phase, step } => {
-                    let v = eval_triangle(*phase);
+                CompiledNode::Osc {
+                    waveform,
+                    phase,
+                    step,
+                    duty,
+                } => {
+                    let v = match waveform {
+                        Waveform::Sine => eval_sine(*phase),
+                        Waveform::Sawtooth => eval_saw(*phase),
+                        Waveform::Square => eval_square(*phase, *duty),
+                        Waveform::Triangle => eval_triangle(*phase),
+                        Waveform::Noise => 0.0,
+                    };
                     *phase = phase.wrapping_add(*step);
                     v
                 }
@@ -974,7 +967,7 @@ fn compile_fundsp(recipe: &FundspRecipe, limits: RecipeLimits) -> Result<PcmBuff
                     alpha,
                     state,
                 } => {
-                    let x = values[*input];
+                    let x = finite_or_zero(values[*input]);
                     *state += *alpha * (x - *state);
                     *state
                 }
@@ -984,13 +977,15 @@ fn compile_fundsp(recipe: &FundspRecipe, limits: RecipeLimits) -> Result<PcmBuff
                     state,
                     prev_in,
                 } => {
-                    let x = values[*input];
+                    let x = finite_or_zero(values[*input]);
                     let y = *alpha * (*state + x - *prev_in);
                     *prev_in = x;
                     *state = y;
                     y
                 }
-                CompiledNode::Clamp { input, min, max } => values[*input].clamp(*min, *max),
+                CompiledNode::Clamp { input, min, max } => {
+                    finite_or_zero(values[*input]).clamp(*min, *max)
+                }
             };
             values[node_idx] = out;
         }

@@ -234,6 +234,30 @@ fn tier1_malformed_recipes_return_typed_errors() {
     ));
 }
 
+#[test]
+fn tier1_huge_arp_and_adsr_ms_do_not_truncate_across_targets() {
+    // Regression for 32-bit wasm32 usize truncation when sample_rate * ms / 1000 > u32::MAX.
+    let sfxr_no_arp = compile_recipe_json(
+        r#"{"kind":"sfxr","waveform":"square","sample_rate":96000,"base_freq_hz":440.0,"sustain_ms":20,"decay_ms":20,"arp_mod_ratio":2.0,"arp_speed_ms":0}"#,
+    )
+    .expect("no arp");
+    let sfxr_huge_arp = compile_recipe_json(
+        r#"{"kind":"sfxr","waveform":"square","sample_rate":96000,"base_freq_hz":440.0,"sustain_ms":20,"decay_ms":20,"arp_mod_ratio":2.0,"arp_speed_ms":4294967295}"#,
+    )
+    .expect("huge arp");
+    assert_eq!(
+        sfxr_no_arp.blake3_hash(),
+        sfxr_huge_arp.blake3_hash(),
+        "arp_speed_ms = u32::MAX must never wrap and trigger mid-clip"
+    );
+
+    let fundsp_huge_adsr = compile_recipe_json(
+        r#"{"kind":"fundsp","sample_rate":96000,"duration_ms":20,"output":2,"nodes":[{"op":"sine","freq_hz":440.0},{"op":"adsr","attack_ms":4294967295,"decay_ms":0,"sustain_level":1.0,"release_ms":0},{"op":"mul","a":0,"b":1}]}"#,
+    )
+    .expect("huge adsr");
+    assert!(!fundsp_huge_adsr.samples.is_empty());
+}
+
 // ============================================================================
 // Tier 2: Integration (1-5 s) — Null, Kira, and WebAudio gesture unlock
 // ============================================================================
