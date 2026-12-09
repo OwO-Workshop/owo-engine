@@ -1,0 +1,15 @@
+[package]
+name = "owo-engine-editor-ir"
+description = "Editable Scene/Project IR, EditorCommand/EditorEvent bus, and undo/redo for OwO Engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+owo-engine-math = { path = "../owo-engine-math" }
+owo-engine-sim = { path = "../owo-engine-sim" }
+
+[lints]
+workspace = true
