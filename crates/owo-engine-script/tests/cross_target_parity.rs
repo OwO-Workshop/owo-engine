@@ -45,7 +45,8 @@ impl Drop for DirGuard {
 
 #[test]
 fn tier3_native_and_wasm32_script_outputs_and_op_traces_are_bit_identical() {
-    let native_hash = run_scrp01_parity_corpus();
+    let native_scrp01_hash = run_scrp01_parity_corpus();
+    let native_scrp02_hash = run_scrp02_parity_corpus();
 
     let pid = std::process::id();
     let probe_root = scratch_dir(&format!("wasm_probe_{pid}"));
@@ -65,6 +66,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 owo-engine-script = {{ path = "{script_crate_path}" }}
+rhai = {{ version = "1.27", default-features = false, features = ["std", "no_float", "no_time", "no_module", "only_i64"] }}
 "#
     );
     fs::write(probe_root.join("Cargo.toml"), cargo_toml).expect("write probe Cargo.toml");
@@ -84,6 +86,11 @@ owo-engine-script = {{ path = "{script_crate_path}" }}
 #[unsafe(no_mangle)]
 pub extern "C" fn scrp01_parity_hash() -> u64 {{
     run_scrp01_parity_corpus()
+}}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn scrp02_parity_hash() -> u64 {{
+    run_scrp02_parity_corpus()
 }}
 "#
     );
@@ -130,8 +137,9 @@ if (imports.length !== 0) {
   process.exit(2);
 }
 const inst = new WebAssembly.Instance(mod, {});
-const h = BigInt.asUintN(64, inst.exports.scrp01_parity_hash()).toString(16).padStart(16, '0');
-console.log(h);
+const h1 = BigInt.asUintN(64, inst.exports.scrp01_parity_hash()).toString(16).padStart(16, '0');
+const h2 = BigInt.asUintN(64, inst.exports.scrp02_parity_hash()).toString(16).padStart(16, '0');
+console.log(h1 + ' ' + h2);
 "#;
     let run = Command::new("node")
         .args(["-e", js])
@@ -145,10 +153,18 @@ console.log(h);
         String::from_utf8_lossy(&run.stderr)
     );
 
-    let wasm_hex = String::from_utf8_lossy(&run.stdout).trim().to_string();
-    let native_hex = format!("{native_hash:016x}");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let mut parts = stdout.split_whitespace();
+    let wasm_scrp01_hex = parts.next().expect("scrp01 wasm hash");
+    let wasm_scrp02_hex = parts.next().expect("scrp02 wasm hash");
+    let native_scrp01_hex = format!("{native_scrp01_hash:016x}");
+    let native_scrp02_hex = format!("{native_scrp02_hash:016x}");
     assert_eq!(
-        native_hex, wasm_hex,
-        "native ({native_hex}) and wasm32 ({wasm_hex}) script parity digests diverged"
+        native_scrp01_hex, wasm_scrp01_hex,
+        "SCRP-01 native ({native_scrp01_hex}) and wasm32 ({wasm_scrp01_hex}) parity digests diverged"
+    );
+    assert_eq!(
+        native_scrp02_hex, wasm_scrp02_hex,
+        "SCRP-02 native ({native_scrp02_hex}) and wasm32 ({wasm_scrp02_hex}) parity digests diverged"
     );
 }

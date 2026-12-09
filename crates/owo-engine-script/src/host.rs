@@ -65,6 +65,8 @@ impl ScriptHost {
 
         let mut engine = Engine::new_raw();
         engine.register_global_module(StandardPackage::new().as_shared_module());
+        crate::math_bindings::register_math_types(&mut engine);
+        crate::map_helpers::register_ordered_map_helpers(&mut engine);
 
         // Eliminate host stdout/stderr divergence between native and wasm32.
         engine.on_print(|_| {});
