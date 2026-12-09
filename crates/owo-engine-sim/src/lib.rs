@@ -11,6 +11,7 @@
 mod bisect;
 mod broadphase;
 mod camera;
+mod chassis;
 mod collision;
 mod driver;
 mod header;
@@ -32,6 +33,11 @@ pub use broadphase::{
     ray_vs_aabb_hit, sweep_sphere_aabb,
 };
 pub use camera::{VisualCamera, VisualCameraMode};
+pub use chassis::{
+    ChassisConfig, ChassisHull, ChassisState, ChassisStepReport, ChassisWrench, HullSphere,
+    MAX_DEPENETRATION_ITERS, MAX_HULL_SPHERES, apply_world_inv_inertia, compute_gyroscopic_delta,
+    integrate_orientation, step_chassis, step_chassis_with_origin,
+};
 pub use collision::{
     Aabb, Capsule, ContactFeature, Sphere, SurfaceTag, SweepHit, Triangle, sweep_sphere_triangle,
 };
