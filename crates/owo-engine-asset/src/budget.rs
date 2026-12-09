@@ -182,7 +182,16 @@ impl BakeBudgets {
     }
 
     /// Enforce hard local coordinate gate `|coord| <= max_local_coord` on fixed-point `I16F16` bits.
+    ///
+    /// Also rejects budgets configured above the wire-format ceiling [`DEFAULT_MAX_LOCAL_COORD`].
     pub fn validate_fixed_coord(&self, name: &str, axis: char, v: Fixed) -> Result<(), BakeError> {
+        if self.max_local_coord <= 0 || self.max_local_coord > DEFAULT_MAX_LOCAL_COORD {
+            return Err(BakeError::CoordOutOfRange {
+                name: name.to_owned(),
+                axis,
+                limit: DEFAULT_MAX_LOCAL_COORD,
+            });
+        }
         let limit_bits = i64::from(self.max_local_coord) << 16;
         let bits = i64::from(v.to_bits());
         if bits < -limit_bits || bits > limit_bits {

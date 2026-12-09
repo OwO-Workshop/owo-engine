@@ -7,7 +7,7 @@
 compile_error!("owo-engine-asset .lpak wire format requires a little-endian target");
 
 use bytemuck::{Pod, Zeroable};
-use owo_engine_math::{Fixed, FxAabb, FxVec3};
+use owo_engine_math::{Fixed, FxVec3};
 use owo_engine_sim::{SurfaceTag, Triangle};
 
 use crate::budget::is_valid_local_coord_bits;
@@ -200,27 +200,6 @@ impl SimColliderTri {
             surface,
         ))
     }
-
-    /// Tight fixed-point [`FxAabb`] enclosing this triangle.
-    #[inline]
-    pub const fn aabb(self) -> FxAabb {
-        let a = FxVec3::new(
-            Fixed::from_bits(self.a[0]),
-            Fixed::from_bits(self.a[1]),
-            Fixed::from_bits(self.a[2]),
-        );
-        let b = FxVec3::new(
-            Fixed::from_bits(self.b[0]),
-            Fixed::from_bits(self.b[1]),
-            Fixed::from_bits(self.b[2]),
-        );
-        let c = FxVec3::new(
-            Fixed::from_bits(self.c[0]),
-            Fixed::from_bits(self.c[1]),
-            Fixed::from_bits(self.c[2]),
-        );
-        FxAabb::from_min_max(a, b).expand_to_include(c)
-    }
 }
 
 /// Fixed 32-byte `#[repr(C)]` Static Integer BVH node (`I16F16` bounds).
@@ -234,25 +213,6 @@ pub struct SimBvhNode {
     pub max: [i32; 3],
     pub left_or_first: u32,
     pub count: u32,
-}
-
-impl SimBvhNode {
-    /// Tight fixed-point [`FxAabb`] of this BVH node.
-    #[inline]
-    pub const fn aabb(self) -> FxAabb {
-        FxAabb::from_min_max(
-            FxVec3::new(
-                Fixed::from_bits(self.min[0]),
-                Fixed::from_bits(self.min[1]),
-                Fixed::from_bits(self.min[2]),
-            ),
-            FxVec3::new(
-                Fixed::from_bits(self.max[0]),
-                Fixed::from_bits(self.max[1]),
-                Fixed::from_bits(self.max[2]),
-            ),
-        )
-    }
 }
 
 /// Fixed 32-byte `#[repr(C)]` integer trigger volume in the `SIM` section.

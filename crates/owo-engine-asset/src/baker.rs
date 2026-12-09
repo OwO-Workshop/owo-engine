@@ -10,12 +10,12 @@ use std::collections::BTreeMap;
 use gltf::texture::{MagFilter, MinFilter};
 use owo_engine_sim::SurfaceTag;
 
-use crate::budget::{BakeBudgets, MeshClass, PbrChannel, TextureFilter};
+use crate::budget::{BakeBudgets, DEFAULT_MAX_LOCAL_COORD, MeshClass, PbrChannel, TextureFilter};
 use crate::codec::{
     SectionPayload, chunk_filename, encode_lpak, encode_palette_section, encode_render_section,
     encode_sim_section,
 };
-use crate::error::BakeError;
+use crate::error::{BakeError, LpakError};
 use crate::schema::{
     Compression, PackKind, RenderMeshDesc, RenderTextureDesc, RenderVertex, SectionTag,
     SimColliderTri, SimTrigger, hash_asset_name,
@@ -48,6 +48,7 @@ pub struct RawTextureInput {
 pub struct ChunkInput {
     pub meshes: Vec<GlbMeshInput>,
     pub extra_textures: Vec<RawTextureInput>,
+    pub extra_palette: Option<[[u8; 4]; 256]>,
     pub audio_bytes: Vec<u8>,
 }
 
@@ -93,6 +94,13 @@ fn quantize_coord_f32(
     budgets: &BakeBudgets,
 ) -> Result<i32, BakeError> {
     let limit = budgets.max_local_coord;
+    if limit <= 0 || limit > DEFAULT_MAX_LOCAL_COORD {
+        return Err(BakeError::CoordOutOfRange {
+            name: name.to_owned(),
+            axis,
+            limit: DEFAULT_MAX_LOCAL_COORD,
+        });
+    }
     let limit_f64 = f64::from(limit);
     let v = f64::from(value);
     if !v.is_finite() || v < -limit_f64 || v > limit_f64 {
@@ -213,38 +221,34 @@ fn quantize_clut(rgba8: &[u8], clut_bits: u8) -> (Vec<u8>, Vec<u8>) {
     (clut_bytes, pixel_bytes)
 }
 
-fn image_data_to_rgba8(img: &gltf::image::Data) -> Vec<u8> {
+fn image_data_to_rgba8(name: &str, img: &gltf::image::Data) -> Result<Vec<u8>, BakeError> {
     use gltf::image::Format;
     match img.format {
-        Format::R8G8B8A8 => img.pixels.clone(),
+        Format::R8G8B8A8 => Ok(img.pixels.clone()),
         Format::R8G8B8 => {
             let mut out = Vec::with_capacity((img.pixels.len() / 3) * 4);
             for &[r, g, b] in img.pixels.as_chunks::<3>().0 {
                 out.extend_from_slice(&[r, g, b, 255]);
             }
-            out
+            Ok(out)
         }
         Format::R8 => {
             let mut out = Vec::with_capacity(img.pixels.len() * 4);
             for &r in &img.pixels {
                 out.extend_from_slice(&[r, r, r, 255]);
             }
-            out
+            Ok(out)
         }
         Format::R8G8 => {
             let mut out = Vec::with_capacity((img.pixels.len() / 2) * 4);
             for &[r, g] in img.pixels.as_chunks::<2>().0 {
                 out.extend_from_slice(&[r, g, 0, 255]);
             }
-            out
+            Ok(out)
         }
-        // Fallback for 16-bit/float formats: normalize deterministically to 8-bit RGBA.
-        _ => vec![
-            255u8;
-            (img.width as usize)
-                .saturating_mul(img.height as usize)
-                .saturating_mul(4)
-        ],
+        other => Err(BakeError::InvalidGltf(format!(
+            "{name}: unsupported glTF image format {other:?} (expected 8-bit R/RG/RGB/RGBA)"
+        ))),
     }
 }
 
@@ -312,7 +316,7 @@ fn bake_single_glb(
             .ok_or_else(|| BakeError::InvalidGltf(format!("{}: missing image data", input.name)))?;
         let tex_name = tex.name().unwrap_or(&input.name);
         budgets.validate_texture(tex_name, img.width, img.height, input.clut_bits, filter)?;
-        let rgba8 = image_data_to_rgba8(img);
+        let rgba8 = image_data_to_rgba8(tex_name, img)?;
         let (clut, pixels) = quantize_clut(&rgba8, input.clut_bits);
         let desc = RenderTextureDesc {
             width: u16::try_from(img.width).unwrap_or(0),
@@ -335,6 +339,13 @@ fn bake_single_glb(
 
     for mesh in doc.meshes() {
         for prim in mesh.primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                return Err(BakeError::InvalidGltf(format!(
+                    "{}: unsupported primitive mode {:?} (expected Triangles)",
+                    input.name,
+                    prim.mode()
+                )));
+            }
             if let Some(info) = prim
                 .material()
                 .pbr_metallic_roughness()
@@ -396,6 +407,7 @@ fn bake_single_glb(
                 });
             }
 
+            let prim_idx_start = indices_u32.len();
             if let Some(read_idx) = reader.read_indices() {
                 for idx in read_idx.into_u32() {
                     let v = base_vertex
@@ -423,6 +435,12 @@ fn bake_single_glb(
                     indices_u32.push(base_vertex + local_u32);
                 }
             }
+            if !(indices_u32.len() - prim_idx_start).is_multiple_of(3) {
+                return Err(BakeError::InvalidGltf(format!(
+                    "{}: primitive index count is not a multiple of 3",
+                    input.name
+                )));
+            }
         }
     }
 
@@ -444,12 +462,6 @@ fn bake_single_glb(
     // 4. Deterministic meshopt vertex-cache + vertex-fetch optimization.
     let mut opt_indices = meshopt::optimize_vertex_cache(&indices_u32, vertices.len());
     let opt_vertices = meshopt::optimize_vertex_fetch(&mut opt_indices, &vertices);
-    if opt_vertices.len() > usize::from(u16::MAX) {
-        return Err(BakeError::VertexIndexOverflow {
-            name: input.name.clone(),
-            vertices: opt_vertices.len(),
-        });
-    }
 
     let mut indices_u16 = Vec::with_capacity(opt_indices.len());
     for idx in opt_indices {
@@ -493,6 +505,12 @@ pub fn extract_sim_colliders_from_glb(
     let mut out = Vec::new();
     for mesh in doc.meshes() {
         for prim in mesh.primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                return Err(BakeError::InvalidGltf(format!(
+                    "{name}: unsupported collider primitive mode {:?} (expected Triangles)",
+                    prim.mode()
+                )));
+            }
             let reader = prim.reader(|buf| buffers.get(buf.index()).map(|b| b.0.as_slice()));
             let Some(positions) = reader.read_positions() else {
                 continue;
@@ -575,20 +593,31 @@ fn assemble_render_section(
         total_tris = total_tris.saturating_add(tri_count);
         budgets.validate_scene_tris(total_tris)?;
 
-        let tex_base = u16::try_from(tex_descs.len()).unwrap_or(u16::MAX);
+        let tex_base = u16::try_from(tex_descs.len())
+            .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
         for (mut td, clut, pixels) in baked.textures {
-            td.clut_offset = u32::try_from(tex_blob.len()).unwrap_or(u32::MAX);
+            td.clut_offset = u32::try_from(tex_blob.len())
+                .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
             tex_blob.extend_from_slice(&clut);
-            td.pixel_offset = u32::try_from(tex_blob.len()).unwrap_or(u32::MAX);
+            td.pixel_offset = u32::try_from(tex_blob.len())
+                .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
             tex_blob.extend_from_slice(&pixels);
             tex_descs.push(td);
         }
 
         let mut desc = baked.desc;
-        desc.vertex_offset = u32::try_from(all_vertices.len()).unwrap_or(u32::MAX);
-        desc.index_offset = u32::try_from(all_indices.len()).unwrap_or(u32::MAX);
+        desc.vertex_offset = u32::try_from(all_vertices.len())
+            .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
+        desc.index_offset = u32::try_from(all_indices.len())
+            .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
         if desc.texture_index != u16::MAX {
-            desc.texture_index = tex_base.saturating_add(desc.texture_index);
+            let combined = tex_base
+                .checked_add(desc.texture_index)
+                .ok_or(LpakError::IntegerOverflow)?;
+            if combined == u16::MAX {
+                return Err(LpakError::IntegerOverflow.into());
+            }
+            desc.texture_index = combined;
         }
         all_vertices.extend_from_slice(&baked.vertices);
         all_indices.extend_from_slice(&baked.indices);
@@ -613,24 +642,31 @@ fn assemble_render_section(
             )));
         }
         let (clut, pixels) = quantize_clut(&extra.rgba8, extra.clut_bits);
-        let clut_offset = u32::try_from(tex_blob.len()).unwrap_or(u32::MAX);
+        let clut_offset = u32::try_from(tex_blob.len())
+            .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
         tex_blob.extend_from_slice(&clut);
-        let pixel_offset = u32::try_from(tex_blob.len()).unwrap_or(u32::MAX);
+        let pixel_offset = u32::try_from(tex_blob.len())
+            .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
         tex_blob.extend_from_slice(&pixels);
         tex_descs.push(RenderTextureDesc {
-            width: u16::try_from(extra.width).unwrap_or(0),
-            height: u16::try_from(extra.height).unwrap_or(0),
+            width: u16::try_from(extra.width)
+                .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?,
+            height: u16::try_from(extra.height)
+                .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?,
             clut_bits: extra.clut_bits,
             filter: TextureFilter::Nearest as u8,
             _pad: 0,
             clut_offset,
-            clut_len: u32::try_from(clut.len()).unwrap_or(0),
+            clut_len: u32::try_from(clut.len())
+                .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?,
             pixel_offset,
-            pixel_len: u32::try_from(pixels.len()).unwrap_or(0),
+            pixel_len: u32::try_from(pixels.len())
+                .map_err(|_| BakeError::from(LpakError::IntegerOverflow))?,
         });
     }
 
-    let vram_bytes = u32::try_from(tex_blob.len()).unwrap_or(u32::MAX);
+    let vram_bytes =
+        u32::try_from(tex_blob.len()).map_err(|_| BakeError::from(LpakError::IntegerOverflow))?;
     budgets.validate_chunk_vram(chunk_label, vram_bytes)?;
 
     let raw = encode_render_section(
@@ -662,9 +698,15 @@ fn canonicalize_scripts(scripts: &BTreeMap<String, String>) -> String {
 /// Bake a complete project into byte-reproducible `core.lpak` + `chunk_<blake3>.lpak` packs.
 pub fn bake_project(input: &BakerInput, budgets: &BakeBudgets) -> Result<BakeOutput, BakeError> {
     // 1. Validate & build canonical SIM section (100% isolated from RENDER inputs).
+    if budgets.max_local_coord <= 0 || budgets.max_local_coord > DEFAULT_MAX_LOCAL_COORD {
+        return Err(BakeError::CoordOutOfRange {
+            name: "budgets".to_owned(),
+            axis: 'c',
+            limit: DEFAULT_MAX_LOCAL_COORD,
+        });
+    }
     let mut colliders = input.colliders.clone();
     for tri in &colliders {
-        let _ = tri.to_sim_triangle()?;
         for &c in tri.a.iter().chain(tri.b.iter()).chain(tri.c.iter()) {
             budgets.validate_fixed_coord(
                 "sim_collider",
@@ -672,17 +714,26 @@ pub fn bake_project(input: &BakerInput, budgets: &BakeBudgets) -> Result<BakeOut
                 owo_engine_math::Fixed::from_bits(c),
             )?;
         }
+        let _ = tri.to_sim_triangle()?;
     }
     let bvh_nodes = build_static_bvh(&mut colliders);
 
     let mut triggers = input.triggers.clone();
-    for t in &triggers {
-        for &c in t.min.iter().chain(t.max.iter()) {
+    for (i, t) in triggers.iter().enumerate() {
+        for axis in 0..3 {
             budgets.validate_fixed_coord(
                 "sim_trigger",
                 'c',
-                owo_engine_math::Fixed::from_bits(c),
+                owo_engine_math::Fixed::from_bits(t.min[axis]),
             )?;
+            budgets.validate_fixed_coord(
+                "sim_trigger",
+                'c',
+                owo_engine_math::Fixed::from_bits(t.max[axis]),
+            )?;
+            if t.min[axis] > t.max[axis] {
+                return Err(LpakError::InvalidTrigger { index: i }.into());
+            }
         }
     }
     triggers.sort_by_key(|t| (t.trigger_id, t.kind, t.min, t.max));
@@ -738,11 +789,19 @@ pub fn bake_project(input: &BakerInput, budgets: &BakeBudgets) -> Result<BakeOut
             &chunk_in.extra_textures,
             budgets,
         )?;
+        let extra_pal_raw = chunk_in.extra_palette.as_ref().map(encode_palette_section);
         let mut chunk_sections = vec![SectionPayload {
             tag: SectionTag::Render,
             compression: Compression::Lz4,
             raw_bytes: &render_raw,
         }];
+        if let Some(ref pal_bytes) = extra_pal_raw {
+            chunk_sections.push(SectionPayload {
+                tag: SectionTag::Palette,
+                compression: Compression::Lz4,
+                raw_bytes: pal_bytes,
+            });
+        }
         if !chunk_in.audio_bytes.is_empty() {
             chunk_sections.push(SectionPayload {
                 tag: SectionTag::Audio,

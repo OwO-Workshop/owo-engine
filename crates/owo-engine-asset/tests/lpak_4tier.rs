@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 
 use owo_engine_asset::{
     BakeBudgets, BakeError, BakerInput, ChunkInput, Compression, GlbMeshInput, LpakArchive,
-    LpakError, LpakHeader, MeshClass, PackKind, PbrChannel, RawTextureInput, SectionEntry,
-    SectionPayload, SectionTag, SimColliderTri, SimTrigger, TextureFilter, bake_project,
-    chunk_filename, encode_lpak, extract_sim_colliders_from_glb,
+    LpakError, LpakHeader, MeshClass, PackKind, PbrChannel, RawTextureInput, RenderTextureDesc,
+    SectionEntry, SectionPayload, SectionTag, SimBvhNode, SimColliderTri, SimTrigger,
+    TextureFilter, bake_project, chunk_filename, encode_lpak, encode_render_section,
+    encode_sim_section, extract_sim_colliders_from_glb,
 };
 use owo_engine_math::{Fixed, FxVec3};
 use owo_engine_sim::{Sphere, SurfaceTag, Triangle, sweep_sphere_triangle};
@@ -282,6 +283,7 @@ fn sample_baker_input() -> BakerInput {
                 },
             ],
             extra_textures: vec![],
+            extra_palette: None,
             audio_bytes: b"OWO_SFXR_CANYON_V1".to_vec(),
         },
     );
@@ -786,4 +788,287 @@ fn tier4_fuzz_corrupt_truncated_lpak_and_malformed_gltf_zero_panics() {
         .copy_from_slice(&(1024u64 * 1024 * 1024 * 1024).to_le_bytes());
     let err = LpakArchive::parse(&bomb).expect_err("zip-bomb raw_size must be rejected");
     assert!(matches!(err, LpakError::SectionRawSizeExceeded { .. }));
+
+    // 4. Inner-section decoder fuzzing (valid outer envelope, mutated SIM/RENDER/PALETTE payloads).
+    let core_arch = LpakArchive::parse(&baked.core_bytes).expect("parse baseline core");
+    let valid_sim = core_arch
+        .read_section_bytes(SectionTag::Sim)
+        .expect("read sim")
+        .expect("sim present");
+    let chunk_arch =
+        LpakArchive::parse(&baked.chunks["red_rock_canyon"].bytes).expect("parse baseline chunk");
+    let valid_render = chunk_arch
+        .read_section_bytes(SectionTag::Render)
+        .expect("read render")
+        .expect("render present");
+
+    for _ in 0..128 {
+        let mut bad_sim = valid_sim.clone();
+        let pos = usize::try_from(next_u64() % (bad_sim.len() as u64)).unwrap_or(0);
+        bad_sim[pos] ^= u8::try_from((next_u64() % 255) + 1).unwrap_or(1);
+        if let Ok((wrapped, _)) = encode_lpak(
+            PackKind::Core,
+            &[SectionPayload {
+                tag: SectionTag::Sim,
+                compression: Compression::None,
+                raw_bytes: &bad_sim,
+            }],
+        ) && let Ok(arch) = LpakArchive::parse(&wrapped)
+        {
+            let _ = arch.decode_sim();
+        }
+
+        let mut bad_render = valid_render.clone();
+        let rpos = usize::try_from(next_u64() % (bad_render.len() as u64)).unwrap_or(0);
+        bad_render[rpos] ^= u8::try_from((next_u64() % 255) + 1).unwrap_or(1);
+        if let Ok((wrapped, _)) = encode_lpak(
+            PackKind::Chunk,
+            &[SectionPayload {
+                tag: SectionTag::Render,
+                compression: Compression::None,
+                raw_bytes: &bad_render,
+            }],
+        ) && let Ok(arch) = LpakArchive::parse(&wrapped)
+        {
+            let _ = arch.decode_render();
+        }
+    }
+}
+
+#[test]
+fn tier1_ratchet_scene_vram_odd_tris_mode_and_budget_bounds() {
+    // 1. Odd-triangle (1 tri = 3 u16 indices) 2-byte alignment padding round-trip.
+    let mut input = sample_baker_input();
+    input.chunks.get_mut("red_rock_canyon").unwrap().meshes = vec![GlbMeshInput {
+        name: "single_tri".to_owned(),
+        class: MeshClass::Prop,
+        glb_bytes: build_glb(&GlbSpec {
+            tris: 1,
+            texture: Some((16, 16, 9728, [10, 20, 30, 255])),
+            ..Default::default()
+        }),
+        clut_bits: 4,
+    }];
+    let out = bake_project(&input, &BakeBudgets::default()).expect("odd-tri bake");
+    let chunk_arch = LpakArchive::parse(&out.chunks["red_rock_canyon"].bytes).expect("parse");
+    let render = chunk_arch
+        .decode_render()
+        .expect("decode render")
+        .expect("render");
+    assert_eq!(render.indices.len(), 3);
+    assert_eq!(render.textures.len(), 1);
+
+    // 2. Scene triangle budget gate.
+    let tight_scene = BakeBudgets {
+        max_scene_tris: 100,
+        ..BakeBudgets::default()
+    };
+    assert!(matches!(
+        bake_project(&sample_baker_input(), &tight_scene),
+        Err(BakeError::SceneTriBudgetExceeded { max_tris: 100, .. })
+    ));
+
+    // 3. Chunk VRAM budget gate.
+    let tight_vram = BakeBudgets {
+        max_chunk_vram_bytes: 512,
+        ..BakeBudgets::default()
+    };
+    assert!(matches!(
+        bake_project(&sample_baker_input(), &tight_vram),
+        Err(BakeError::ChunkVramExceeded { max_bytes: 512, .. })
+    ));
+
+    // 4. Reject BakeBudgets configured above hard wire ceiling (16384).
+    let bad_budget = BakeBudgets {
+        max_local_coord: 20_000,
+        ..BakeBudgets::default()
+    };
+    assert!(matches!(
+        bake_project(&sample_baker_input(), &bad_budget),
+        Err(BakeError::CoordOutOfRange { limit: 16_384, .. })
+    ));
+
+    // 5. Out-of-range SIM collider returns CoordOutOfRange (not EncodeFailed).
+    let mut oob_col = sample_baker_input();
+    oob_col.colliders[0].a[0] = Fixed::from_int(17_000).to_bits();
+    assert!(matches!(
+        bake_project(&oob_col, &BakeBudgets::default()),
+        Err(BakeError::CoordOutOfRange { .. })
+    ));
+
+    // 6. Non-triangle glTF primitive mode (mode: 1 = Lines) rejected fail-closed.
+    let valid_glb = build_glb(&GlbSpec {
+        tris: 2,
+        ..Default::default()
+    });
+    let json_len =
+        u32::from_le_bytes([valid_glb[12], valid_glb[13], valid_glb[14], valid_glb[15]]) as usize;
+    let json_str = std::str::from_utf8(&valid_glb[20..20 + json_len]).expect("glb json");
+    let lines_json = json_str.replace(
+        r#""indices":1,"material":0}"#,
+        r#""indices":1,"material":0,"mode":1}"#,
+    );
+    let mut lines_json_bytes = lines_json.into_bytes();
+    while !lines_json_bytes.len().is_multiple_of(4) {
+        lines_json_bytes.push(b' ');
+    }
+    let bin_part = &valid_glb[20 + json_len..];
+    let total = 12 + 8 + lines_json_bytes.len() + bin_part.len();
+    let mut lines_glb = Vec::with_capacity(total);
+    lines_glb.extend_from_slice(b"glTF");
+    lines_glb.extend_from_slice(&2u32.to_le_bytes());
+    lines_glb.extend_from_slice(&(u32::try_from(total).unwrap()).to_le_bytes());
+    lines_glb.extend_from_slice(&(u32::try_from(lines_json_bytes.len()).unwrap()).to_le_bytes());
+    lines_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    lines_glb.extend_from_slice(&lines_json_bytes);
+    lines_glb.extend_from_slice(bin_part);
+
+    let mut lines_in = sample_baker_input();
+    lines_in.chunks.get_mut("red_rock_canyon").unwrap().meshes = vec![GlbMeshInput {
+        name: "lines_mesh".to_owned(),
+        class: MeshClass::Prop,
+        glb_bytes: lines_glb,
+        clut_bits: 4,
+    }];
+    assert!(matches!(
+        bake_project(&lines_in, &BakeBudgets::default()),
+        Err(BakeError::InvalidGltf(_))
+    ));
+}
+
+#[test]
+fn tier4_ratchet_trailing_bytes_bvh_dag_and_texture_descriptor_bounds() {
+    let baked = bake_project(&sample_baker_input(), &BakeBudgets::default()).expect("bake");
+
+    // 1. Appending trailing bytes + bumping header.total_size must fail closed.
+    let mut trailing = baked.core_bytes.clone();
+    trailing.extend_from_slice(b"SMUGGLED_TRAILING_BYTES");
+    let new_len = u64::try_from(trailing.len()).unwrap();
+    trailing[16..24].copy_from_slice(&new_len.to_le_bytes());
+    assert!(matches!(
+        LpakArchive::parse(&trailing),
+        Err(LpakError::TotalSizeMismatch { .. })
+    ));
+
+    // 2. Shared-child DAG BVH DoS (node 1 and node 2 both point to left=3) must fail closed.
+    let cols = sample_colliders();
+    let dag_nodes = vec![
+        SimBvhNode {
+            min: [0; 3],
+            max: [10; 3],
+            left_or_first: 1,
+            count: 0,
+        },
+        SimBvhNode {
+            min: [0; 3],
+            max: [10; 3],
+            left_or_first: 3,
+            count: 0,
+        },
+        SimBvhNode {
+            min: [0; 3],
+            max: [10; 3],
+            left_or_first: 3,
+            count: 0,
+        },
+        SimBvhNode {
+            min: [0; 3],
+            max: [10; 3],
+            left_or_first: 0,
+            count: 1,
+        },
+        SimBvhNode {
+            min: [0; 3],
+            max: [10; 3],
+            left_or_first: 1,
+            count: 1,
+        },
+    ];
+    let dag_sim = encode_sim_section(1, &cols, &dag_nodes, &[], "").expect("encode dag sim");
+    let (dag_lpak, _) = encode_lpak(
+        PackKind::Core,
+        &[SectionPayload {
+            tag: SectionTag::Sim,
+            compression: Compression::None,
+            raw_bytes: &dag_sim,
+        }],
+    )
+    .expect("wrap dag");
+    let dag_arch = LpakArchive::parse(&dag_lpak).expect("parse dag wrapper");
+    assert!(matches!(
+        dag_arch.decode_sim(),
+        Err(LpakError::InvalidBvhNode { .. })
+    ));
+
+    // 3. Empty BVH with non-empty colliders must fail closed.
+    let empty_bvh_sim = encode_sim_section(1, &cols, &[], &[], "").expect("encode empty bvh");
+    let (empty_lpak, _) = encode_lpak(
+        PackKind::Core,
+        &[SectionPayload {
+            tag: SectionTag::Sim,
+            compression: Compression::None,
+            raw_bytes: &empty_bvh_sim,
+        }],
+    )
+    .expect("wrap empty bvh");
+    assert!(matches!(
+        LpakArchive::parse(&empty_lpak).unwrap().decode_sim(),
+        Err(LpakError::InvalidBvhNode { index: 0 })
+    ));
+
+    // 4. Inverted SimTrigger AABB (min > max) must fail closed.
+    let inv_trig = SimTrigger {
+        min: [100, 0, 0],
+        max: [0, 100, 100],
+        trigger_id: 1,
+        kind: 1,
+    };
+    let good_leaf = [SimBvhNode {
+        min: [0; 3],
+        max: [10; 3],
+        left_or_first: 0,
+        count: 2,
+    }];
+    let inv_sim = encode_sim_section(1, &cols, &good_leaf, &[inv_trig], "").expect("encode inv");
+    let (inv_lpak, _) = encode_lpak(
+        PackKind::Core,
+        &[SectionPayload {
+            tag: SectionTag::Sim,
+            compression: Compression::None,
+            raw_bytes: &inv_sim,
+        }],
+    )
+    .expect("wrap inv");
+    assert!(matches!(
+        LpakArchive::parse(&inv_lpak).unwrap().decode_sim(),
+        Err(LpakError::InvalidTrigger { index: 0 })
+    ));
+
+    // 5. Crafted RENDER section with zero clut_len or 256x256 texture must fail closed.
+    let bad_tex = RenderTextureDesc {
+        width: 64,
+        height: 64,
+        clut_bits: 8,
+        filter: TextureFilter::Nearest as u8,
+        _pad: 0,
+        clut_offset: 0,
+        clut_len: 0,
+        pixel_offset: 0,
+        pixel_len: 64 * 64,
+    };
+    let bad_render = encode_render_section(&[], &[], &[], &[bad_tex], &vec![0u8; 64 * 64], 64 * 64)
+        .expect("encode bad render");
+    let (bad_chunk, _) = encode_lpak(
+        PackKind::Chunk,
+        &[SectionPayload {
+            tag: SectionTag::Render,
+            compression: Compression::None,
+            raw_bytes: &bad_render,
+        }],
+    )
+    .expect("wrap bad render");
+    assert!(matches!(
+        LpakArchive::parse(&bad_chunk).unwrap().decode_render(),
+        Err(LpakError::InvalidTextureDescriptor { index: 0 })
+    ));
 }

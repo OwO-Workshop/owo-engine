@@ -25,6 +25,7 @@ pub enum LpakError {
     },
     SectionTableOutOfBounds,
     InvalidSectionTag(u32),
+    DuplicateSectionTag(u32),
     InvalidCompression(u32),
     SectionOutOfBounds {
         index: usize,
@@ -57,6 +58,9 @@ pub enum LpakError {
     },
     InvalidSurfaceTag(u8),
     InvalidBvhNode {
+        index: usize,
+    },
+    InvalidTrigger {
         index: usize,
     },
     InvalidCoordOutOfRange {
@@ -137,7 +141,6 @@ pub enum BakeError {
     MissingGeometry {
         name: String,
     },
-    InvalidPaletteLength(usize),
     EncodeFailed(LpakError),
 }
 

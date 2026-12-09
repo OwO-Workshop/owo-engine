@@ -5,7 +5,7 @@ use core::mem::size_of;
 use bytemuck::{Pod, bytes_of, pod_read_unaligned};
 use owo_engine_sim::{SimHeader, Triangle};
 
-use crate::budget::{MeshClass, TextureFilter, is_valid_local_coord_bits};
+use crate::budget::{DEFAULT_MAX_TEXTURE_DIM, MeshClass, TextureFilter, is_valid_local_coord_bits};
 use crate::error::LpakError;
 use crate::schema::{
     Compression, LPAK_MAGIC, LPAK_VERSION, LpakHeader, MAX_SECTION_RAW_BYTES, MAX_SECTIONS,
@@ -124,7 +124,9 @@ impl<'a> LpakArchive<'a> {
         }
 
         let mut sections = Vec::with_capacity(section_count);
+        let mut seen_tags: u32 = 0;
         let mut sim_hash_from_section: Option<[u8; 32]> = None;
+        let mut expected_offset = table_end;
         let mut hasher = blake3::Hasher::new();
         hasher.update(&bytes[hdr_len..table_end]);
 
@@ -134,6 +136,15 @@ impl<'a> LpakArchive<'a> {
                 pod_read_unaligned(&bytes[entry_start..entry_start + size_of::<SectionEntry>()]);
             let tag =
                 SectionTag::from_u32(entry.tag).ok_or(LpakError::InvalidSectionTag(entry.tag))?;
+            let tag_bit = 1u32 << entry.tag;
+            if seen_tags & tag_bit != 0 {
+                if tag == SectionTag::Sim {
+                    return Err(LpakError::CoreDuplicateSimSection);
+                }
+                return Err(LpakError::DuplicateSectionTag(entry.tag));
+            }
+            seen_tags |= tag_bit;
+
             let _comp = Compression::from_u32(entry.compression)
                 .ok_or(LpakError::InvalidCompression(entry.compression))?;
             if entry.raw_size > MAX_SECTION_RAW_BYTES {
@@ -150,19 +161,25 @@ impl<'a> LpakArchive<'a> {
             let end = offset
                 .checked_add(stored_size)
                 .ok_or(LpakError::SectionOutOfBounds { index: idx })?;
-            if offset < table_end || end > bytes.len() {
+            // Require strictly contiguous, non-overlapping sections covering the exact file.
+            if offset != expected_offset || end > bytes.len() {
                 return Err(LpakError::SectionOutOfBounds { index: idx });
             }
+            expected_offset = end;
 
             if tag == SectionTag::Sim {
-                if sim_hash_from_section.is_some() {
-                    return Err(LpakError::CoreDuplicateSimSection);
-                }
                 sim_hash_from_section = Some(entry.blake3);
             }
 
             hasher.update(&bytes[offset..end]);
             sections.push(entry);
+        }
+
+        if expected_offset != bytes.len() {
+            return Err(LpakError::TotalSizeMismatch {
+                header: header.total_size,
+                actual: bytes.len(),
+            });
         }
 
         let computed_content_hash = *hasher.finalize().as_bytes();
@@ -290,10 +307,20 @@ impl<'a> LpakArchive<'a> {
         validate_bvh(&bvh_nodes, colliders.len())?;
 
         let triggers: Vec<SimTrigger> = cursor.read_pod_vec(header.trigger_count)?;
-        for t in &triggers {
-            for &c in t.min.iter().chain(t.max.iter()) {
-                if !is_valid_local_coord_bits(c) {
-                    return Err(LpakError::InvalidCoordOutOfRange { raw_bits: c });
+        for (i, t) in triggers.iter().enumerate() {
+            for axis in 0..3 {
+                if !is_valid_local_coord_bits(t.min[axis]) {
+                    return Err(LpakError::InvalidCoordOutOfRange {
+                        raw_bits: t.min[axis],
+                    });
+                }
+                if !is_valid_local_coord_bits(t.max[axis]) {
+                    return Err(LpakError::InvalidCoordOutOfRange {
+                        raw_bits: t.max[axis],
+                    });
+                }
+                if t.min[axis] > t.max[axis] {
+                    return Err(LpakError::InvalidTrigger { index: i });
                 }
             }
         }
@@ -387,11 +414,23 @@ impl<'a> LpakArchive<'a> {
             }
             if t.width == 0
                 || t.height == 0
+                || t.width > DEFAULT_MAX_TEXTURE_DIM
+                || t.height > DEFAULT_MAX_TEXTURE_DIM
                 || !t.width.is_power_of_two()
                 || !t.height.is_power_of_two()
                 || (t.clut_bits != 4 && t.clut_bits != 8)
                 || t.filter != TextureFilter::Nearest as u8
             {
+                return Err(LpakError::InvalidTextureDescriptor { index: i });
+            }
+            let expected_clut_len = (1u32 << t.clut_bits) * 4;
+            let texels = u32::from(t.width) * u32::from(t.height);
+            let expected_pixel_len = if t.clut_bits == 4 {
+                texels.div_ceil(2)
+            } else {
+                texels
+            };
+            if t.clut_len != expected_clut_len || t.pixel_len != expected_pixel_len {
                 return Err(LpakError::InvalidTextureDescriptor { index: i });
             }
             let c_end = t
@@ -436,11 +475,29 @@ impl<'a> LpakArchive<'a> {
 }
 
 fn validate_bvh(nodes: &[SimBvhNode], collider_count: usize) -> Result<(), LpakError> {
+    if collider_count > 0 && nodes.is_empty() {
+        return Err(LpakError::InvalidBvhNode { index: 0 });
+    }
     let n = nodes.len();
+    // Enforce strict binary tree (each non-root node has in-degree == 1) to prevent DAG DoS.
+    let mut referenced = vec![false; n];
+    if n > 0 {
+        referenced[0] = true;
+    }
     for (i, node) in nodes.iter().enumerate() {
-        for &c in node.min.iter().chain(node.max.iter()) {
-            if !is_valid_local_coord_bits(c) {
-                return Err(LpakError::InvalidCoordOutOfRange { raw_bits: c });
+        for axis in 0..3 {
+            if !is_valid_local_coord_bits(node.min[axis]) {
+                return Err(LpakError::InvalidCoordOutOfRange {
+                    raw_bits: node.min[axis],
+                });
+            }
+            if !is_valid_local_coord_bits(node.max[axis]) {
+                return Err(LpakError::InvalidCoordOutOfRange {
+                    raw_bits: node.max[axis],
+                });
+            }
+            if node.min[axis] > node.max[axis] {
+                return Err(LpakError::InvalidBvhNode { index: i });
             }
         }
         if node.count > 0 {
@@ -460,10 +517,17 @@ fn validate_bvh(nodes: &[SimBvhNode], collider_count: usize) -> Result<(), LpakE
             let right = left
                 .checked_add(1)
                 .ok_or(LpakError::InvalidBvhNode { index: i })?;
-            if left <= i || right >= n {
+            if left <= i || right >= n || referenced[left] || referenced[right] {
                 return Err(LpakError::InvalidBvhNode { index: i });
             }
+            referenced[left] = true;
+            referenced[right] = true;
         }
+    }
+    if let Some(unreferenced) = referenced.iter().position(|&v| !v) {
+        return Err(LpakError::InvalidBvhNode {
+            index: unreferenced,
+        });
     }
     Ok(())
 }
@@ -577,6 +641,7 @@ pub fn encode_lpak(
     let mut ordered: Vec<&SectionPayload<'_>> = sections.iter().collect();
     ordered.sort_by_key(|s| s.tag);
 
+    let mut seen_tags: u32 = 0;
     let mut sim_hash: Option<[u8; 32]> = None;
     let mut entries = Vec::with_capacity(ordered.len());
     let mut payloads = Vec::with_capacity(ordered.len());
@@ -591,6 +656,15 @@ pub fn encode_lpak(
         .ok_or(LpakError::IntegerOverflow)?;
 
     for s in ordered {
+        let tag_bit = 1u32 << s.tag.to_u32();
+        if seen_tags & tag_bit != 0 {
+            if s.tag == SectionTag::Sim {
+                return Err(LpakError::CoreDuplicateSimSection);
+            }
+            return Err(LpakError::DuplicateSectionTag(s.tag.to_u32()));
+        }
+        seen_tags |= tag_bit;
+
         let raw_size = u64::try_from(s.raw_bytes.len()).map_err(|_| LpakError::IntegerOverflow)?;
         if raw_size > MAX_SECTION_RAW_BYTES {
             return Err(LpakError::SectionRawSizeExceeded {
@@ -603,9 +677,6 @@ pub fn encode_lpak(
         if s.tag == SectionTag::Sim {
             if kind == PackKind::Chunk {
                 return Err(LpakError::ChunkContainsSimSection);
-            }
-            if sim_hash.is_some() {
-                return Err(LpakError::CoreDuplicateSimSection);
             }
             sim_hash = Some(digest);
         }
