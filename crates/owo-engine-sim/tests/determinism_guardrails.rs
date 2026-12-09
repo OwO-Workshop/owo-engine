@@ -119,7 +119,7 @@ fn run_clippy_probe(
     };
 
     let manifest = format!(
-        "[package]\nname = \"probe_{crate_slug}_{case_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{rand_dep}"
+        "[package]\nname = \"probe_{crate_slug}_{case_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\n{rand_dep}"
     );
     fs::write(probe_root.join("Cargo.toml"), manifest).expect("write probe Cargo.toml");
     fs::write(probe_root.join("clippy.toml"), clippy_toml).expect("write probe clippy.toml");
