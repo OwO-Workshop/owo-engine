@@ -3,11 +3,12 @@
 //! Covers:
 //! - Tier 1 (Unit): Compile-fail / Clippy negative tests proving `f32`, `f64`, `i128`, `u128`,
 //!   `HashMap`, `HashSet`, `SystemTime`, `Instant`, and `rand::thread_rng` fail closed in
-//!   `owo-engine-math` and `owo-engine-sim`.
+//!   `owo-engine-math` (preserving `#![no_std]`) and `owo-engine-sim`.
 //! - Tier 2 (Integration): Workspace member set (exact 9 engine crates) and `games/*` exclusion.
 //! - Tier 3 (Sim): Native host vs. `wasm32-unknown-unknown` feature-resolution parity.
 //! - Tier 4 (Agent Fuzzing): Adversarial lint-bypass cases (type aliases, nested modules,
-//!   import renames, `#[allow(...)]` overrides, trait associated types, and macro expansions).
+//!   import renames, `#[allow(...)]` overrides, trait associated types, and macro expansions)
+//!   in both `owo-engine-math` and `owo-engine-sim`.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -65,12 +66,16 @@ fn run_clippy_probe(
     let lib_src = fs::read_to_string(&source_lib)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", source_lib.display()));
 
-    // Extract the crate's real `#![forbid(...)]` and `#![deny(...)]` lint header so probes
-    // exercise the exact attributes committed in `owo-engine-math` and `owo-engine-sim`.
+    // Extract the crate's real `#![no_std]`, `#![forbid(...)]`, and `#![deny(...)]` attributes so
+    // probes exercise the exact crate-root invariants committed in `math` and `sim`.
     let mut header_lines = Vec::new();
     let mut in_attr = false;
     for line in lib_src.lines() {
         let trimmed = line.trim();
+        if trimmed == "#![no_std]" {
+            header_lines.push(line);
+            continue;
+        }
         if trimmed.starts_with("#![forbid(") || trimmed.starts_with("#![deny(") {
             in_attr = true;
         }
@@ -83,17 +88,19 @@ fn run_clippy_probe(
     }
     assert!(
         !header_lines.is_empty(),
-        "expected #![forbid]/#![deny] header in {}",
+        "expected crate-root lint attributes in {}",
         source_lib.display()
     );
 
-    let probe_root = scratch_root("probes").join(format!("{crate_dir_name}-{case_name}"));
+    let pid = std::process::id();
+    let crate_slug = crate_dir_name.replace('-', "_");
+    let probe_root = scratch_root("probes").join(format!("{crate_slug}_{case_name}_{pid}"));
     let probe_src = probe_root.join("src");
     fs::create_dir_all(&probe_src).expect("create probe src dir");
 
-    // Local stub `rand` crate lets Clippy resolve the real `rand::thread_rng` path offline.
+    // Local stub `rand` crate scoped per probe so parallel tests never race on shared files.
     let rand_dep = if needs_fake_rand {
-        let fake_rand = scratch_root("fake-rand");
+        let fake_rand = probe_root.join("fake-rand");
         let fake_rand_src = fake_rand.join("src");
         fs::create_dir_all(&fake_rand_src).expect("create fake-rand src dir");
         fs::write(
@@ -103,7 +110,7 @@ fn run_clippy_probe(
         .expect("write fake-rand Cargo.toml");
         fs::write(
             fake_rand_src.join("lib.rs"),
-            "pub fn thread_rng() -> u64 { 0 }\npub fn rng() -> u64 { 0 }\n",
+            "#![no_std]\npub fn thread_rng() -> u64 { 0 }\npub fn rng() -> u64 { 0 }\n",
         )
         .expect("write fake-rand lib.rs");
         format!("rand = {{ path = {:?} }}\n", fake_rand.to_string_lossy())
@@ -112,7 +119,7 @@ fn run_clippy_probe(
     };
 
     let manifest = format!(
-        "[package]\nname = \"probe_{case_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{rand_dep}"
+        "[package]\nname = \"probe_{crate_slug}_{case_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{rand_dep}"
     );
     fs::write(probe_root.join("Cargo.toml"), manifest).expect("write probe Cargo.toml");
     fs::write(probe_root.join("clippy.toml"), clippy_toml).expect("write probe clippy.toml");
@@ -152,7 +159,7 @@ fn assert_rejected(
 
 #[test]
 fn tier1_banned_constructs_fail_closed_in_math_and_sim() {
-    let cases: [(&str, &str, bool, &str); 9] = [
+    let no_std_cases: [(&str, &str, bool, &str); 5] = [
         (
             "f32",
             "pub fn bad(x: f32) -> f32 { x }",
@@ -178,30 +185,6 @@ fn tier1_banned_constructs_fail_closed_in_math_and_sim() {
             "disallowed type `u128`",
         ),
         (
-            "hashmap",
-            "pub fn bad() -> std::collections::HashMap<u32, u32> { std::collections::HashMap::new() }",
-            false,
-            "disallowed type `std::collections::HashMap`",
-        ),
-        (
-            "hashset",
-            "pub fn bad() -> std::collections::HashSet<u32> { std::collections::HashSet::new() }",
-            false,
-            "disallowed type `std::collections::HashSet`",
-        ),
-        (
-            "system_time",
-            "pub fn bad() -> std::time::SystemTime { std::time::SystemTime::now() }",
-            false,
-            "disallowed",
-        ),
-        (
-            "instant",
-            "pub fn bad() -> std::time::Instant { std::time::Instant::now() }",
-            false,
-            "disallowed",
-        ),
-        (
             "thread_rng",
             "pub fn bad() -> u64 { rand::thread_rng() }",
             true,
@@ -209,10 +192,49 @@ fn tier1_banned_constructs_fail_closed_in_math_and_sim() {
         ),
     ];
 
+    let std_cases: [(&str, &str, &str); 4] = [
+        (
+            "hashmap",
+            "pub fn bad() -> std::collections::HashMap<u32, u32> { std::collections::HashMap::new() }",
+            "disallowed type `std::collections::HashMap`",
+        ),
+        (
+            "hashset",
+            "pub fn bad() -> std::collections::HashSet<u32> { std::collections::HashSet::new() }",
+            "disallowed type `std::collections::HashSet`",
+        ),
+        (
+            "system_time",
+            "pub fn bad() -> std::time::SystemTime { std::time::SystemTime::now() }",
+            "disallowed",
+        ),
+        (
+            "instant",
+            "pub fn bad() -> std::time::Instant { std::time::Instant::now() }",
+            "disallowed",
+        ),
+    ];
+
     for crate_name in ["owo-engine-math", "owo-engine-sim"] {
-        for (case_name, body, needs_fake_rand, needle) in cases {
+        for (case_name, body, needs_fake_rand, needle) in no_std_cases {
             assert_rejected(crate_name, case_name, body, needs_fake_rand, needle);
         }
+    }
+
+    // In `#![no_std]` `owo-engine-math`, `std::*` fails to resolve at compile time.
+    for (case_name, body, _) in std_cases {
+        assert_rejected(
+            "owo-engine-math",
+            case_name,
+            body,
+            false,
+            "use of unresolved",
+        );
+    }
+
+    // In `owo-engine-sim`, `std::*` non-deterministic types/methods fail Clippy guardrails.
+    for (case_name, body, needle) in std_cases {
+        assert_rejected("owo-engine-sim", case_name, body, false, needle);
     }
 }
 
@@ -230,7 +252,13 @@ fn tier2_workspace_has_exact_nine_crates_and_excludes_games() {
     );
 
     let output = Command::new(cargo_bin())
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
         .current_dir(&root)
         .output()
         .expect("run cargo metadata");
@@ -241,6 +269,13 @@ fn tier2_workspace_has_exact_nine_crates_and_excludes_games() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
 
+    assert_eq!(
+        stdout.matches("\"manifest_path\":").count(),
+        EXPECTED_CRATES.len(),
+        "workspace must contain exactly {} crates (no extra or leaked games/* members)",
+        EXPECTED_CRATES.len()
+    );
+
     let mut found = BTreeSet::new();
     for expected in EXPECTED_CRATES {
         let needle = format!("\"name\":\"{expected}\"");
@@ -250,42 +285,6 @@ fn tier2_workspace_has_exact_nine_crates_and_excludes_games() {
     }
     let expected_set: BTreeSet<&str> = EXPECTED_CRATES.into_iter().collect();
     assert_eq!(found, expected_set, "workspace member crates mismatch");
-
-    // Verify a throwaway games/<title>/Cargo.toml is excluded from the root workspace.
-    let shadow_root = scratch_root("games-exclude-check");
-    let _ = fs::remove_dir_all(&shadow_root);
-    fs::create_dir_all(shadow_root.join("crates/owo-engine-stub/src")).expect("create stub crate");
-    fs::create_dir_all(shadow_root.join("games/smoke-game/src")).expect("create smoke game");
-    fs::write(
-        shadow_root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"games/*\"]\n",
-    )
-    .expect("write shadow Cargo.toml");
-    fs::write(
-        shadow_root.join("crates/owo-engine-stub/Cargo.toml"),
-        "[package]\nname = \"owo-engine-stub\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .expect("write stub Cargo.toml");
-    fs::write(shadow_root.join("crates/owo-engine-stub/src/lib.rs"), "").expect("write stub lib");
-    fs::write(
-        shadow_root.join("games/smoke-game/Cargo.toml"),
-        "[workspace]\n[package]\nname = \"smoke-game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .expect("write game Cargo.toml");
-    fs::write(shadow_root.join("games/smoke-game/src/lib.rs"), "").expect("write game lib");
-
-    let shadow_meta = Command::new(cargo_bin())
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(&shadow_root)
-        .output()
-        .expect("run cargo metadata on shadow workspace");
-    assert!(shadow_meta.status.success(), "shadow metadata failed");
-    let shadow_stdout = String::from_utf8_lossy(&shadow_meta.stdout);
-    assert!(
-        shadow_stdout.contains("\"name\":\"owo-engine-stub\"")
-            && !shadow_stdout.contains("\"name\":\"smoke-game\""),
-        "games/* must be excluded from workspace members"
-    );
 }
 
 #[test]
@@ -310,6 +309,7 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
             "metadata",
             "--format-version",
             "1",
+            "--offline",
             "--filter-platform",
             &host_triple,
         ])
@@ -323,6 +323,7 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
             "metadata",
             "--format-version",
             "1",
+            "--offline",
             "--filter-platform",
             "wasm32-unknown-unknown",
         ])
@@ -331,6 +332,8 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
         .expect("cargo metadata wasm32");
     assert!(wasm_meta.status.success(), "wasm32 metadata failed");
 
+    // shortcut: compares full workspace metadata while all 9 crates are stubs; scope to
+    // owo-engine-{math,sim,script} once platform-specific deps (kira/web-sys/notify) land.
     assert_eq!(
         String::from_utf8_lossy(&native_meta.stdout),
         String::from_utf8_lossy(&wasm_meta.stdout),
@@ -340,7 +343,7 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
 
 #[test]
 fn tier4_adversarial_lint_bypasses_are_rejected() {
-    let adversarial_cases: [(&str, &str, bool, &str); 10] = [
+    let no_std_adversarial: [(&str, &str, bool, &str); 7] = [
         (
             "alias_f32",
             "type Scalar = f32; pub fn bad(x: Scalar) -> Scalar { x }",
@@ -354,34 +357,16 @@ fn tier4_adversarial_lint_bypasses_are_rejected() {
             "disallowed type `i128`",
         ),
         (
-            "alias_hashmap",
-            "type FastMap<K, V> = std::collections::HashMap<K, V>; pub fn bad() -> FastMap<u32, u32> { FastMap::new() }",
-            false,
-            "disallowed type `std::collections::HashMap`",
-        ),
-        (
             "nested_mod_f64",
             "pub mod outer { pub mod inner { pub fn bad(x: f64) -> f64 { x } } }",
             false,
             "disallowed type `f64`",
         ),
         (
-            "import_rename_hashset",
-            "use std::collections::HashSet as Set; pub fn bad() -> Set<u32> { Set::new() }",
-            false,
-            "disallowed type `std::collections::HashSet`",
-        ),
-        (
             "macro_expanded_float_arith",
             "macro_rules! sneaky { () => { pub fn bad() -> bool { (1.0 + 2.0) > 0.0 } }; } sneaky!();",
             false,
             "floating-point arithmetic detected",
-        ),
-        (
-            "macro_expanded_u128_and_map",
-            "macro_rules! sneaky { () => { pub fn bad(x: u128) -> std::collections::HashMap<u128, u128> { let mut m = std::collections::HashMap::new(); m.insert(x, x); m } }; } sneaky!();",
-            false,
-            "disallowed type",
         ),
         (
             "macro_expanded_thread_rng",
@@ -403,7 +388,34 @@ fn tier4_adversarial_lint_bypasses_are_rejected() {
         ),
     ];
 
-    for (case_name, body, needs_fake_rand, needle) in adversarial_cases {
+    let std_adversarial: [(&str, &str, bool, &str); 3] = [
+        (
+            "alias_hashmap",
+            "type FastMap<K, V> = std::collections::HashMap<K, V>; pub fn bad() -> FastMap<u32, u32> { FastMap::new() }",
+            false,
+            "disallowed type `std::collections::HashMap`",
+        ),
+        (
+            "import_rename_hashset",
+            "use std::collections::HashSet as Set; pub fn bad() -> Set<u32> { Set::new() }",
+            false,
+            "disallowed type `std::collections::HashSet`",
+        ),
+        (
+            "macro_expanded_u128_and_map",
+            "macro_rules! sneaky { () => { pub fn bad(x: u128) -> std::collections::HashMap<u128, u128> { let mut m = std::collections::HashMap::new(); m.insert(x, x); m } }; } sneaky!();",
+            false,
+            "disallowed type",
+        ),
+    ];
+
+    for crate_name in ["owo-engine-math", "owo-engine-sim"] {
+        for (case_name, body, needs_fake_rand, needle) in no_std_adversarial {
+            assert_rejected(crate_name, case_name, body, needs_fake_rand, needle);
+        }
+    }
+
+    for (case_name, body, needs_fake_rand, needle) in std_adversarial {
         assert_rejected("owo-engine-sim", case_name, body, needs_fake_rand, needle);
     }
 }

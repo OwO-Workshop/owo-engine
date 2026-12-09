@@ -8,16 +8,3 @@
     clippy::float_cmp_const
 )]
 #![deny(clippy::cast_possible_truncation)]
-
-/// Canonical crate identifier for bootstrap and feature-parity checks.
-pub const CRATE_NAME: &str = "owo-engine-math";
-
-#[cfg(test)]
-mod tests {
-    use super::CRATE_NAME;
-
-    #[test]
-    fn crate_identity_matches_spec() {
-        assert_eq!(CRATE_NAME, "owo-engine-math");
-    }
-}
