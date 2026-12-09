@@ -12,5 +12,8 @@ owo-engine-math = { path = "../owo-engine-math" }
 owo-engine-sim = { path = "../owo-engine-sim" }
 rhai = { version = "1.27", default-features = false, features = ["std", "no_float", "no_time", "no_module", "only_i64"] }
 
+[dev-dependencies]
+bytemuck = { version = "1", default-features = false, features = ["derive"] }
+
 [lints]
 workspace = true

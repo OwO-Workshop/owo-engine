@@ -15,17 +15,27 @@
 )]
 #![deny(clippy::cast_possible_truncation)]
 
+mod command;
 mod config;
 mod error;
 mod host;
 mod map_helpers;
 mod math_bindings;
+mod query;
+mod runtime;
 
+pub use command::{
+    CommandBatch, CommandBufferLimits, CommandValue, ScriptCommand, ScriptId, StampedCommand,
+};
 pub use config::ScriptLimits;
 pub use error::{ScriptError, ScriptErrorCode};
 pub use host::{CompiledScript, EvalReport, ScriptHost};
 pub use owo_engine_math::{Angle, Fixed, FxVec3, WorldCoord};
+pub use query::{QueryValue, ScriptQueryView, ScriptQueryViewBuilder};
 pub use rhai::{Dynamic, Module, Scope};
+pub use runtime::{
+    HookInvocation, HookReport, LifecycleHook, ScriptRuntime, ScriptedInput, ScriptedTickReceipt,
+};
 
 /// Alias for [`WorldCoord`] matching the Rhai `WorldFixed` type name.
 pub type WorldFixed = WorldCoord;

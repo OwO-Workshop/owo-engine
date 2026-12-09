@@ -16,6 +16,14 @@ pub struct CompiledScript {
     ast: AST,
 }
 
+impl CompiledScript {
+    /// Returns `true` if the compiled script defines a function named `name`.
+    #[must_use]
+    pub fn has_fn(&self, name: &str) -> bool {
+        self.ast.iter_functions().any(|f| f.name == name)
+    }
+}
+
 /// Deterministic execution result paired with the exact Rhai op count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalReport<T> {
@@ -77,6 +85,8 @@ impl ScriptHost {
         engine.register_global_module(StandardPackage::new().as_shared_module());
         crate::math_bindings::register_math_types(&mut engine);
         crate::map_helpers::register_ordered_map_helpers(&mut engine);
+        crate::query::register_query_view(&mut engine);
+        crate::command::register_command_buffer(&mut engine);
 
         // Eliminate host stdout/stderr divergence between native and wasm32.
         engine.on_print(|_| {});
