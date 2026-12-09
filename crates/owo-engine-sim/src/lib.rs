@@ -8,21 +8,31 @@
 )]
 #![deny(clippy::cast_possible_truncation)]
 
+mod bisect;
 mod camera;
 mod collision;
 mod driver;
 mod header;
+mod parity;
 mod pool;
 mod snapshot;
 mod tape;
 mod world;
 
+pub use bisect::{
+    BisectError, BisectOutcome, BisectReport, BisectSearch, DivergenceDetail, FieldDiff, WorldDiff,
+    bisect_earliest_divergence, ceil_log2, diff_sim_header, replay_bisect,
+};
 pub use camera::{VisualCamera, VisualCameraMode};
 pub use collision::{
     Aabb, Capsule, ContactFeature, Sphere, SurfaceTag, SweepHit, Triangle, sweep_sphere_triangle,
 };
 pub use driver::{SimDriver, SimError, TickReceipt};
 pub use header::{RngState, SimHeader};
+pub use parity::{
+    CORE_PARITY_DEFAULT_TICKS, CORE_PARITY_MAP_HASH, CORE_PARITY_SEED, CORE_PARITY_TICK_RATE_HZ,
+    CoreParityInput, CoreParityWorld, record_core_parity_tape, verify_core_parity_tape,
+};
 pub use pool::{Pool, PoolError, PoolHandle, PoolPod};
 pub use snapshot::{Snapshot, SnapshotRing};
 pub use tape::{
