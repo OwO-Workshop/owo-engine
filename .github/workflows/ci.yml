@@ -120,9 +120,10 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Setup wasmtime
         uses: bytecodealliance/actions/wasmtime/setup@7ee36389ead2e51422087f820a7e17e39811b05f # main
-      - name: Prefetch locked wasm32-unknown-unknown crates
+      - name: Prefetch locked host and wasm32-unknown-unknown crates
         run: |
           set -euo pipefail
+          cargo fetch --locked
           cargo fetch --locked --target wasm32-unknown-unknown
       - name: Download host target parity artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
