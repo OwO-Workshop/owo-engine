@@ -7,7 +7,7 @@ export LC_ALL=C
 
 # Prefer rustup-managed cargo/rustc in ~/.cargo/bin so rust-toolchain.toml and
 # wasm32-unknown-unknown take precedence over Homebrew cargo.
-if [[ -z "${OWO_CI_NO_CARGO_HOME_PATH:-}" && -x "${HOME}/.cargo/bin/cargo" ]]; then
+if [[ -n "${HOME:-}" && -x "${HOME}/.cargo/bin/cargo" ]]; then
   PATH="${HOME}/.cargo/bin:${PATH}"
   export PATH
 fi
@@ -126,15 +126,13 @@ assert_contained_path() {
   local base="$1"
   local candidate="$2"
   local label="$3"
-  local resolved
-  if [[ -d "$candidate" ]]; then
-    resolved="$(cd -- "$candidate" && pwd -P)"
-  else
-    local parent
-    parent="$(cd -- "$(dirname -- "$candidate")" && pwd -P)"
-    resolved="${parent}/$(basename -- "$candidate")"
+  if [[ -L "$candidate" && ! -e "$candidate" ]]; then
+    die "broken symlink detected for ${label}: ${candidate}" 1
   fi
-  if [[ "$resolved" != "$base" && "$resolved" != "${base}/"* ]]; then
+  local resolved_base resolved_candidate
+  resolved_base="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$base")"
+  resolved_candidate="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$candidate")"
+  if [[ "$resolved_candidate" != "$resolved_base" && "$resolved_candidate" != "${resolved_base}/"* ]]; then
     die "symlink escape detected for ${label}: ${candidate} resolves outside ${base}" 1
   fi
 }
@@ -145,38 +143,44 @@ discover_workspaces() {
   [[ -f "${REPO_ROOT}/Cargo.toml" ]] || die "missing root Cargo.toml in ${REPO_ROOT}" 1
   assert_contained_path "$REPO_ROOT" "${REPO_ROOT}/Cargo.toml" "root Cargo.toml"
   [[ -f "${REPO_ROOT}/Cargo.lock" ]] || die "missing root Cargo.lock in ${REPO_ROOT}" 1
+  assert_contained_path "$REPO_ROOT" "${REPO_ROOT}/Cargo.lock" "root Cargo.lock"
 
   WORKSPACES=("root")
 
   local games_dir="${REPO_ROOT}/games"
-  if [[ -e "$games_dir" ]]; then
-    [[ -d "$games_dir" ]] || die "games path exists but is not a directory: ${games_dir}" 1
+  if [[ -e "$games_dir" || -L "$games_dir" ]]; then
     assert_contained_path "$REPO_ROOT" "$games_dir" "games/"
+    [[ -d "$games_dir" ]] || die "games path exists but is not a directory: ${games_dir}" 1
 
     local entry name
     shopt -s nullglob dotglob
     local entries=("${games_dir}"/*)
     shopt -u nullglob dotglob
 
-    for entry in "${entries[@]}"; do
-      name="$(basename -- "$entry")"
-      if [[ -L "$entry" ]]; then
-        assert_contained_path "$games_dir" "$entry" "games/${name}"
-      fi
-      if [[ -d "$entry" ]]; then
-        if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-          die "unexpected directory name in games/: ${name}" 1
+    if [[ "${#entries[@]}" -gt 0 ]]; then
+      for entry in "${entries[@]}"; do
+        name="$(basename -- "$entry")"
+        if [[ -L "$entry" ]]; then
+          assert_contained_path "$games_dir" "$entry" "games/${name}"
         fi
-        assert_contained_path "$games_dir" "$entry" "games/${name}"
-        local manifest="${entry}/Cargo.toml"
-        [[ -f "$manifest" ]] || die "games/${name} is missing Cargo.toml" 1
-        assert_contained_path "$entry" "$manifest" "games/${name}/Cargo.toml"
-        if ! grep -Eq '^[[:space:]]*\[workspace\][[:space:]]*$' "$manifest"; then
-          die "games/${name}/Cargo.toml must declare [workspace] for feature-unification isolation" 1
+        if [[ -d "$entry" ]]; then
+          if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            die "unexpected directory name in games/: ${name}" 1
+          fi
+          assert_contained_path "$games_dir" "$entry" "games/${name}"
+          local manifest="${entry}/Cargo.toml"
+          [[ -f "$manifest" ]] || die "games/${name} is missing Cargo.toml" 1
+          assert_contained_path "$entry" "$manifest" "games/${name}/Cargo.toml"
+          if [[ -e "${entry}/Cargo.lock" || -L "${entry}/Cargo.lock" ]]; then
+            assert_contained_path "$entry" "${entry}/Cargo.lock" "games/${name}/Cargo.lock"
+          fi
+          if ! grep -Eq '^[[:space:]]*\[workspace\][[:space:]]*(#.*)?$' "$manifest"; then
+            die "games/${name}/Cargo.toml must declare [workspace] for feature-unification isolation" 1
+          fi
+          WORKSPACES+=("games/${name}")
         fi
-        WORKSPACES+=("games/${name}")
-      fi
-    done
+      done
+    fi
   fi
 }
 
@@ -202,10 +206,12 @@ else
   [[ "$local_found" -eq 1 ]] || die "workspace not found: ${WORKSPACE_FILTER}" 1
 fi
 
+# shortcut: validates static parity placeholder fixture in dry-run mode; wire live wasmtime replay runner when sim replay lands
 run_parity_hook() {
   local ws_id="$1"
   local fixture="${REPO_ROOT}/scripts/ci/fixtures/parity-placeholder.json"
   [[ -f "$fixture" ]] || die "missing parity fixture: ${fixture}" 1
+  assert_contained_path "$REPO_ROOT" "$fixture" "parity fixture"
 
   if [[ "$STRICT_HOOKS" -eq 1 ]]; then
     if ! command -v wasmtime >/dev/null 2>&1; then
@@ -220,11 +226,14 @@ from pathlib import Path
 
 fixture_path = Path(sys.argv[1])
 ws_id = sys.argv[2]
-data = json.loads(fixture_path.read_text(encoding="utf-8"))
-if data.get("schema_version") != 1 or data.get("kind") != "wasmtime-parity-placeholder":
+try:
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+except json.JSONDecodeError as exc:
+    raise SystemExit(f"ci.sh: error: malformed parity fixture JSON: {exc}")
+if not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("kind") != "wasmtime-parity-placeholder":
     raise SystemExit("ci.sh: error: invalid parity fixture schema")
 ticks = data.get("ticks")
-if not isinstance(ticks, int) or ticks <= 0:
+if isinstance(ticks, bool) or not isinstance(ticks, int) or ticks <= 0:
     raise SystemExit("ci.sh: error: parity fixture ticks must be positive integer")
 targets = data.get("targets")
 if not isinstance(targets, list) or "wasm32-unknown-unknown" not in targets:
@@ -240,10 +249,12 @@ print(f"ci.sh: [parity] PASS workspace={ws_id} mode=dry-run ticks={ticks} target
 PY
 }
 
+# shortcut: validates static visual placeholder fixture in dry-run mode; wire headless wgpu Metal/Lavapipe capture when render lands
 run_visual_hook() {
   local ws_id="$1"
   local fixture="${REPO_ROOT}/scripts/ci/fixtures/visual-placeholder.json"
   [[ -f "$fixture" ]] || die "missing visual regression fixture: ${fixture}" 1
+  assert_contained_path "$REPO_ROOT" "$fixture" "visual fixture"
 
   local host_os backend
   host_os="$(uname -s)"
@@ -264,19 +275,24 @@ from pathlib import Path
 fixture_path = Path(sys.argv[1])
 ws_id = sys.argv[2]
 backend = sys.argv[3]
-data = json.loads(fixture_path.read_text(encoding="utf-8"))
-if data.get("schema_version") != 1 or data.get("kind") != "visual-regression-placeholder":
+try:
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+except json.JSONDecodeError as exc:
+    raise SystemExit(f"ci.sh: error: malformed visual fixture JSON: {exc}")
+if not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("kind") != "visual-regression-placeholder":
     raise SystemExit("ci.sh: error: invalid visual fixture schema")
 threshold = data.get("ssim_threshold")
-if not isinstance(threshold, (int, float)) or threshold < 0.995 or threshold > 1.0:
+if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or threshold < 0.995 or threshold > 1.0:
     raise SystemExit("ci.sh: error: visual fixture ssim_threshold must be in [0.995, 1.0]")
 scenes = data.get("scenes")
 if not isinstance(scenes, list) or len(scenes) == 0:
     raise SystemExit("ci.sh: error: visual fixture must define at least one scene")
 hex64 = re.compile(r"^[0-9a-f]{64}$")
 for scene in scenes:
+    if not isinstance(scene, dict):
+        raise SystemExit("ci.sh: error: visual fixture scene must be an object")
     ssim = scene.get("expected_ssim")
-    if not isinstance(ssim, (int, float)) or ssim < threshold:
+    if isinstance(ssim, bool) or not isinstance(ssim, (int, float)) or ssim < threshold:
         raise SystemExit(f"ci.sh: error: scene {scene.get('id')} ssim below threshold")
     sha = scene.get("baseline_sha256")
     if not isinstance(sha, str) or not hex64.match(sha):
@@ -293,6 +309,19 @@ should_run() {
 
 BASE_TARGET_DIR="${CARGO_TARGET_DIR:-}"
 
+run_cargo() {
+  local ws_dir="$1"
+  local ws_id="$2"
+  shift 2
+  (
+    cd -- "$ws_dir"
+    if [[ -n "$BASE_TARGET_DIR" ]]; then
+      export CARGO_TARGET_DIR="${BASE_TARGET_DIR}/${ws_id}"
+    fi
+    cargo "$@"
+  )
+}
+
 run_workspace() {
   local ws_id="$1"
   local ws_dir="$REPO_ROOT"
@@ -305,25 +334,20 @@ run_workspace() {
     locked_args=(--locked)
   fi
 
-  local ws_target_env=()
-  if [[ -n "$BASE_TARGET_DIR" ]]; then
-    ws_target_env=(CARGO_TARGET_DIR="${BASE_TARGET_DIR}/${ws_id}")
-  fi
-
   printf 'ci.sh: === workspace: %s ===\n' "$ws_id"
 
   if should_run "fmt"; then
-    (cd -- "$ws_dir" && cargo fmt --all -- --check)
+    run_cargo "$ws_dir" "$ws_id" fmt --all -- --check
     printf 'ci.sh: [fmt] PASS workspace=%s\n' "$ws_id"
   fi
 
   if should_run "clippy"; then
-    (cd -- "$ws_dir" && env "${ws_target_env[@]}" cargo clippy --workspace --all-targets "${locked_args[@]}" -- -D warnings)
+    run_cargo "$ws_dir" "$ws_id" clippy --workspace --all-targets ${locked_args[@]+"${locked_args[@]}"} -- -D warnings
     printf 'ci.sh: [clippy] PASS workspace=%s\n' "$ws_id"
   fi
 
   if should_run "test"; then
-    (cd -- "$ws_dir" && env "${ws_target_env[@]}" cargo test --workspace "${locked_args[@]}")
+    run_cargo "$ws_dir" "$ws_id" test --workspace ${locked_args[@]+"${locked_args[@]}"}
     printf 'ci.sh: [test] PASS workspace=%s\n' "$ws_id"
   fi
 
@@ -333,10 +357,7 @@ run_workspace() {
     if [[ "$ws_id" == "root" && -d "${ws_dir}/crates/owo-engine-daemon" ]]; then
       wasm_args+=(--exclude owo-engine-daemon)
     fi
-    if [[ "${#locked_args[@]}" -gt 0 ]]; then
-      wasm_args+=("${locked_args[@]}")
-    fi
-    (cd -- "$ws_dir" && env "${ws_target_env[@]}" cargo "${wasm_args[@]}")
+    run_cargo "$ws_dir" "$ws_id" "${wasm_args[@]}" ${locked_args[@]+"${locked_args[@]}"}
     printf 'ci.sh: [wasm] PASS workspace=%s\n' "$ws_id"
   fi
 

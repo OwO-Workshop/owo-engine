@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """4-Tier verification suite (RULE-030) for BOOT-04 (root ci.sh):
 - Tier 1 (Unit): Argument parsing, exit-code propagation, and workspace discovery across root & games/*/.
-- Tier 2 (Integration): ./ci.sh exits 0 locally and fails non-zero on injected fmt, determinism clippy,
-  or test failures without leaking Cargo workspace feature unification.
+- Tier 2 (Integration): ./ci.sh exits 0 locally (including with CARGO_TARGET_DIR unset and empty games/)
+  and fails non-zero on injected fmt, determinism clippy, or test failures without leaking Cargo
+  workspace feature unification.
 - Tier 3 (Sim): Dry-run wasmtime parity hook and Metal/Lavapipe visual regression hook execute
   deterministically against placeholder fixtures (and fail closed on --strict-hooks / bad fixtures).
 - Tier 4 (Agent Fuzzing): Adversarial workspace layouts (broken game crate, missing Cargo.toml,
-  non-isolated game workspace, dirty Cargo.lock, symlink escape, unexpected paths) fail fast with
-  clear diagnostics.
+  non-isolated game workspace, dirty Cargo.lock, dir/file/broken symlink escapes, unexpected paths)
+  fail fast with clear diagnostics.
 """
 
 from __future__ import annotations
@@ -22,19 +23,21 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_SCRIPT = REPO_ROOT / "ci.sh"
 
 
-def _base_env(target_dir: Path | None = None) -> dict[str, str]:
+def _base_env(target_dir: Path | None = None, *, unset_target_dir: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     cargo_bin = str(Path.home() / ".cargo" / "bin")
     if Path(cargo_bin).is_dir():
         env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
-    if target_dir is not None:
+    if unset_target_dir:
+        env.pop("CARGO_TARGET_DIR", None)
+    elif target_dir is not None:
         env["CARGO_TARGET_DIR"] = str(target_dir)
     return env
 
@@ -44,12 +47,13 @@ def _run_ci(
     *,
     cwd: Path | None = None,
     target_dir: Path | None = None,
+    unset_target_dir: bool = False,
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(CI_SCRIPT), *args],
         cwd=str(cwd or REPO_ROOT),
-        env=_base_env(target_dir),
+        env=_base_env(target_dir, unset_target_dir=unset_target_dir),
         text=True,
         capture_output=True,
         timeout=timeout,
@@ -68,7 +72,18 @@ def _write_file(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def _create_minimal_rust_repo(root: Path, *, with_game: str | None = None) -> None:
+def _record(checks: list[dict[str, Any]], name: str, fn: Callable[[], None]) -> None:
+    t0 = time.monotonic()
+    fn()
+    checks.append({"name": name, "status": "PASS", "duration_ms": round((time.monotonic() - t0) * 1000, 1)})
+
+
+def _create_minimal_rust_repo(
+    root: Path,
+    *,
+    with_game: str | None = None,
+    game_lockfile: bool = True,
+) -> None:
     """Create a fast, self-contained synthetic repo (zero external crates) with root + optional game."""
     _copy_fixtures(root)
     _write_file(
@@ -148,7 +163,6 @@ workspace = true
 }
 """,
     )
-    # Generate root Cargo.lock cleanly
     subprocess.run(
         ["cargo", "generate-lockfile"],
         cwd=str(root),
@@ -162,7 +176,7 @@ workspace = true
         game_dir = root / "games" / with_game
         _write_file(
             game_dir / "Cargo.toml",
-            f"""[workspace]
+            f"""[workspace] # isolated consumer workspace
 resolver = "2"
 members = ["."]
 
@@ -195,14 +209,15 @@ mod tests {
 }
 """,
         )
-        subprocess.run(
-            ["cargo", "generate-lockfile"],
-            cwd=str(game_dir),
-            env=_base_env(),
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        if game_lockfile:
+            subprocess.run(
+                ["cargo", "generate-lockfile"],
+                cwd=str(game_dir),
+                env=_base_env(),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
 
 def _assert(cond: bool, msg: str) -> None:
@@ -212,11 +227,6 @@ def _assert(cond: bool, msg: str) -> None:
 
 def run_tier_1_unit(scratch: Path) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-
-    def record(name: str, fn: Any) -> None:
-        t0 = time.monotonic()
-        fn()
-        checks.append({"name": name, "status": "PASS", "duration_ms": round((time.monotonic() - t0) * 1000, 1)})
 
     def check_exists_exec() -> None:
         _assert(CI_SCRIPT.is_file(), f"missing {CI_SCRIPT}")
@@ -241,13 +251,17 @@ def run_tier_1_unit(scratch: Path) -> list[dict[str, Any]]:
         res = _run_ci(["--list-workspaces"])
         _assert(res.returncode == 0, f"--list-workspaces failed: {res.stderr}")
         lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-        _assert(lines == ["root"], f"expected ['root'] on real repo, got {lines!r}")
+        expected_games = []
+        games_root = REPO_ROOT / "games"
+        if games_root.is_dir():
+            expected_games = sorted(f"games/{p.name}" for p in games_root.iterdir() if p.is_dir())
+        _assert(lines == ["root", *expected_games], f"expected {['root', *expected_games]!r}, got {lines!r}")
 
         synth = scratch / "unit-discovery"
         _write_file(synth / "Cargo.toml", "[workspace]\nmembers = []\n")
         _write_file(synth / "Cargo.lock", "# lock\n")
         for g in ("zeta-game", "alpha-game"):
-            _write_file(synth / "games" / g / "Cargo.toml", "[workspace]\nmembers = [\".\"]\n")
+            _write_file(synth / "games" / g / "Cargo.toml", "[workspace] # isolated\nmembers = [\".\"]\n")
         res2 = _run_ci(["--repo-root", str(synth), "--list-workspaces"])
         _assert(res2.returncode == 0, f"synthetic --list-workspaces failed: {res2.stderr}")
         lines2 = [ln.strip() for ln in res2.stdout.splitlines() if ln.strip()]
@@ -256,28 +270,32 @@ def run_tier_1_unit(scratch: Path) -> list[dict[str, Any]]:
             f"expected deterministic sorted discovery, got {lines2!r}",
         )
 
+        # Empty games/ directory must not crash under Bash 3.2 `set -u`
+        empty_games = scratch / "unit-empty-games"
+        _write_file(empty_games / "Cargo.toml", "[workspace]\nmembers = []\n")
+        _write_file(empty_games / "Cargo.lock", "# lock\n")
+        (empty_games / "games").mkdir(parents=True)
+        res3 = _run_ci(["--repo-root", str(empty_games), "--list-workspaces"])
+        _assert(res3.returncode == 0, f"empty games/ discovery failed: {res3.stderr}")
+        _assert([ln.strip() for ln in res3.stdout.splitlines() if ln.strip()] == ["root"], f"unexpected: {res3.stdout!r}")
+
     def check_exit_code_propagation() -> None:
         res = _run_ci(["--workspace", "../outside"])
         _assert(res.returncode != 0, "expected non-zero exit for traversal --workspace")
         res2 = _run_ci(["--workspace", "games/does-not-exist"])
         _assert(res2.returncode != 0, "expected non-zero exit for unknown --workspace")
 
-    record("ci_sh_exists_and_executable", check_exists_exec)
-    record("help_flag", check_help)
-    record("unknown_flag_exits_2", check_unknown_arg)
-    record("invalid_stage_exits_2", check_invalid_stage)
-    record("workspace_discovery_root_and_games", check_list_workspaces)
-    record("exit_code_propagation_and_selector_guards", check_exit_code_propagation)
+    _record(checks, "ci_sh_exists_and_executable", check_exists_exec)
+    _record(checks, "help_flag", check_help)
+    _record(checks, "unknown_flag_exits_2", check_unknown_arg)
+    _record(checks, "invalid_stage_exits_2", check_invalid_stage)
+    _record(checks, "workspace_discovery_root_and_games", check_list_workspaces)
+    _record(checks, "exit_code_propagation_and_selector_guards", check_exit_code_propagation)
     return checks
 
 
 def run_tier_2_integration(scratch: Path, target_dir: Path) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-
-    def record(name: str, fn: Any) -> None:
-        t0 = time.monotonic()
-        fn()
-        checks.append({"name": name, "status": "PASS", "duration_ms": round((time.monotonic() - t0) * 1000, 1)})
 
     def check_real_repo_passes() -> None:
         res = _run_ci([], target_dir=target_dir)
@@ -293,6 +311,15 @@ def run_tier_2_integration(scratch: Path, target_dir: Path) -> list[dict[str, An
             f"./ci.sh failed on isolated root + games/demo-game (rc={res.returncode}):\n{res.stdout}\n{res.stderr}",
         )
         _assert("games/demo-game" in res.stdout, f"expected games/demo-game in stdout:\n{res.stdout}")
+
+    def check_unset_target_dir_and_unlocked_game_bash32_safe() -> None:
+        synth = scratch / "integ-bash32-empty-arrays"
+        _create_minimal_rust_repo(synth, with_game="no-lock-game", game_lockfile=False)
+        res = _run_ci(["--repo-root", str(synth), "--only", "test"], unset_target_dir=True)
+        _assert(
+            res.returncode == 0,
+            f"./ci.sh failed with CARGO_TARGET_DIR unset + game without Cargo.lock:\n{res.stdout}\n{res.stderr}",
+        )
 
     def check_injected_fmt_failure() -> None:
         synth = scratch / "integ-fmt-fail"
@@ -336,21 +363,17 @@ mod tests {
         res = _run_ci(["--repo-root", str(synth), "--only", "test"], target_dir=scratch / "target-integ-test")
         _assert(res.returncode != 0, "expected non-zero exit on injected cargo test failure")
 
-    record("real_repo_ci_passes", check_real_repo_passes)
-    record("isolated_game_workspace_no_feature_leak", check_isolated_game_workspace_no_feature_leak)
-    record("injected_fmt_failure_caught", check_injected_fmt_failure)
-    record("injected_clippy_determinism_failure_caught", check_injected_clippy_determinism_failure)
-    record("injected_test_failure_caught", check_injected_test_failure)
+    _record(checks, "real_repo_ci_passes", check_real_repo_passes)
+    _record(checks, "isolated_game_workspace_no_feature_leak", check_isolated_game_workspace_no_feature_leak)
+    _record(checks, "unset_target_dir_and_unlocked_game_bash32_safe", check_unset_target_dir_and_unlocked_game_bash32_safe)
+    _record(checks, "injected_fmt_failure_caught", check_injected_fmt_failure)
+    _record(checks, "injected_clippy_determinism_failure_caught", check_injected_clippy_determinism_failure)
+    _record(checks, "injected_test_failure_caught", check_injected_test_failure)
     return checks
 
 
 def run_tier_3_sim(scratch: Path) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-
-    def record(name: str, fn: Any) -> None:
-        t0 = time.monotonic()
-        fn()
-        checks.append({"name": name, "status": "PASS", "duration_ms": round((time.monotonic() - t0) * 1000, 1)})
 
     def check_parity_hook_deterministic() -> None:
         r1 = _run_ci(["--only", "parity", "--dry-run-hooks"])
@@ -372,9 +395,8 @@ def run_tier_3_sim(scratch: Path) -> list[dict[str, Any]]:
     def check_strict_hooks_fail_closed() -> None:
         r_vis = _run_ci(["--only", "visual", "--strict-hooks"])
         _assert(r_vis.returncode != 0, "expected --only visual --strict-hooks to fail closed without live runner")
-        if shutil.which("wasmtime") is None:
-            r_par = _run_ci(["--only", "parity", "--strict-hooks"])
-            _assert(r_par.returncode != 0, "expected --only parity --strict-hooks to fail closed without wasmtime")
+        r_par = _run_ci(["--only", "parity", "--strict-hooks"])
+        _assert(r_par.returncode != 0, "expected --only parity --strict-hooks to fail closed without live runner")
 
     def check_bad_fixture_fails_closed() -> None:
         synth = scratch / "sim-bad-fixture"
@@ -383,25 +405,20 @@ def run_tier_3_sim(scratch: Path) -> list[dict[str, Any]]:
         _write_file(synth / "Cargo.lock", "# lock\n")
         _write_file(
             synth / "scripts" / "ci" / "fixtures" / "visual-placeholder.json",
-            json.dumps({"schema_version": 1, "kind": "visual-regression-placeholder", "ssim_threshold": 0.5, "scenes": []}),
+            json.dumps({"schema_version": 1, "kind": "visual-regression-placeholder", "ssim_threshold": True, "scenes": []}),
         )
         res = _run_ci(["--repo-root", str(synth), "--only", "visual", "--dry-run-hooks"])
-        _assert(res.returncode != 0, "expected low ssim_threshold fixture to fail closed")
+        _assert(res.returncode != 0, "expected bool/invalid ssim_threshold fixture to fail closed")
 
-    record("parity_hook_deterministic_dry_run", check_parity_hook_deterministic)
-    record("visual_hook_deterministic_dry_run", check_visual_hook_deterministic)
-    record("strict_hooks_fail_closed", check_strict_hooks_fail_closed)
-    record("bad_placeholder_fixture_fails_closed", check_bad_fixture_fails_closed)
+    _record(checks, "parity_hook_deterministic_dry_run", check_parity_hook_deterministic)
+    _record(checks, "visual_hook_deterministic_dry_run", check_visual_hook_deterministic)
+    _record(checks, "strict_hooks_fail_closed", check_strict_hooks_fail_closed)
+    _record(checks, "bad_placeholder_fixture_fails_closed", check_bad_fixture_fails_closed)
     return checks
 
 
 def run_tier_4_fuzz(scratch: Path) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-
-    def record(name: str, fn: Any) -> None:
-        t0 = time.monotonic()
-        fn()
-        checks.append({"name": name, "status": "PASS", "duration_ms": round((time.monotonic() - t0) * 1000, 1)})
 
     def check_broken_game_crate() -> None:
         synth = scratch / "fuzz-broken-game"
@@ -434,15 +451,14 @@ def run_tier_4_fuzz(scratch: Path) -> list[dict[str, Any]]:
     def check_dirty_lockfile() -> None:
         synth = scratch / "fuzz-dirty-lock"
         _create_minimal_rust_repo(synth)
-        # Mutate crate version without regenerating Cargo.lock -> --locked must fail fast
         cargo_toml = synth / "crates" / "owo-engine-math" / "Cargo.toml"
         cargo_toml.write_text(cargo_toml.read_text(encoding="utf-8").replace('version = "0.1.0"', 'version = "0.2.0"'), encoding="utf-8")
         res = _run_ci(["--repo-root", str(synth), "--only", "test"], target_dir=scratch / "target-fuzz-lock")
         _assert(res.returncode != 0, "dirty Cargo.lock must fail fast under --locked")
         _assert("lock" in (res.stdout + res.stderr).lower(), f"expected lockfile diagnostic:\n{res.stderr}")
 
-    def check_symlink_escape() -> None:
-        synth = scratch / "fuzz-symlink"
+    def check_dir_symlink_escape() -> None:
+        synth = scratch / "fuzz-dir-symlink"
         outside = scratch / "outside-target"
         outside.mkdir(parents=True)
         _write_file(outside / "Cargo.toml", "[workspace]\nmembers = []\n")
@@ -451,39 +467,57 @@ def run_tier_4_fuzz(scratch: Path) -> list[dict[str, Any]]:
         (synth / "games").mkdir(parents=True)
         os.symlink(outside, synth / "games" / "escaped")
         res = _run_ci(["--repo-root", str(synth), "--list-workspaces"])
-        _assert(res.returncode != 0, "symlink escape in games/ must fail fast")
+        _assert(res.returncode != 0, "dir symlink escape in games/ must fail fast")
         _assert("symlink" in res.stderr.lower() or "escape" in res.stderr.lower(), f"expected symlink diagnostic: {res.stderr!r}")
+
+    def check_file_and_broken_symlink_escape() -> None:
+        synth = scratch / "fuzz-file-symlink"
+        outside_toml = scratch / "outside-Cargo.toml"
+        _write_file(outside_toml, "[workspace]\nmembers = []\n")
+        _write_file(synth / "Cargo.toml", "[workspace]\nmembers = []\n")
+        _write_file(synth / "Cargo.lock", "# lock\n")
+        (synth / "games" / "sneaky").mkdir(parents=True)
+        os.symlink(outside_toml, synth / "games" / "sneaky" / "Cargo.toml")
+        res = _run_ci(["--repo-root", str(synth), "--list-workspaces"])
+        _assert(res.returncode != 0, "file symlink escape for Cargo.toml must fail fast")
+        _assert("symlink" in res.stderr.lower() or "escape" in res.stderr.lower(), f"expected symlink diagnostic: {res.stderr!r}")
+
+        synth2 = scratch / "fuzz-broken-symlink"
+        _write_file(synth2 / "Cargo.toml", "[workspace]\nmembers = []\n")
+        _write_file(synth2 / "Cargo.lock", "# lock\n")
+        (synth2 / "games").mkdir(parents=True)
+        os.symlink(scratch / "does-not-exist", synth2 / "games" / "dangling")
+        res2 = _run_ci(["--repo-root", str(synth2), "--list-workspaces"])
+        _assert(res2.returncode != 0, "broken symlink in games/ must fail fast")
+        _assert("symlink" in res2.stderr.lower(), f"expected broken symlink diagnostic: {res2.stderr!r}")
 
     def check_unexpected_paths() -> None:
         for bad in ("../etc", "games/../crates", "games/foo/bar", "/abs/path", "games/.hidden"):
             res = _run_ci(["--workspace", bad])
             _assert(res.returncode != 0, f"expected rejection of adversarial --workspace {bad!r}")
 
-    record("broken_game_crate_fails_fast", check_broken_game_crate)
-    record("missing_game_cargo_toml_fails_fast", check_game_dir_missing_cargo_toml)
-    record("non_isolated_game_fails_fast", check_non_isolated_game_missing_workspace_table)
-    record("dirty_lockfile_fails_fast", check_dirty_lockfile)
-    record("symlink_escape_fails_fast", check_symlink_escape)
-    record("unexpected_paths_rejected", check_unexpected_paths)
+    _record(checks, "broken_game_crate_fails_fast", check_broken_game_crate)
+    _record(checks, "missing_game_cargo_toml_fails_fast", check_game_dir_missing_cargo_toml)
+    _record(checks, "non_isolated_game_fails_fast", check_non_isolated_game_missing_workspace_table)
+    _record(checks, "dirty_lockfile_fails_fast", check_dirty_lockfile)
+    _record(checks, "dir_symlink_escape_fails_fast", check_dir_symlink_escape)
+    _record(checks, "file_and_broken_symlink_escape_fails_fast", check_file_and_broken_symlink_escape)
+    _record(checks, "unexpected_paths_rejected", check_unexpected_paths)
     return checks
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="4-tier verification suite for BOOT-04 (root ci.sh)")
     parser.add_argument("--tier", choices=["unit", "integration", "sim", "fuzz", "all"], default="all")
-    parser.add_argument("--scratch-dir", type=Path, default=None, help="Directory for temporary synthetic repos")
+    parser.add_argument("--scratch-dir", type=Path, default=None, help="Parent directory for isolated temporary run subdir")
     parser.add_argument("--target-dir", type=Path, default=None, help="CARGO_TARGET_DIR for real-repo integration check")
     args = parser.parse_args()
 
-    created_temp = False
     if args.scratch_dir is not None:
-        scratch = args.scratch_dir.resolve()
-        if scratch.exists():
-            shutil.rmtree(scratch)
-        scratch.mkdir(parents=True, exist_ok=True)
+        args.scratch_dir.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix="verify-boot-04-", dir=str(args.scratch_dir.resolve())))
     else:
         scratch = Path(tempfile.mkdtemp(prefix="verify-boot-04-"))
-        created_temp = True
 
     target_dir = args.target_dir or (
         Path(os.environ["CARGO_TARGET_DIR"]) if "CARGO_TARGET_DIR" in os.environ else scratch / "target-real"
@@ -510,7 +544,7 @@ def main() -> int:
         print(json.dumps(report, indent=2), file=sys.stderr)
         return 1
     finally:
-        if created_temp and scratch.exists():
+        if scratch.exists():
             shutil.rmtree(scratch, ignore_errors=True)
 
 
