@@ -62,8 +62,13 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
-          ICD_JSON="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
-          test -f "$ICD_JSON"
+          shopt -s nullglob
+          ICDS=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          shopt -u nullglob
+          test "${#ICDS[@]}" -ge 1
+          ICD_JSON="${ICDS[0]}"
+          printf 'Using Lavapipe ICD: %s\n' "$ICD_JSON"
+          printf 'VK_ICD_FILENAMES=%s\n' "$ICD_JSON" >> "$GITHUB_ENV"
           SUMMARY="$(VK_ICD_FILENAMES="$ICD_JSON" vulkaninfo --summary)"
           printf '%s\n' "$SUMMARY"
           grep -qi "llvmpipe" <<< "$SUMMARY"
@@ -73,13 +78,8 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - name: Run root CI orchestrator (./ci.sh)
-        env:
-          BACKEND: ${{ matrix.backend }}
         run: |
           set -euo pipefail
-          if [ "$BACKEND" = "lavapipe" ]; then
-            export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
-          fi
           ./ci.sh
       - name: Record deterministic target parity hash payload
         env:
