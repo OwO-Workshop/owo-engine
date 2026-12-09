@@ -1,7 +1,9 @@
 //! 4-tier verification suite for `owo-engine-script` (`SCRP-01`, `RULE-030`).
 //!
-//! - Tier 1 (Unit): infinite loops, deep recursion, memory bombs, float literals,
-//!   blocked FS/net/clock/eval/import bindings, and invalid zero-cap configs.
+//! - Tier 1 (Unit): infinite loops, deep recursion, memory bombs (runtime,
+//!   compile-time literals, nested cumulative maps, closure captures), float
+//!   literals, blocked FS/net/clock/eval/import bindings, transactional scope
+//!   rollback, and invalid zero-cap configs (all 11 fields).
 //! - Tier 2 (Integration): `BTreeMap`-backed ordered maps, `Scope` & `call_fn`
 //!   round-trips, and safe host extension without weakening sandbox caps.
 //! - Tier 3 (Sim): repeated multi-tick scripted workloads produce bit-exact
@@ -78,13 +80,62 @@ fn tier1_memory_bombs_abort_with_memory_limit() {
         .expect_err("array bomb must abort");
     assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
 
-    // Map growth bomb.
+    // Map growth bomb via index assignment.
     let map_bomb = host
         .compile("let m = #{}; for i in 0..200 { m[\"k\" + i] = i; } m")
         .expect("map bomb compiles");
     let err = host
         .eval_dynamic(&map_bomb)
         .expect_err("map bomb must abort");
+    assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
+
+    // Nested cumulative map bomb (8 outer x 10 inner = 80 > max_map_size 32).
+    let nested_map_bomb = host
+        .compile(
+            r#"
+            let outer = #{};
+            for i in 0..8 {
+                let inner = #{};
+                for j in 0..10 {
+                    inner["v" + j] = j;
+                }
+                outer["g" + i] = inner;
+            }
+            outer
+            "#,
+        )
+        .expect("nested map bomb compiles");
+    let err = host
+        .eval_dynamic(&nested_map_bomb)
+        .expect_err("cumulative nested map bomb must abort");
+    assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
+
+    // Closure-captured oversized map must not escape via FnPtr::curry().
+    let closure_bomb = host
+        .compile("let m = #{}; for i in 0..40 { m[\"k\" + i] = i; } || m")
+        .expect("closure bomb compiles");
+    let err = host
+        .eval_dynamic(&closure_bomb)
+        .expect_err("closure-captured map bomb must abort");
+    assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
+
+    // Compile-time oversized array and map literals fail with MemoryLimitExceeded.
+    let big_arr_lit = format!("[{}]", "1,".repeat(100));
+    let err = host
+        .compile(&big_arr_lit)
+        .expect_err("oversized array literal must fail");
+    assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
+
+    let big_map_lit = format!(
+        "#{{{}}}",
+        (0..40)
+            .map(|i| format!("k{i}: {i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let err = host
+        .compile(&big_map_lit)
+        .expect_err("oversized map literal must fail");
     assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
 
     // Oversized source payload rejected before parsing.
@@ -96,6 +147,27 @@ fn tier1_memory_bombs_abort_with_memory_limit() {
 }
 
 #[test]
+fn tier1_scope_is_transactional_on_post_eval_memory_limit() {
+    let host = ScriptHost::new(tight_limits()).expect("valid tight limits");
+    let script = host
+        .compile("let m = #{}; for i in 0..40 { m[\"k\" + i] = i; } 1")
+        .expect("script compiles");
+
+    let mut scope = Scope::new();
+    scope.push("safe", 7_i64);
+
+    let err = host
+        .eval_with_scope::<i64>(&mut scope, &script)
+        .expect_err("oversized scope binding must abort");
+    assert_eq!(err.code(), ScriptErrorCode::MemoryLimitExceeded);
+    assert_eq!(scope.get_value::<i64>("safe"), Some(7));
+    assert!(
+        scope.get("m").is_none(),
+        "failed eval must not commit oversized binding into caller scope"
+    );
+}
+
+#[test]
 fn tier1_float_literals_abort_with_float_forbidden() {
     let host = ScriptHost::new(tight_limits()).expect("valid tight limits");
 
@@ -104,6 +176,7 @@ fn tier1_float_literals_abort_with_float_forbidden() {
         "0.25 + 1",
         "let y = 3.14159;",
         "let z = 1e5;",
+        "let w = 1E-3;",
     ] {
         let err = host
             .compile(src)
@@ -114,6 +187,13 @@ fn tier1_float_literals_abort_with_float_forbidden() {
             "source `{src}` returned unexpected error: {err}"
         );
     }
+
+    // Invalid numeric property access on a digit-ending identifier is ParseError,
+    // not FloatLiteralForbidden.
+    let err = host
+        .compile("let a1 = #{}; a1.2")
+        .expect_err("invalid property access must fail to compile");
+    assert_eq!(err.code(), ScriptErrorCode::ParseError);
 
     // Legitimate integer method calls and range operators must still work.
     let valid = host
@@ -186,11 +266,39 @@ fn tier1_zero_cap_config_fails_closed() {
             ..ScriptLimits::default()
         },
         ScriptLimits {
+            max_expr_depth: 0,
+            ..ScriptLimits::default()
+        },
+        ScriptLimits {
+            max_function_expr_depth: 0,
+            ..ScriptLimits::default()
+        },
+        ScriptLimits {
+            max_variables: 0,
+            ..ScriptLimits::default()
+        },
+        ScriptLimits {
+            max_functions: 0,
+            ..ScriptLimits::default()
+        },
+        ScriptLimits {
+            max_string_size: 0,
+            ..ScriptLimits::default()
+        },
+        ScriptLimits {
             max_array_size: 0,
             ..ScriptLimits::default()
         },
         ScriptLimits {
+            max_map_size: 0,
+            ..ScriptLimits::default()
+        },
+        ScriptLimits {
             max_source_bytes: 0,
+            ..ScriptLimits::default()
+        },
+        ScriptLimits {
+            max_strings_interned: 0,
             ..ScriptLimits::default()
         },
     ];
@@ -201,13 +309,19 @@ fn tier1_zero_cap_config_fails_closed() {
 }
 
 #[test]
-fn tier1_arithmetic_errors_are_deterministic() {
+fn tier1_arithmetic_errors_and_call_site_positions_are_deterministic() {
     let host = ScriptHost::new(tight_limits()).expect("valid limits");
-    let div_zero = host.compile("10 / 0").expect("div zero compiles");
+    let div_zero = host
+        .compile("fn bad(a) { a / 0 }\nbad(10)")
+        .expect("div zero compiles");
     let err = host
         .eval_dynamic(&div_zero)
         .expect_err("divide by zero must error");
     assert_eq!(err.code(), ScriptErrorCode::ArithmeticError);
+    assert!(
+        err.line().is_some(),
+        "call-site or inner line should be preserved: {err}"
+    );
 
     let overflow = host
         .compile("9223372036854775807 + 1")
@@ -366,14 +480,11 @@ fn tier4_fuzz_hostile_and_malformed_rhai_payloads_hold_caps_zero_panics() {
 
     // Static adversarial payloads: nested closures, huge literals, deep exprs, Unicode & NUL.
     let adversarial: Vec<String> = vec![
-        // Deeply nested expressions.
         format!("{}1{}", "(".repeat(128), ")".repeat(128)),
-        // Nested closures attempting recursion / exhaustion.
         "let f = |x| |y| |z| x + y + z; f.call(1).call(2).call(3)".to_string(),
         "let a = |x| x + 1; let b = |f, x| f.call(f.call(x)); b.call(a, 1)".to_string(),
-        // Huge array literal.
+        "let a = []; let f = || a; a.push(f); a".to_string(),
         format!("[{}]", "1,".repeat(500)),
-        // Huge map literal.
         format!(
             "#{{{}}}",
             (0..100)
@@ -381,20 +492,17 @@ fn tier4_fuzz_hostile_and_malformed_rhai_payloads_hold_caps_zero_panics() {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
-        // Unicode edge cases: zero-width joiners, RTL override, astral emoji, NUL bytes.
+        // Lexical block local map growth stays bounded by max_operations.
+        "{ let m = #{}; for i in 0..10000 { m[\"k\" + i] = i; } } 0".to_string(),
         "let s = \"🦀\u{200D}\u{202E}hello\0world\"; s.len()".to_string(),
         "let \u{202E}x = 1;".to_string(),
         "\0\0\0\0".to_string(),
-        // Malformed syntax / unclosed delimiters.
         "fn f(a, b { loop { [1, 2, #{ a: \"unterminated".to_string(),
-        // Float disguises.
         "1.0".to_string(),
         "0.0".to_string(),
         "1e10".to_string(),
         "1E-3".to_string(),
-        // Mutual recursion stack bomb.
         "fn a(n) { b(n + 1) } fn b(n) { a(n + 1) } a(0)".to_string(),
-        // Nested loop op bomb.
         "let c = 0; for i in 0..1000 { for j in 0..1000 { c += 1; } } c".to_string(),
     ];
 

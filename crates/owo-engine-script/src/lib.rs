@@ -22,7 +22,7 @@ mod host;
 pub use config::ScriptLimits;
 pub use error::{ScriptError, ScriptErrorCode};
 pub use host::{CompiledScript, EvalReport, ScriptHost};
-pub use rhai::{Dynamic, ImmutableString, Module, Scope};
+pub use rhai::{Dynamic, Module, Scope};
 
 /// Deterministic ordered map type used by Rhai object maps (`BTreeMap`).
 pub type OrderedMap = rhai::Map;

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rhai::packages::{Package, StandardPackage};
-use rhai::{AST, Dynamic, Engine, FuncArgs, Module, Scope};
+use rhai::{AST, Dynamic, Engine, FnPtr, FuncArgs, Module, Scope};
 
 use crate::config::ScriptLimits;
 use crate::error::{ScriptError, ScriptErrorCode};
@@ -16,14 +16,6 @@ pub struct CompiledScript {
     ast: AST,
 }
 
-impl CompiledScript {
-    /// Returns a read-only reference to the underlying compiled Rhai AST.
-    #[must_use]
-    pub const fn ast(&self) -> &AST {
-        &self.ast
-    }
-}
-
 /// Deterministic execution result paired with the exact Rhai op count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalReport<T> {
@@ -31,6 +23,14 @@ pub struct EvalReport<T> {
     pub value: T,
     /// Exact number of Rhai VM operations executed (identical on native and `wasm32`).
     pub ops_executed: u64,
+}
+
+/// Cumulative container/string totals tracked across a recursive post-eval walk.
+#[derive(Default)]
+struct SizeTotals {
+    arrays: usize,
+    maps: usize,
+    strings: usize,
 }
 
 /// Sandboxed Rhai (`no_float`) scripting host for native and `wasm32`.
@@ -73,7 +73,6 @@ impl ScriptHost {
         // Block dynamic runtime source evaluation inside the sandbox.
         engine.disable_symbol("eval");
 
-        // Enforce strictly positive execution and memory caps.
         engine.set_max_operations(limits.max_operations);
         engine.set_max_call_levels(limits.max_call_levels);
         engine.set_max_expr_depths(limits.max_expr_depth, limits.max_function_expr_depth);
@@ -155,49 +154,38 @@ impl ScriptHost {
         &self,
         script: &CompiledScript,
     ) -> Result<EvalReport<Dynamic>, ScriptError> {
-        let mut scope = Scope::new();
-        self.eval_dynamic_with_scope(&mut scope, script)
+        self.eval::<Dynamic>(script)
     }
 
     /// Evaluates a compiled script against `scope`, returning a typed result
     /// and the exact number of Rhai operations executed.
+    ///
+    /// Mutations to `scope` are committed only if evaluation and post-eval
+    /// memory cap validation succeed.
     pub fn eval_with_scope<T: Clone + 'static>(
         &self,
         scope: &mut Scope<'_>,
         script: &CompiledScript,
     ) -> Result<EvalReport<T>, ScriptError> {
         self.ops_counter.set(0);
+        let mut working = scope.clone();
         let raw = self
             .engine
-            .eval_ast_with_scope::<Dynamic>(scope, &script.ast)
+            .eval_ast_with_scope::<Dynamic>(&mut working, &script.ast)
             .map_err(|err| ScriptError::from_eval_error(&err))?;
-        self.validate_post_eval(&raw, scope)?;
-        let value = raw.try_cast::<T>().ok_or_else(|| {
-            ScriptError::new(
-                ScriptErrorCode::TypeMismatch,
-                None,
-                None,
-                "script return type did not match requested Rust type",
-            )
-        })?;
-        Ok(EvalReport {
-            value,
-            ops_executed: self.ops_counter.get(),
-        })
-    }
-
-    /// Evaluates a compiled script against `scope`, returning a [`Dynamic`]
-    /// result and the exact number of Rhai operations executed.
-    pub fn eval_dynamic_with_scope(
-        &self,
-        scope: &mut Scope<'_>,
-        script: &CompiledScript,
-    ) -> Result<EvalReport<Dynamic>, ScriptError> {
-        self.eval_with_scope::<Dynamic>(scope, script)
+        self.finish_eval(
+            scope,
+            working,
+            raw,
+            "script return type did not match requested Rust type",
+        )
     }
 
     /// Invokes a named script function on `script` with `args`, returning a
     /// typed result and the exact number of Rhai operations executed.
+    ///
+    /// Mutations to `scope` are committed only if the call and post-eval
+    /// memory cap validation succeed.
     pub fn call_fn<T: Clone + 'static>(
         &self,
         scope: &mut Scope<'_>,
@@ -206,115 +194,121 @@ impl ScriptHost {
         args: impl FuncArgs,
     ) -> Result<EvalReport<T>, ScriptError> {
         self.ops_counter.set(0);
+        let mut working = scope.clone();
         let raw = self
             .engine
-            .call_fn::<Dynamic>(scope, &script.ast, fn_name, args)
+            .call_fn::<Dynamic>(&mut working, &script.ast, fn_name, args)
             .map_err(|err| ScriptError::from_eval_error(&err))?;
-        self.validate_post_eval(&raw, scope)?;
+        self.finish_eval(
+            scope,
+            working,
+            raw,
+            "function return type did not match requested Rust type",
+        )
+    }
+
+    fn finish_eval<'a, T: Clone + 'static>(
+        &self,
+        scope: &mut Scope<'a>,
+        working: Scope<'a>,
+        raw: Dynamic,
+        mismatch_msg: &'static str,
+    ) -> Result<EvalReport<T>, ScriptError> {
+        self.validate_post_eval(&raw, &working)?;
         let value = raw.try_cast::<T>().ok_or_else(|| {
-            ScriptError::new(
-                ScriptErrorCode::TypeMismatch,
-                None,
-                None,
-                "function return type did not match requested Rust type",
-            )
+            ScriptError::new(ScriptErrorCode::TypeMismatch, None, None, mismatch_msg)
         })?;
+        *scope = working;
         Ok(EvalReport {
             value,
             ops_executed: self.ops_counter.get(),
         })
     }
 
-    /// Enforces collection and string size caps on the return value and every
-    /// binding in `scope`, closing Rhai's in-place map-index insertion bypass
-    /// (`m["k"] = v` does not re-check `max_map_size` in Rhai 1.27).
+    // shortcut: Rhai 1.27 `m[k] = v` skips mid-eval `check_data_size` on the
+    // parent map (bounded during execution by `max_operations`); this post-eval
+    // walk enforces cumulative caps on `result`, `scope`, and closure captures.
+    // Upgrade when upstream Rhai checks parent map size on index-set.
     fn validate_post_eval(&self, result: &Dynamic, scope: &Scope<'_>) -> Result<(), ScriptError> {
-        self.validate_dynamic(result, 0)?;
+        let mut totals = SizeTotals::default();
+        self.validate_dynamic(result, 0, &mut totals)?;
         for (_, _, value) in scope.iter_raw() {
-            self.validate_dynamic(value, 0)?;
+            let mut binding_totals = SizeTotals::default();
+            self.validate_dynamic(value, 0, &mut binding_totals)?;
         }
         Ok(())
     }
 
-    fn validate_dynamic(&self, value: &Dynamic, depth: usize) -> Result<(), ScriptError> {
+    fn validate_dynamic(
+        &self,
+        value: &Dynamic,
+        depth: usize,
+        totals: &mut SizeTotals,
+    ) -> Result<(), ScriptError> {
         if depth > self.limits.max_expr_depth {
-            return Err(ScriptError::new(
-                ScriptErrorCode::MemoryLimitExceeded,
-                None,
-                None,
-                "nested value depth exceeded max_expr_depth",
-            ));
+            return Err(memory_limit("nested value depth exceeded max_expr_depth"));
         }
 
         if let Some(s) = value.read_lock::<rhai::ImmutableString>() {
-            if s.len() > self.limits.max_string_size {
-                return Err(ScriptError::new(
-                    ScriptErrorCode::MemoryLimitExceeded,
-                    None,
-                    None,
-                    format!(
-                        "string length {} exceeded max_string_size {}",
-                        s.len(),
-                        self.limits.max_string_size
-                    ),
-                ));
+            totals.strings = totals.strings.saturating_add(s.len());
+            if totals.strings > self.limits.max_string_size {
+                return Err(memory_limit(format!(
+                    "cumulative string length {} exceeded max_string_size {}",
+                    totals.strings, self.limits.max_string_size
+                )));
             }
             return Ok(());
         }
 
         if let Some(arr) = value.read_lock::<rhai::Array>() {
-            if arr.len() > self.limits.max_array_size {
-                return Err(ScriptError::new(
-                    ScriptErrorCode::MemoryLimitExceeded,
-                    None,
-                    None,
-                    format!(
-                        "array length {} exceeded max_array_size {}",
-                        arr.len(),
-                        self.limits.max_array_size
-                    ),
-                ));
+            totals.arrays = totals.arrays.saturating_add(arr.len());
+            if totals.arrays > self.limits.max_array_size {
+                return Err(memory_limit(format!(
+                    "cumulative array size {} exceeded max_array_size {}",
+                    totals.arrays, self.limits.max_array_size
+                )));
             }
             for item in arr.iter() {
-                self.validate_dynamic(item, depth + 1)?;
+                self.validate_dynamic(item, depth + 1, totals)?;
             }
             return Ok(());
         }
 
         if let Some(map) = value.read_lock::<rhai::Map>() {
-            if map.len() > self.limits.max_map_size {
-                return Err(ScriptError::new(
-                    ScriptErrorCode::MemoryLimitExceeded,
-                    None,
-                    None,
-                    format!(
-                        "map size {} exceeded max_map_size {}",
-                        map.len(),
-                        self.limits.max_map_size
-                    ),
-                ));
+            totals.maps = totals.maps.saturating_add(map.len());
+            if totals.maps > self.limits.max_map_size {
+                return Err(memory_limit(format!(
+                    "cumulative map size {} exceeded max_map_size {}",
+                    totals.maps, self.limits.max_map_size
+                )));
             }
             for item in map.values() {
-                self.validate_dynamic(item, depth + 1)?;
+                self.validate_dynamic(item, depth + 1, totals)?;
             }
             return Ok(());
         }
 
-        if let Some(blob) = value.read_lock::<rhai::Blob>()
-            && blob.len() > self.limits.max_array_size
-        {
-            return Err(ScriptError::new(
-                ScriptErrorCode::MemoryLimitExceeded,
-                None,
-                None,
-                format!(
-                    "blob length {} exceeded max_array_size {}",
-                    blob.len(),
-                    self.limits.max_array_size
-                ),
-            ));
+        if let Some(blob) = value.read_lock::<rhai::Blob>() {
+            totals.arrays = totals.arrays.saturating_add(blob.len());
+            if totals.arrays > self.limits.max_array_size {
+                return Err(memory_limit(format!(
+                    "cumulative blob/array size {} exceeded max_array_size {}",
+                    totals.arrays, self.limits.max_array_size
+                )));
+            }
+            return Ok(());
+        }
+
+        if let Some(fn_ptr) = value.read_lock::<FnPtr>() {
+            for captured in fn_ptr.curry() {
+                self.validate_dynamic(captured, depth + 1, totals)?;
+            }
         }
 
         Ok(())
     }
+}
+
+fn memory_limit(detail: impl Into<String>) -> ScriptError {
+    ScriptError::new(ScriptErrorCode::MemoryLimitExceeded, None, None, detail)
 }

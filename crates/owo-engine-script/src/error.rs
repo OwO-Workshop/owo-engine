@@ -113,9 +113,9 @@ impl ScriptError {
     pub(crate) fn from_parse_error(source: &str, err: ParseError) -> Self {
         let (line, column) = position_coords(err.position());
         let code = match err.err_type() {
-            ParseErrorType::ExprTooDeep | ParseErrorType::TooManyFunctions => {
-                ScriptErrorCode::MemoryLimitExceeded
-            }
+            ParseErrorType::ExprTooDeep
+            | ParseErrorType::TooManyFunctions
+            | ParseErrorType::LiteralTooLarge(_, _) => ScriptErrorCode::MemoryLimitExceeded,
             _ if is_float_literal_at(source, err.position()) => {
                 ScriptErrorCode::FloatLiteralForbidden
             }
@@ -126,9 +126,10 @@ impl ScriptError {
 
     pub(crate) fn from_eval_error(err: &EvalAltResult) -> Self {
         // Unwrap nested function-call frames so root sandbox aborts (op limit,
-        // stack overflow, memory cap, arithmetic) keep their exact code.
-        let root = unwrap_eval_error(err);
-        let (line, column) = position_coords(root.position());
+        // stack overflow, memory cap, arithmetic) keep their exact code while
+        // preserving the innermost non-empty source position.
+        let (root, pos) = unwrap_eval_error(err);
+        let (line, column) = position_coords(pos);
         let code = match root {
             EvalAltResult::ErrorTooManyOperations(_) => ScriptErrorCode::OpLimitExceeded,
             EvalAltResult::ErrorStackOverflow(_) => ScriptErrorCode::StackOverflow,
@@ -158,13 +159,6 @@ impl ScriptError {
             | EvalAltResult::ErrorUnboundThis(_)
             | EvalAltResult::ErrorDotExpr(_, _)
             | EvalAltResult::ErrorDataRace(_, _) => ScriptErrorCode::RuntimeError,
-            EvalAltResult::ErrorSystem(_, _)
-            | EvalAltResult::ErrorCustomSyntax(_, _, _)
-            | EvalAltResult::ErrorInFunctionCall(_, _, _, _)
-            | EvalAltResult::ErrorInModule(_, _, _)
-            | EvalAltResult::LoopBreak(_, _, _)
-            | EvalAltResult::Return(_, _)
-            | EvalAltResult::Exit(_, _) => ScriptErrorCode::InternalError,
             _ => ScriptErrorCode::InternalError,
         };
         Self::new(code, line, column, root.to_string())
@@ -185,13 +179,20 @@ impl fmt::Display for ScriptError {
 
 impl std::error::Error for ScriptError {}
 
-fn unwrap_eval_error(mut err: &EvalAltResult) -> &EvalAltResult {
-    while let EvalAltResult::ErrorInFunctionCall(_, _, inner, _)
-    | EvalAltResult::ErrorInModule(_, inner, _) = err
+fn unwrap_eval_error(mut err: &EvalAltResult) -> (&EvalAltResult, Position) {
+    let mut best_pos = err.position();
+    while let EvalAltResult::ErrorInFunctionCall(_, _, inner, call_pos)
+    | EvalAltResult::ErrorInModule(_, inner, call_pos) = err
     {
+        if !call_pos.is_none() {
+            best_pos = *call_pos;
+        }
         err = inner;
+        if !err.position().is_none() {
+            best_pos = err.position();
+        }
     }
-    err
+    (err, best_pos)
 }
 
 fn position_coords(pos: Position) -> (Option<u32>, Option<u32>) {
@@ -200,8 +201,25 @@ fn position_coords(pos: Position) -> (Option<u32>, Option<u32>) {
     (line, col)
 }
 
+/// Returns `true` if `chars[..end]` ends with a standalone integer literal
+/// (not an identifier suffix like `a1`).
+fn preceded_by_integer_literal(chars: &[char], end: usize) -> bool {
+    if end == 0 || !chars[end - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut start = end;
+    while start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '_') {
+        start -= 1;
+    }
+    if start == 0 {
+        return true;
+    }
+    let prev = chars[start - 1];
+    !(prev.is_ascii_alphabetic() || prev == '_')
+}
+
 /// Checks whether a `no_float` parse error at `pos` landed on a float literal
-/// such as `1.5`, `0.25`, `1e5`, or `1E-3` (while allowing `0..5` and `x.abs()`).
+/// such as `1.5`, `0.25`, `1e5`, or `1E-3` (while allowing `0..5`, `x.abs()`, and `a1.2`).
 fn is_float_literal_at(source: &str, pos: Position) -> bool {
     let (Some(line_1), Some(col_1)) = (pos.line(), pos.position()) else {
         return false;
@@ -215,25 +233,24 @@ fn is_float_literal_at(source: &str, pos: Position) -> bool {
         return false;
     }
 
-    // Case 1: `<digit>.<digit>` — Rhai reports position at the digit after `.` or at `.`.
+    // Case 1: `<int>.<digit>` — Rhai reports position at the digit after `.` or at `.`.
     if chars[idx].is_ascii_digit()
         && idx >= 2
         && chars[idx - 1] == '.'
-        && chars[idx - 2].is_ascii_digit()
+        && preceded_by_integer_literal(&chars, idx - 1)
     {
         return true;
     }
     if chars[idx] == '.'
-        && idx >= 1
         && idx + 1 < chars.len()
-        && chars[idx - 1].is_ascii_digit()
         && chars[idx + 1].is_ascii_digit()
+        && preceded_by_integer_literal(&chars, idx)
     {
         return true;
     }
 
-    // Case 2: `<digit>[eE][+-]?<digit>` — Rhai tokenizes `1` then `e5` / `E`.
-    if matches!(chars[idx], 'e' | 'E') && idx >= 1 && chars[idx - 1].is_ascii_digit() {
+    // Case 2: `<int>[eE][+-]?<digit>` — Rhai tokenizes `1` then `e5` / `E`.
+    if matches!(chars[idx], 'e' | 'E') && preceded_by_integer_literal(&chars, idx) {
         let next = chars.get(idx + 1).copied();
         let after = chars.get(idx + 2).copied();
         if next.is_some_and(|c| c.is_ascii_digit())
