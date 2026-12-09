@@ -6,13 +6,17 @@ use std::collections::BTreeMap;
 use bytemuck::{Pod, Zeroable};
 use owo_engine_math::{FxQuat, WorldVec3};
 
+use crate::clut::ClutTexture;
 use crate::error::RenderError;
 use crate::mega_buffer::{MegaBuffer, MeshHandle, VertexLayoutKind};
 use crate::palette::PaletteLut;
 use crate::present::{
-    FrameSignature, IdleTracker, PresentationConfig, build_surface_config, compute_frame_signature,
+    FrameSignature, IdleTracker, PresentationConfig, build_surface_config,
+    compute_frame_signature_with_state,
 };
 use crate::rebase::{CameraState, compute_camera_matrices, model_matrix_camera_relative};
+use crate::retro::{GpuRetroUniform, RetroStylizationConfig};
+use crate::shader_registry::{ShaderRegistry, ShaderReloadReport, hash_wgsl_pair};
 use crate::shadow::{DEFAULT_SHADOW_MAP_SIZE, DirectionalLight, compute_texel_snapped_light_vp};
 use crate::vertex::{PackedVertex8, PackedVertex12};
 
@@ -170,6 +174,14 @@ struct OffscreenTargets {
     depth_view: wgpu::TextureView,
 }
 
+struct RetroTargets {
+    width: u32,
+    height: u32,
+    color_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    post_bg: wgpu::BindGroup,
+}
+
 /// Core `wgpu` v31.x low-poly renderer.
 pub struct CoreRenderer {
     device: wgpu::Device,
@@ -179,22 +191,39 @@ pub struct CoreRenderer {
     config: RendererConfig,
     shadow_map_size: u32,
     shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    post_sampler: wgpu::Sampler,
+    shadow_bgl: wgpu::BindGroupLayout,
+    retro_post_bgl: wgpu::BindGroupLayout,
+    shadow_pipeline_layout: wgpu::PipelineLayout,
+    main_pipeline_layout: wgpu::PipelineLayout,
+    retro_post_pipeline_layout: wgpu::PipelineLayout,
     frame_buffer: wgpu::Buffer,
     palette_buffer: wgpu::Buffer,
+    retro_buffer: wgpu::Buffer,
     frame_palette_bg: wgpu::BindGroup,
     shadow_bg: wgpu::BindGroup,
     shadow_pipeline_12: wgpu::RenderPipeline,
     shadow_pipeline_8: wgpu::RenderPipeline,
     main_pipeline_12: wgpu::RenderPipeline,
     main_pipeline_8: wgpu::RenderPipeline,
+    retro_post_pipeline: wgpu::RenderPipeline,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     mega_buffer: MegaBuffer,
     palette: PaletteLut,
     palette_hash: [u8; 32],
     palette_dirty: bool,
+    clut_texture: ClutTexture,
+    clut_hash: [u8; 32],
+    retro_config: RetroStylizationConfig,
+    retro_hash: [u8; 32],
+    shader_registry: ShaderRegistry,
+    shader_generation: u64,
+    hot_reload_failures: u64,
     idle_tracker: IdleTracker,
     offscreen: Option<OffscreenTargets>,
+    retro_targets: Option<RetroTargets>,
     surface_depth: Option<(u32, u32, wgpu::TextureView)>,
 }
 
@@ -253,9 +282,17 @@ impl CoreRenderer {
         let max_dim = device.limits().max_texture_dimension_2d.min(4096);
         let shadow_map_size = config.shadow_map_size.clamp(64, max_dim);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("owo-core-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        let shader_registry = ShaderRegistry::builtin();
+        let compiled = shader_registry
+            .compile_bundle()
+            .expect("built-in WESL shaders must compile");
+        let main_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("owo-core-main-wesl"),
+            source: wgpu::ShaderSource::Wgsl(compiled.main_wgsl.into()),
+        });
+        let retro_post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("owo-retro-post-wesl"),
+            source: wgpu::ShaderSource::Wgsl(compiled.retro_post_wgsl.into()),
         });
 
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -275,6 +312,22 @@ impl CoreRenderer {
             mapped_at_creation: false,
         });
         queue.write_buffer(&palette_buffer, 0, bytemuck::bytes_of(&palette_uniform));
+
+        let retro_config = RetroStylizationConfig::default();
+        let retro_hash = retro_config.content_hash();
+        let clut_texture = ClutTexture::default_1x1();
+        let clut_hash = clut_texture.content_hash();
+        let retro_uniform =
+            retro_config.to_gpu_uniform([clut_texture.width(), clut_texture.height()], [1, 1]);
+        let retro_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("owo-retro-uniform"),
+            size: core::mem::size_of::<GpuRetroUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&retro_buffer, 0, bytemuck::bytes_of(&retro_uniform));
+
+        let clut_view = upload_clut_texture(&device, &queue, &clut_texture);
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("owo-directional-shadow-map"),
@@ -304,6 +357,17 @@ impl CoreRenderer {
             ..Default::default()
         });
 
+        let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("owo-retro-post-nearest-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
         let frame_palette_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("owo-frame-palette-bgl"),
             entries: &[
@@ -327,11 +391,21 @@ impl CoreRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("owo-shadow-bgl"),
+            label: Some("owo-shadow-clut-bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -349,6 +423,58 @@ impl CoreRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let retro_post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("owo-retro-post-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -364,23 +490,20 @@ impl CoreRenderer {
                     binding: 1,
                     resource: palette_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: retro_buffer.as_entire_binding(),
+                },
             ],
         });
 
-        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("owo-shadow-bg"),
-            layout: &shadow_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-            ],
-        });
+        let shadow_bg = create_shadow_clut_bg(
+            &device,
+            &shadow_bgl,
+            &shadow_view,
+            &shadow_sampler,
+            &clut_view,
+        );
 
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -395,24 +518,31 @@ impl CoreRenderer {
             immediate_size: 0,
         });
 
+        let retro_post_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("owo-retro-post-pipeline-layout"),
+                bind_group_layouts: &[Some(&retro_post_bgl)],
+                immediate_size: 0,
+            });
+
         let shadow_pipeline_12 = create_shadow_pipeline(
             &device,
             &shadow_pipeline_layout,
-            &shader,
+            &main_shader,
             "vs_shadow_12",
             PackedVertex12::layout(),
         );
         let shadow_pipeline_8 = create_shadow_pipeline(
             &device,
             &shadow_pipeline_layout,
-            &shader,
+            &main_shader,
             "vs_shadow_8",
             PackedVertex8::layout(),
         );
         let main_pipeline_12 = create_main_pipeline(
             &device,
             &main_pipeline_layout,
-            &shader,
+            &main_shader,
             "vs_main_12",
             PackedVertex12::layout(),
             color_format,
@@ -420,9 +550,15 @@ impl CoreRenderer {
         let main_pipeline_8 = create_main_pipeline(
             &device,
             &main_pipeline_layout,
-            &shader,
+            &main_shader,
             "vs_main_8",
             PackedVertex8::layout(),
+            color_format,
+        );
+        let retro_post_pipeline = create_retro_post_pipeline(
+            &device,
+            &retro_post_pipeline_layout,
+            &retro_post_shader,
             color_format,
         );
 
@@ -443,22 +579,39 @@ impl CoreRenderer {
             config,
             shadow_map_size,
             shadow_view,
+            shadow_sampler,
+            post_sampler,
+            shadow_bgl,
+            retro_post_bgl,
+            shadow_pipeline_layout,
+            main_pipeline_layout,
+            retro_post_pipeline_layout,
             frame_buffer,
             palette_buffer,
+            retro_buffer,
             frame_palette_bg,
             shadow_bg,
             shadow_pipeline_12,
             shadow_pipeline_8,
             main_pipeline_12,
             main_pipeline_8,
+            retro_post_pipeline,
             instance_buffer,
             instance_capacity: initial_instance_cap,
             mega_buffer,
             palette,
             palette_hash,
             palette_dirty: false,
+            clut_texture,
+            clut_hash,
+            retro_config,
+            retro_hash,
+            shader_registry,
+            shader_generation: 0,
+            hot_reload_failures: 0,
             idle_tracker: IdleTracker::new(),
             offscreen: None,
+            retro_targets: None,
             surface_depth: None,
         }
     }
@@ -527,6 +680,219 @@ impl CoreRenderer {
         }
     }
 
+    /// Active Retro Stylization Suite configuration.
+    #[inline]
+    pub const fn retro_config(&self) -> RetroStylizationConfig {
+        self.retro_config
+    }
+
+    /// Update the render-only Retro Stylization Suite configuration (wakes `0 Hz` idle immediately).
+    pub fn set_retro_config(&mut self, config: RetroStylizationConfig) {
+        let next_hash = config.content_hash();
+        if self.retro_hash != next_hash {
+            self.retro_config = config;
+            self.retro_hash = next_hash;
+            self.idle_tracker.mark_dirty();
+        }
+    }
+
+    /// Active indexed CLUT texture (`R8Uint`, `Nearest` sampling only).
+    #[inline]
+    pub const fn clut_texture(&self) -> &ClutTexture {
+        &self.clut_texture
+    }
+
+    /// Upload and bind a new validated 4-bit/8-bit CLUT texture (`Nearest` sampling only).
+    pub fn set_clut_texture(&mut self, clut: ClutTexture) {
+        let next_hash = clut.content_hash();
+        if self.clut_hash != next_hash {
+            let clut_view = upload_clut_texture(&self.device, &self.queue, &clut);
+            self.shadow_bg = create_shadow_clut_bg(
+                &self.device,
+                &self.shadow_bgl,
+                &self.shadow_view,
+                &self.shadow_sampler,
+                &clut_view,
+            );
+            self.clut_texture = clut;
+            self.clut_hash = next_hash;
+            self.idle_tracker.mark_dirty();
+        }
+    }
+
+    /// Read-only access to the active modular `wesl` [`ShaderRegistry`].
+    #[inline]
+    pub const fn shader_registry(&self) -> &ShaderRegistry {
+        &self.shader_registry
+    }
+
+    /// Monotonically incremented generation counter for successful shader hot-reloads.
+    #[inline]
+    pub const fn shader_generation(&self) -> u64 {
+        self.shader_generation
+    }
+
+    /// Number of rejected shader hot-reload attempts (prior pipeline stayed active).
+    #[inline]
+    pub const fn hot_reload_failures(&self) -> u64 {
+        self.hot_reload_failures
+    }
+
+    /// Crash-free atomic hot-reload of a modular `wesl` shader module (e.g. `"main"`, `"common"`,
+    /// `"lighting"`, `"clut"`, `"retro_post"`), guarded by `device.push_error_scope`.
+    ///
+    /// On WESL compile error or `wgpu` validation/internal error, the prior pipelines and registry
+    /// remain completely untouched and active.
+    pub async fn hot_reload_shader_module_async(
+        &mut self,
+        module_name: &str,
+        wesl_source: &str,
+    ) -> Result<ShaderReloadReport, RenderError> {
+        let candidate_registry = match self.shader_registry.with_module(module_name, wesl_source) {
+            Ok(reg) => reg,
+            Err(err) => {
+                self.hot_reload_failures = self.hot_reload_failures.saturating_add(1);
+                return Err(err);
+            }
+        };
+        let bundle = match candidate_registry.compile_bundle() {
+            Ok(b) => b,
+            Err(err) => {
+                self.hot_reload_failures = self.hot_reload_failures.saturating_add(1);
+                return Err(err);
+            }
+        };
+        self.hot_reload_wgsl_inner_async(
+            &bundle.main_wgsl,
+            Some(&bundle.retro_post_wgsl),
+            Some(candidate_registry),
+        )
+        .await
+    }
+
+    /// Synchronous native wrapper for [`Self::hot_reload_shader_module_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hot_reload_shader_module(
+        &mut self,
+        module_name: &str,
+        wesl_source: &str,
+    ) -> Result<ShaderReloadReport, RenderError> {
+        pollster::block_on(self.hot_reload_shader_module_async(module_name, wesl_source))
+    }
+
+    /// Crash-free atomic hot-reload of raw WGSL directly against `device.push_error_scope`.
+    ///
+    /// Keeps prior pipelines active if WGSL syntax, entry points, or bind-group layouts fail validation.
+    pub async fn hot_reload_raw_wgsl_async(
+        &mut self,
+        main_wgsl: &str,
+        retro_post_wgsl: Option<&str>,
+    ) -> Result<ShaderReloadReport, RenderError> {
+        self.hot_reload_wgsl_inner_async(main_wgsl, retro_post_wgsl, None)
+            .await
+    }
+
+    /// Synchronous native wrapper for [`Self::hot_reload_raw_wgsl_async`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hot_reload_raw_wgsl(
+        &mut self,
+        main_wgsl: &str,
+        retro_post_wgsl: Option<&str>,
+    ) -> Result<ShaderReloadReport, RenderError> {
+        pollster::block_on(self.hot_reload_raw_wgsl_async(main_wgsl, retro_post_wgsl))
+    }
+
+    async fn hot_reload_wgsl_inner_async(
+        &mut self,
+        main_wgsl: &str,
+        retro_post_wgsl: Option<&str>,
+        next_registry: Option<ShaderRegistry>,
+    ) -> Result<ShaderReloadReport, RenderError> {
+        let internal_scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let main_shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("owo-hot-reload-main"),
+                source: wgpu::ShaderSource::Wgsl(main_wgsl.into()),
+            });
+        let shadow_pipeline_12 = create_shadow_pipeline(
+            &self.device,
+            &self.shadow_pipeline_layout,
+            &main_shader,
+            "vs_shadow_12",
+            PackedVertex12::layout(),
+        );
+        let shadow_pipeline_8 = create_shadow_pipeline(
+            &self.device,
+            &self.shadow_pipeline_layout,
+            &main_shader,
+            "vs_shadow_8",
+            PackedVertex8::layout(),
+        );
+        let main_pipeline_12 = create_main_pipeline(
+            &self.device,
+            &self.main_pipeline_layout,
+            &main_shader,
+            "vs_main_12",
+            PackedVertex12::layout(),
+            self.color_format,
+        );
+        let main_pipeline_8 = create_main_pipeline(
+            &self.device,
+            &self.main_pipeline_layout,
+            &main_shader,
+            "vs_main_8",
+            PackedVertex8::layout(),
+            self.color_format,
+        );
+        let candidate_post = retro_post_wgsl.map(|post_src| {
+            let post_shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("owo-hot-reload-retro-post"),
+                    source: wgpu::ShaderSource::Wgsl(post_src.into()),
+                });
+            create_retro_post_pipeline(
+                &self.device,
+                &self.retro_post_pipeline_layout,
+                &post_shader,
+                self.color_format,
+            )
+        });
+
+        let validation_err = validation_scope.pop().await;
+        let internal_err = internal_scope.pop().await;
+        if let Some(err) = validation_err.or(internal_err) {
+            self.hot_reload_failures = self.hot_reload_failures.saturating_add(1);
+            return Err(RenderError::ShaderHotReload(err.to_string()));
+        }
+
+        // Atomic swap: only reached when every candidate module and pipeline validated cleanly.
+        self.shadow_pipeline_12 = shadow_pipeline_12;
+        self.shadow_pipeline_8 = shadow_pipeline_8;
+        self.main_pipeline_12 = main_pipeline_12;
+        self.main_pipeline_8 = main_pipeline_8;
+        if let Some(post_pipe) = candidate_post {
+            self.retro_post_pipeline = post_pipe;
+        }
+        let report_hash = next_registry
+            .as_ref()
+            .map(ShaderRegistry::source_hash)
+            .unwrap_or_else(|| hash_wgsl_pair(main_wgsl, retro_post_wgsl.unwrap_or("")));
+        if let Some(reg) = next_registry {
+            self.shader_registry = reg;
+        }
+        self.shader_generation = self.shader_generation.saturating_add(1);
+        self.idle_tracker.mark_dirty();
+
+        Ok(ShaderReloadReport {
+            generation: self.shader_generation,
+            wgsl_hash: report_hash,
+        })
+    }
+
     /// Configure a `wgpu::Surface` for 120 Hz Metal / WebGPU presentation.
     ///
     /// Returns `Ok(false)` when `width == 0 || height == 0` (safe zero-viewport no-op).
@@ -588,12 +954,16 @@ impl CoreRenderer {
         }
 
         let (batches, gpu_instances, total_tris) = self.prepare_batches(&clamped_frame)?;
-        self.upload_frame_state(&clamped_frame, &gpu_instances);
+        let internal_dims = self.resolve_internal_dims(width, height);
+        self.upload_frame_state(&clamped_frame, &gpu_instances, internal_dims);
 
         let (color_view, depth_view) = {
             let targets = self.ensure_offscreen_targets(width, height);
             (targets.color_view.clone(), targets.depth_view.clone())
         };
+        if self.retro_config.needs_post_pass() {
+            self.ensure_retro_targets(internal_dims[0], internal_dims[1]);
+        }
 
         let stats = self.encode_and_submit(
             &color_view,
@@ -677,7 +1047,11 @@ impl CoreRenderer {
         let mut sized_frame = *frame;
         sized_frame.camera.viewport = [tex_w, tex_h];
         let (batches, gpu_instances, total_tris) = self.prepare_batches(&sized_frame)?;
-        self.upload_frame_state(&sized_frame, &gpu_instances);
+        let internal_dims = self.resolve_internal_dims(tex_w, tex_h);
+        self.upload_frame_state(&sized_frame, &gpu_instances, internal_dims);
+        if self.retro_config.needs_post_pass() {
+            self.ensure_retro_targets(internal_dims[0], internal_dims[1]);
+        }
 
         let stats = self.encode_and_submit(
             &color_view,
@@ -697,14 +1071,23 @@ impl CoreRenderer {
 
     fn compute_signature(&self, frame: &SceneFrame<'_>) -> FrameSignature {
         let cap = frame.instances.len().min(MAX_INSTANCES_PER_FRAME);
-        compute_frame_signature(
+        compute_frame_signature_with_state(
             &frame.camera,
             &frame.light,
             frame.clear_color,
             &self.palette_hash,
             self.mega_buffer.generation(),
+            &self.retro_hash,
+            &self.clut_hash,
+            self.shader_generation,
             &frame.instances[..cap],
         )
+    }
+
+    fn resolve_internal_dims(&self, output_w: u32, output_h: u32) -> [u32; 2] {
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(4096);
+        let [w, h] = self.retro_config.internal_resolution([output_w, output_h]);
+        [w.clamp(1, max_dim), h.clamp(1, max_dim)]
     }
 
     fn prepare_batches(
@@ -769,7 +1152,12 @@ impl CoreRenderer {
         Ok((batches, gpu_instances, total_tris))
     }
 
-    fn upload_frame_state(&mut self, frame: &SceneFrame<'_>, gpu_instances: &[GpuInstance]) {
+    fn upload_frame_state(
+        &mut self,
+        frame: &SceneFrame<'_>,
+        gpu_instances: &[GpuInstance],
+        internal_dims: [u32; 2],
+    ) {
         self.mega_buffer.sync_to_gpu(&self.queue);
         if self.palette_dirty {
             let pal = self.palette.to_gpu_uniform();
@@ -837,6 +1225,12 @@ impl CoreRenderer {
         };
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+        let retro_uniform = self.retro_config.to_gpu_uniform(
+            [self.clut_texture.width(), self.clut_texture.height()],
+            internal_dims,
+        );
+        self.queue
+            .write_buffer(&self.retro_buffer, 0, bytemuck::bytes_of(&retro_uniform));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -896,6 +1290,15 @@ impl CoreRenderer {
             }
         }
 
+        let use_post_pass = self.retro_config.needs_post_pass() && self.retro_targets.is_some();
+        let (main_color_view, main_depth_view) = if let Some(rt) = self.retro_targets.as_ref()
+            && use_post_pass
+        {
+            (&rt.color_view, &rt.depth_view)
+        } else {
+            (color_view, depth_view)
+        };
+
         // Pass 2: Main camera-relative color + depth pass with shadow lookup.
         {
             let cc = [
@@ -923,7 +1326,7 @@ impl CoreRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("owo-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
+                    view: main_color_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -937,7 +1340,7 @@ impl CoreRenderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
+                    view: main_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -965,6 +1368,30 @@ impl CoreRenderer {
                     &self.main_pipeline_8,
                 );
             }
+        }
+
+        // Pass 3 (optional): Retro Stylization fullscreen post-process (low-res Nearest upscale, outlines, 4x4 Bayer dither).
+        if use_post_pass && let Some(rt) = self.retro_targets.as_ref() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("owo-retro-post-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.retro_post_pipeline);
+            pass.set_bind_group(0, &rt.post_bg, &[]);
+            pass.draw(0..3, 0..1);
+            main_draws = main_draws.saturating_add(1);
         }
 
         self.queue.submit(core::iter::once(encoder.finish()));
@@ -1015,6 +1442,68 @@ impl CoreRenderer {
             });
         }
         self.offscreen.as_ref().unwrap()
+    }
+
+    fn ensure_retro_targets(&mut self, width: u32, height: u32) {
+        let needs_recreate = match &self.retro_targets {
+            Some(t) => t.width != width || t.height != height,
+            None => true,
+        };
+        if needs_recreate {
+            let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("owo-retro-internal-color"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.color_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_tex = create_sampled_depth_texture(
+                &self.device,
+                width,
+                height,
+                "owo-retro-internal-depth",
+            );
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let post_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("owo-retro-post-bg"),
+                layout: &self.retro_post_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.retro_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.post_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
+                    },
+                ],
+            });
+            self.retro_targets = Some(RetroTargets {
+                width,
+                height,
+                color_view,
+                depth_view,
+                post_bg,
+            });
+        }
     }
 
     fn ensure_surface_depth(&mut self, width: u32, height: u32) -> &wgpu::TextureView {
@@ -1141,6 +1630,139 @@ fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
         size: (cap * core::mem::size_of::<GpuInstance>()) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
+    })
+}
+
+fn upload_clut_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    clut: &ClutTexture,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("owo-clut-indexed-texture"),
+        size: wgpu::Extent3d {
+            width: clut.width(),
+            height: clut.height(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        clut.indices(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(clut.width()),
+            rows_per_image: Some(clut.height()),
+        },
+        wgpu::Extent3d {
+            width: clut.width(),
+            height: clut.height(),
+            depth_or_array_layers: 1,
+        },
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_shadow_clut_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    clut_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("owo-shadow-clut-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(clut_view),
+            },
+        ],
+    })
+}
+
+fn create_sampled_depth_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+fn create_retro_post_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("owo-retro-post-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_retro_post"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_retro_post"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
     })
 }
 

@@ -183,6 +183,32 @@ pub fn compute_frame_signature(
     mega_generation: u64,
     instances: &[DrawInstance],
 ) -> FrameSignature {
+    compute_frame_signature_with_state(
+        camera,
+        light,
+        clear_color,
+        palette_hash,
+        mega_generation,
+        &[0u8; 32],
+        &[0u8; 32],
+        0,
+        instances,
+    )
+}
+
+/// Extended zero-allocation frame signature including retro stylization, CLUT texture, and shader generation.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_frame_signature_with_state(
+    camera: &CameraState,
+    light: &DirectionalLight,
+    clear_color: [f32; 4],
+    palette_hash: &[u8; 32],
+    mega_generation: u64,
+    retro_hash: &[u8; 32],
+    clut_hash: &[u8; 32],
+    shader_generation: u64,
+    instances: &[DrawInstance],
+) -> FrameSignature {
     let mut h = blake3::Hasher::new();
     // Camera
     h.update(&camera.world_pos.x.to_bits().to_le_bytes());
@@ -215,9 +241,12 @@ pub fn compute_frame_signature(
         h.update(&canonical_f32_bits(v).to_le_bytes());
     }
 
-    // Palette + MegaBuffer generation
+    // Palette + MegaBuffer generation + Retro/CLUT/Shader state
     h.update(palette_hash);
     h.update(&mega_generation.to_le_bytes());
+    h.update(retro_hash);
+    h.update(clut_hash);
+    h.update(&shader_generation.to_le_bytes());
 
     // Instances
     h.update(&(instances.len() as u64).to_le_bytes());

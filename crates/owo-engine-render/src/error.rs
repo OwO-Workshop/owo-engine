@@ -28,6 +28,12 @@ pub enum RenderError {
     GpuValidation(String),
     /// Offscreen RGBA8 readback failed.
     ReadbackFailed(String),
+    /// WESL shader module composition or syntax error.
+    ShaderCompile(String),
+    /// Atomic shader hot-reload failed GPU validation (prior pipeline preserved).
+    ShaderHotReload(String),
+    /// CLUT texture violated power-of-two, `<= 128x128`, 4/8-bit, or `Nearest` constraints.
+    InvalidClutTexture(String),
 }
 
 impl fmt::Display for RenderError {
@@ -57,6 +63,14 @@ impl fmt::Display for RenderError {
             }
             Self::GpuValidation(msg) => write!(f, "wgpu validation error: {msg}"),
             Self::ReadbackFailed(msg) => write!(f, "offscreen readback failed: {msg}"),
+            Self::ShaderCompile(msg) => write!(f, "wesl shader compile error: {msg}"),
+            Self::ShaderHotReload(msg) => {
+                write!(
+                    f,
+                    "shader hot-reload rejected (prior pipeline active): {msg}"
+                )
+            }
+            Self::InvalidClutTexture(msg) => write!(f, "invalid CLUT texture: {msg}"),
         }
     }
 }
