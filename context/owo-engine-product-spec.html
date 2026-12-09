@@ -1,0 +1,2320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Product Design &amp; Engine Specification: OwO Engine — OwO-Workshop/owo-spec#25</title>
+<style>
+  :root {
+    --bg: #f7f6f2;
+    --sheet: #ffffff;
+    --surface-alt: #f2efe8;
+    --surface-code: #1c1917;
+    --border: #e6e0d6;
+    --border-strong: #d3cabd;
+    --ink: #1c1917;
+    --ink-muted: #57534e;
+    --ink-subtle: #78716c;
+    --accent: #b45309;
+    --accent-hover: #92400e;
+    --accent-soft: #fef3c7;
+    --accent-border: #f59e0b;
+
+    --danger-ink: #991b1b;
+    --danger-bg: #fef2f2;
+    --danger-border: #fecaca;
+
+    --warn-ink: #92400e;
+    --warn-bg: #fffbeb;
+    --warn-border: #fde68a;
+
+    --ok-ink: #166534;
+    --ok-bg: #f0fdf4;
+    --ok-border: #bbf7d0;
+
+    --info-ink: #1e40af;
+    --info-bg: #eff6ff;
+    --info-border: #bfdbfe;
+
+    --purple-ink: #6b21a8;
+    --purple-bg: #faf5ff;
+    --purple-border: #e9d5ff;
+
+    --radius: 10px;
+    --radius-sm: 6px;
+    --shadow-sm: 0 1px 2px rgba(28, 25, 23, 0.05);
+    --shadow: 0 2px 10px rgba(28, 25, 23, 0.06);
+
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --toc-w: 256px;
+    --topbar-h: 58px;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    line-height: 1.6;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+  }
+
+  /* Top Status Bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 120;
+    height: var(--topbar-h);
+    background: rgba(247, 246, 242, 0.95);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .topbar-inner {
+    max-width: 1320px;
+    height: 100%;
+    margin: 0 auto;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .status-badge {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .topbar-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border-strong);
+    background: var(--sheet);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .btn:hover {
+    background: var(--surface-alt);
+    border-color: var(--ink-subtle);
+  }
+
+  .btn-accent {
+    background: var(--accent);
+    color: #ffffff;
+    border-color: var(--accent);
+  }
+
+  .btn-accent:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  /* Page Shell: Sticky Left TOC + Spec Sheet */
+  .layout-shell {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 24px 24px 64px;
+    display: grid;
+    grid-template-columns: var(--toc-w) minmax(0, 1fr);
+    gap: 28px;
+    align-items: start;
+  }
+
+  /* Left TOC Sidebar */
+  .toc-sidebar {
+    position: sticky;
+    top: calc(var(--topbar-h) + 20px);
+    max-height: calc(100vh - var(--topbar-h) - 40px);
+    overflow-y: auto;
+    background: var(--sheet);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 14px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .toc-heading {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ink-subtle);
+    padding: 0 8px 10px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .toc-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .toc-list li {
+    margin: 0 0 2px;
+  }
+
+  .toc-link {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    text-decoration: none;
+    color: var(--ink-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.35;
+    border-left: 2.5px solid transparent;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .toc-link:hover {
+    background: var(--surface-alt);
+    color: var(--ink);
+  }
+
+  .toc-link.active {
+    background: var(--accent-soft);
+    color: var(--accent-hover);
+    border-left-color: var(--accent);
+    font-weight: 700;
+  }
+
+  .toc-sec {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .toc-meta {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--ink-subtle);
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .toc-meta div {
+    margin-bottom: 4px;
+  }
+
+  /* Spec Sheet Document */
+  .spec-sheet {
+    background: var(--sheet);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 36px 42px 48px;
+    box-shadow: var(--shadow);
+    min-width: 0;
+  }
+
+  .spec-header {
+    padding-bottom: 24px;
+    margin-bottom: 28px;
+    border-bottom: 2px solid var(--border);
+  }
+
+  .spec-kicker {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    margin-bottom: 6px;
+  }
+
+  .spec-header h1 {
+    margin: 0 0 10px;
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    color: var(--ink);
+  }
+
+  .spec-abstract {
+    margin: 0 0 16px;
+    font-size: 15px;
+    color: var(--ink-muted);
+    max-width: 80ch;
+  }
+
+  .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* Section Styling */
+  .spec-section {
+    padding-top: 28px;
+    margin-top: 28px;
+    border-top: 1px solid var(--border);
+    scroll-margin-top: calc(var(--topbar-h) + 18px);
+  }
+
+  .spec-section:first-of-type {
+    padding-top: 0;
+    margin-top: 0;
+    border-top: none;
+  }
+
+  .sec-label {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+
+  .spec-section h2 {
+    margin: 0 0 12px;
+    font-size: 21px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    line-height: 1.25;
+  }
+
+  h3 {
+    margin: 20px 0 8px;
+    font-size: 15.5px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  h4 {
+    margin: 0 0 6px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  p { margin: 0 0 10px; }
+  p:last-child { margin-bottom: 0; }
+
+  ul, ol {
+    margin: 0 0 12px;
+    padding-left: 20px;
+  }
+
+  li { margin-bottom: 5px; }
+  li:last-child { margin-bottom: 0; }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: var(--ink);
+  }
+
+  /* Pills */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+
+  .pill.danger { background: var(--danger-bg); color: var(--danger-ink); border-color: var(--danger-border); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-border); }
+  .pill.ok { background: var(--ok-bg); color: var(--ok-ink); border-color: var(--ok-border); }
+  .pill.info { background: var(--info-bg); color: var(--info-ink); border-color: var(--info-border); }
+  .pill.purple { background: var(--purple-bg); color: var(--purple-ink); border-color: var(--purple-border); }
+  .pill.brass { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+
+  /* Callouts */
+  .callout {
+    border-radius: var(--radius);
+    padding: 14px 18px;
+    margin: 14px 0 18px;
+    border: 1px solid var(--border);
+    border-left-width: 4px;
+    background: var(--bg);
+  }
+
+  .callout-title {
+    font-weight: 700;
+    font-size: 13.5px;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .callout.danger {
+    background: var(--danger-bg);
+    border-color: var(--danger-border);
+    border-left-color: var(--danger-ink);
+  }
+  .callout.danger .callout-title { color: var(--danger-ink); }
+
+  .callout.warn {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    border-left-color: var(--accent);
+  }
+  .callout.warn .callout-title { color: var(--warn-ink); }
+
+  .callout.ok {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    border-left-color: var(--ok-ink);
+  }
+  .callout.ok .callout-title { color: var(--ok-ink); }
+
+  .callout.info {
+    background: var(--info-bg);
+    border-color: var(--info-border);
+    border-left-color: var(--info-ink);
+  }
+  .callout.info .callout-title { color: var(--info-ink); }
+
+  /* Grids & Cards */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 14px;
+    margin: 12px 0 16px;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 14px;
+    margin: 12px 0 16px;
+  }
+
+  .card {
+    background: #fcfbf9;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px 17px;
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+
+  .card-head h4 { margin: 0; }
+
+  /* Tables */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--sheet);
+    margin: 12px 0 18px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    text-align: left;
+  }
+
+  thead th {
+    background: var(--surface-alt);
+    color: var(--ink-muted);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border-strong);
+    white-space: nowrap;
+  }
+
+  tbody td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(247, 246, 242, 0.7); }
+  .row-hl { background: #fffbeb; }
+
+  /* Code Blocks */
+  .code-block {
+    background: var(--surface-code);
+    color: #f5f5f4;
+    border-radius: var(--radius);
+    overflow: hidden;
+    margin: 12px 0 18px;
+    border: 1px solid #292524;
+  }
+
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 14px;
+    background: #292524;
+    border-bottom: 1px solid #3f3a36;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #a8a29e;
+    gap: 10px;
+  }
+
+  .copy-btn {
+    appearance: none;
+    background: #44403c;
+    color: #f5f5f4;
+    border: 1px solid #57534e;
+    border-radius: 5px;
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .copy-btn:hover { background: #57534e; }
+  .copy-btn.copied {
+    background: #166534;
+    border-color: #22c55e;
+    color: #ffffff;
+  }
+
+  .code-block pre {
+    margin: 0;
+    padding: 13px 16px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    tab-size: 2;
+  }
+
+  .code-block code {
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font-size: inherit;
+  }
+
+  /* Diagram Frame */
+  .diagram-frame {
+    background: var(--sheet);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    margin: 16px 0 20px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .diagram-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    background: var(--surface-alt);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .diagram-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .diagram-slot {
+    padding: 14px;
+    overflow-x: auto;
+    background: #fcfbf9;
+    display: flex;
+    justify-content: center;
+  }
+
+  .diagram-slot svg {
+    max-width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  /* Phase Cards & Decisions */
+  .phase-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+    margin: 12px 0 18px;
+  }
+
+  .phase-card {
+    background: #fcfbf9;
+    border: 1px solid var(--border);
+    border-top: 4px solid var(--accent);
+    border-radius: var(--radius);
+    padding: 14px;
+  }
+
+  .phase-card.p0 { border-top-color: #1c1917; }
+  .phase-card.p1 { border-top-color: #b45309; }
+  .phase-card.p2 { border-top-color: #1e40af; }
+  .phase-card.p3 { border-top-color: #166534; }
+
+  .phase-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+
+  .phase-tag {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 800;
+  }
+
+  .gate-row {
+    display: flex;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: #fcfbf9;
+    margin-bottom: 10px;
+    align-items: flex-start;
+  }
+
+  .gate-num {
+    flex: 0 0 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .muted { color: var(--ink-muted); }
+  .small { font-size: 12.8px; }
+
+  .spec-footer {
+    margin-top: 32px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--ink-subtle);
+  }
+
+  @media (max-width: 960px) {
+    .layout-shell {
+      grid-template-columns: 1fr;
+      padding: 16px 14px 48px;
+    }
+    .toc-sidebar {
+      position: static;
+      max-height: none;
+    }
+    .spec-sheet {
+      padding: 24px 20px 32px;
+    }
+  }
+
+  @media print {
+    .topbar, .toc-sidebar, .copy-btn { display: none !important; }
+    .layout-shell { display: block; padding: 0; max-width: none; }
+    .spec-sheet { border: none; box-shadow: none; padding: 0; }
+    body { background: #ffffff; }
+    .card, .table-wrap, .diagram-frame, .callout, .phase-card, .gate-row { break-inside: avoid; }
+    .code-block { background: #f5f5f4; color: #1c1917; border-color: #d6d3d1; }
+    .code-bar { background: #e7e5e4; color: #44403c; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand-row">
+      <span class="status-badge">Draft Spec &middot; Issue #25 &middot; Product Name: OwO Engine</span>
+      <span class="topbar-title">Product Design &amp; Engine Specification</span>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-accent" id="printBtn">Print / PDF</button>
+    </div>
+  </div>
+</header>
+
+<div class="layout-shell">
+
+  <!-- Sticky Left Table of Contents -->
+  <aside class="toc-sidebar" aria-label="Table of Contents">
+    <div class="toc-heading">Specification Index</div>
+    <ul class="toc-list" id="tocList">
+      <li><a class="toc-link active" href="#sec-1"><span class="toc-sec">&sect;1</span>Product Description &amp; Quirks</a></li>
+      <li><a class="toc-link" href="#sec-2"><span class="toc-sec">&sect;2</span>Canonical Identity &amp; OwO Fit</a></li>
+      <li><a class="toc-link" href="#sec-3"><span class="toc-sec">&sect;3</span>Workspace &amp; Crate Architecture</a></li>
+      <li><a class="toc-link" href="#sec-4"><span class="toc-sec">&sect;4</span>Sim, Math &amp; Physics Spec</a></li>
+      <li><a class="toc-link" href="#sec-5"><span class="toc-sec">&sect;5</span>Scriptability &amp; Seeded Determinism</a></li>
+      <li><a class="toc-link" href="#sec-6"><span class="toc-sec">&sect;6</span>WebGPU, Low-Poly &amp; Streaming</a></li>
+      <li><a class="toc-link" href="#sec-7"><span class="toc-sec">&sect;7</span>Editor UX &amp; 3-Surface Contract</a></li>
+      <li><a class="toc-link" href="#sec-8"><span class="toc-sec">&sect;8</span>4-Tier Testing Contract</a></li>
+      <li><a class="toc-link" href="#sec-9"><span class="toc-sec">&sect;9</span>Security Threat Model</a></li>
+      <li><a class="toc-link" href="#sec-10"><span class="toc-sec">&sect;10</span>Phased Roadmap &amp; Spike Gates</a></li>
+      <li><a class="toc-link" href="#sec-11"><span class="toc-sec">&sect;11</span>Dogfood Game: SxS Sandbox</a></li>
+      <li><a class="toc-link" href="#sec-12"><span class="toc-sec">&sect;12</span>Title Storage &amp; Distribution</a></li>
+    </ul>
+    <div class="toc-meta">
+      <div><strong>Issue:</strong> <code>OwO-Workshop/owo-spec#25</code></div>
+      <div><strong>Layer:</strong> Layer 2 Product Suite</div>
+      <div><strong>Host:</strong> <code>aarch64-apple-darwin</code></div>
+      <div><strong>Export:</strong> <code>wasm32-unknown-unknown</code></div>
+      <div><strong>License:</strong> Apache-2.0</div>
+    </div>
+  </aside>
+
+  <!-- Main Spec Sheet -->
+  <main class="spec-sheet">
+
+    <div class="spec-header">
+      <div class="spec-kicker">OwO-Workshop/owo-spec &middot; Product Design &amp; Engine Specification</div>
+      <h1>OwO Engine &mdash; Deterministic Fixed-Point Rust Game Engine &amp; Editor</h1>
+      <p class="spec-abstract">
+        <strong>OwO Engine</strong> (working name; replaces <code>owo-gaming</code> per <code>TRADEMARK.md:39</code>) is a <strong>Layer 2</strong> standalone, local-first, all-Rust low-poly 3D game engine and authoring editor in <strong>The OwO Line</strong>. It pairs a zero-float fixed-point simulation core, total Rhai scriptability, Trackmania-model seeded determinism, progressive WebGPU/WASM asset streaming, and OwO's 3-Surface Contract (<code>bin/owo</code>, <code>owo mcp</code>, <code>owo ui</code>).
+      </p>
+      <div class="meta-strip">
+        <span class="pill brass">Product Name: OwO Engine</span>
+        <span class="pill danger">TRADEMARK.md:39 Rename Required</span>
+        <span class="pill ok">Zero-Float Sim Core</span>
+        <span class="pill info">Native Metal + WebGPU WASM</span>
+        <span class="pill purple">Pillar 5 3-Surface Parity</span>
+      </div>
+    </div>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 1                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-1" class="spec-section">
+      <div class="sec-label">Section 01</div>
+      <h2>Product Description &amp; Non-Negotiable Quirks</h2>
+
+      <h3>What It Does</h3>
+      <ul>
+        <li><strong>Deterministic Low-Poly Rust Engine &amp; Editor:</strong> Provides a zero-float, pure fixed-point &amp; integer simulation core (<code>owo-engine-sim</code>) paired with a live authoring editor (<code>owo ui engine</code>) that compiles editable scenes and scripts into bit-exact native Apple Silicon (120 Hz Metal) and browser (WebGPU/WASM) builds.</li>
+        <li><strong>Total Deterministic Scriptability:</strong> Exposes one unified deterministic command and Rhai (<code>no_float</code>) scripting seam across gameplay rules, procedural level/mesh/audio generation, editor brushes, cameras, HUD, and test bots.</li>
+        <li><strong>Trackmania-Model Seeded Runs &amp; Replays:</strong> Reduces any run to a tiny <code>(world_seed, map_hash, input_tape)</code> triple (15&ndash;50 KB per 10 minutes), enabling multi-ghost racing, headless 1,000x+ verification, instant PIE snapshot/restore, and scrubbable/branchable timelines.</li>
+        <li><strong>Progressive Web Asset Streaming:</strong> Boots exported WebGPU games to first playable frame in <code>&lt; 1 s</code> from a <code>&lt; 1&ndash;2 MB</code> <code>core.lpak</code> (including the <code>SIM</code> section) while streaming content-addressed <code>chunk_&lt;blake3&gt;.lpak</code> visual and audio packs asynchronously without ever perturbing simulation state.</li>
+        <li><strong>3-Surface Contract &amp; Agent Parity (<code>CHARTER.md</code> Pillar 5):</strong> Exposes local <code>0600</code> <code>AF_UNIX</code> <code>owo-ctl/v1</code> RPC (<code>owo_engine_*</code> via <code>owo mcp</code>, with direct <code>control.sock</code> fallback), unified CLI (<code>owo engine &lt;action&gt;</code>), and on-demand WebView (<code>owo ui engine</code>) sharing 1:1 editor commands.</li>
+      </ul>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h4>Who It Is For</h4>
+            <span class="pill ok">Target Users</span>
+          </div>
+          <ul class="small">
+            <li>Indie game developers, technical artists, and agent-assisted builders on Apple Silicon crafting crisp low-poly 3D games for desktop and zero-install web distribution.</li>
+            <li>Teams who want Trackmania-grade deterministic replays, instant time-travel debugging, headless CI playtest verification, and clean git-diffable scenes.</li>
+            <li>Creators composing <strong>OwO Maker</strong> (Blender 5.2.1 LTS Metal <code>.glb</code> assets) and <strong>OwO Mux</strong> (parallel coding/QA subagents alongside live playtest viewports).</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h4>What It Is NOT</h4>
+            <span class="pill danger">Explicit Non-Goals</span>
+          </div>
+          <ul class="small">
+            <li><strong>Not a float-based general-purpose engine:</strong> Zero <code>f32</code>/<code>f64</code> in simulation, physics, or gameplay scripts; photorealistic PBR/raytracing is out of scope.</li>
+            <li><strong>Not a cloud-tethered SaaS editor:</strong> Zero mandatory cloud accounts, remote asset stores, or telemetry servers; 100% local-first Zone B1 runtime.</li>
+            <li><strong>Not a separate native app window fighting <code>OwO Mux</code>:</strong> Zero standalone product menu-bar icons, private HTTP servers, or competing desktop chrome (<code>owo ui</code> + optional <code>OwO Mux</code> Docked Metal Stage only).</li>
+            <li><strong>Not a Lua, LuaJIT, or JavaScript runtime:</strong> JS and Lua are strictly banned from simulation ticks due to <code>f64</code> and platform <code>libm</code> ULP drift.</li>
+          </ul>
+        </div>
+      </div>
+
+      <h3>5 Non-Negotiable Core Engine Quirks</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Quirk</th>
+              <th>Binding Architectural Contract</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1</strong></td>
+              <td><strong>All-Rust, PS1/N64 Low-Poly, Pure Fixed-Point &amp; Ints</strong></td>
+              <td>Zero floating-point in simulation/gameplay/physics (<code>#![deny(clippy::float_arithmetic)]</code>). Bake-time enforced <strong>PS1/N64-era poly &amp; texture limits</strong> (&ldquo;limit the canvas&rdquo; for cohesive art and guaranteed speed). Compiles to native Apple Silicon Metal and WebGPU/WASM as both an <strong>engine</strong> and a live <strong>editor</strong>.</td>
+            </tr>
+            <tr>
+              <td><strong>2</strong></td>
+              <td><strong>Everything Is Scriptable</strong></td>
+              <td>Gameplay rules, entity behaviors, procedural world/mesh/palette generators, editor tools/brushes, camera rigs, HUD bindings, audio patches, and AI test bots all script through one deterministic command &amp; Rhai (<code>no_float</code>) API.</td>
+            </tr>
+            <tr>
+              <td><strong>3</strong></td>
+              <td><strong>100% Deterministic with Seeds (Trackmania Model)</strong></td>
+              <td>Every run is a pure mathematical function of <code>(world_seed, map_hash, input_tape)</code> &mdash; identical on <code>aarch64-macos</code>, <code>x86_64-linux</code>, and shipped <code>wasm32</code>. Powers multi-ghost playback, headless input-only verification, and scrubbable/branchable timelines.</td>
+            </tr>
+            <tr>
+              <td><strong>4</strong></td>
+              <td><strong>Progressive Web Asset Streaming</strong></td>
+              <td>Web builds boot in <code>&lt; 1 s</code> from a <code>&lt; 1&ndash;2 MB</code> <code>core.lpak</code> + <code>SIM</code> section while <code>chunk_&lt;blake3&gt;.lpak</code> visual meshes, LODs, palettes, and audio stream on demand. Network timing or chunk failures <strong>never</strong> perturb sim ticks or <code>blake3</code> hashes.</td>
+            </tr>
+            <tr>
+              <td><strong>5</strong></td>
+              <td><strong>OwO 4-Tier Testing (<code>RULE-030</code>)</strong></td>
+              <td>Enforces the exact OwO 4-tier pyramid &mdash; <strong>1. Unit &rarr; 2. Integration &rarr; 3. Sim &rarr; 4. Agent Fuzzing</strong> &mdash; across math/physics, Rhai scripts, editor commands, asset streaming, and headless visual regression.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 2                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-2" class="spec-section">
+      <div class="sec-label">Section 02</div>
+      <h2>Canonical Identity &amp; OwO Line Integration</h2>
+
+      <div class="callout danger">
+        <div class="callout-title">
+          <span class="pill danger">TRADEMARK BLOCKER &middot; TRADEMARK.md:39</span>
+          <span>Do NOT name or ship this product as <code>OwO Gaming</code> / <code>owo-gaming</code></span>
+        </div>
+        <p class="small">
+          <code>TRADEMARK.md:39</code> and <code>BRAND-KIT.md:327</code> in <code>owo-spec</code> explicitly disclaim affiliation with <strong>OWO / OWO Game (Boreal Technology S.L.)</strong>, maker of wearable haptic gaming vests. Shipping a repository, Homebrew formula, or MCP prefix under <code>owo-gaming</code> creates direct gaming-class trademark collision. This specification uses the working name <strong><code>OwO Engine</code> / <code>owo-engine</code> [TBD]</strong> (alternatives: <code>OwO Stage</code>, <code>OwO Play</code>, <code>OwO Craft</code>, <code>OwO Engine</code>; never bare <code>OwO</code>) pending final sign-off before repo creation.
+        </p>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Attribute</th>
+              <th>Canonical Contract Value (Working Name: <code>OwO Engine</code>)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>GitHub Repo</strong></td>
+              <td><code>OwO-Workshop/owo-engine</code> (Layer 2 Game Engine &amp; Authoring Suite; replaces placeholder <code>owo-gaming</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Persona Suite</strong></td>
+              <td><strong>OwO Engine</strong> (composes optionally with <code>OwO Maker</code> for Blender <code>.glb</code> assets and <code>OwO Mux</code> for multi-agent + viewport sessions; <code>owo mcp --profile engine</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>CLI &amp; Daemon</strong></td>
+              <td>CLI: <code>owo engine &lt;action&gt;</code> (via <code>bin/owo</code>; zero standalone product CLI binary) &middot; Daemon (off <code>$PATH</code>): <code>libexec/owo-engined</code> (<code>aarch64-apple-darwin</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>WebView Surface</strong></td>
+              <td><code>owo ui engine</code> (via <code>owo-control</code>, <code>.owo-spec/ui-kit/</code> + 9 themes, inside <code>OwO Mux</code> <code>--surface engine</code> or ephemeral <code>127.0.0.1</code> + <code>X-OwO-Token</code> loopback tab)</td>
+            </tr>
+            <tr>
+              <td><strong>Drop-In Manifest</strong></td>
+              <td><code>share/owo/components/engine.json</code> (auto-wires CLI routing, MCP discovery, UI sidebar, <code>StateTable</code> 6-state badges, and purge metadata with zero central registry edits)</td>
+            </tr>
+            <tr>
+              <td><strong>Config (non-secret)</strong></td>
+              <td><code>~/.config/owo/engine.toml</code> (<code>0600</code>, validated against <code>schemas/v1/engine.schema.json</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Control Socket</strong></td>
+              <td><code>~/Library/Application Support/owo/engine/control.sock</code> (<code>0600</code>, <code>getpeereid()</code> + <code>LOCAL_PEERTOKEN</code>; standalone fallback when <code>owod</code> is absent)</td>
+            </tr>
+            <tr>
+              <td><strong>MCP Wire Prefix</strong></td>
+              <td><code>owo_engine_*</code> (routed via <code>owo mcp --service engine</code> / <code>--profile engine</code>; <code>services.engine</code> in <code>~/.config/owo/mcp-policy.toml</code>, default <code>read-only</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Homebrew Dependency</strong></td>
+              <td><code>depends_on "owo"</code> (Mandatory Shared Runtime Core Rule); zero forced sibling product installs (<code>owo-maker</code>, <code>owo-mux</code> remain 100% optional)</td>
+            </tr>
+            <tr>
+              <td><strong>Target Boundary</strong></td>
+              <td><strong>Host Toolchain &amp; Daemon:</strong> <code>aarch64-apple-darwin</code> (Pillar 3) &middot; <strong>Game Export Target:</strong> <code>wasm32-unknown-unknown</code> (plus optional native Apple Silicon playtest binary)</td>
+            </tr>
+            <tr>
+              <td><strong>License</strong></td>
+              <td>Apache-2.0</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h4><code>owo ui</code> CSP vs. Native Viewport</h4>
+            <span class="pill warn">policies/security.md:126-130</span>
+          </div>
+          <p class="small">
+            Baseline <code>owo ui</code> enforces <code>script-src 'self'</code> without <code>'wasm-unsafe-eval'</code>, blocking <code>WebAssembly.instantiateStreaming</code>. Two sanctioned paths:
+          </p>
+          <ul class="small">
+            <li><strong>Path A (Scoped CSP Opt-In):</strong> Manifest-declared narrow <code>'wasm-unsafe-eval'</code> for the <code>engine</code> surface only, while keeping JS <code>'unsafe-eval'</code> strictly banned.</li>
+            <li><strong>Path B (<code>OwO Mux</code> Docked Metal Stage):</strong> Dock a native 120 Hz Metal/<code>wgpu</code> viewport via <code>watch-stage</code> / <code>StageRectHub</code> alongside <code>owo ui</code> chrome with zero WebView WASM requirement.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h4>Sibling Composition</h4>
+            <span class="pill brass">Zero Coupling</span>
+          </div>
+          <ul class="small">
+            <li><strong>With <code>OwO Maker</code>:</strong> Consumes headless Blender <code>5.2.1 LTS</code> Metal <code>.glb</code> exports directly into the <code>.lpak</code> baker for low-poly kits, LODs, and procedural geometry.</li>
+            <li><strong>With <code>OwO Mux</code>:</strong> Hosts <code>owo ui engine</code> (or the Docked Metal Stage) side-by-side with parallel coding/QA subagent terminals, replay scrubbers, and telemetry views in one window.</li>
+            <li><strong>With <code>OwO Spec</code>:</strong> Syncs <code>.owo-spec/</code> via <code>scripts/sync-spec.sh</code> for UI kit, themes, and schema validation.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="code-block">
+        <div class="code-bar">
+          <span>share/owo/components/engine.json &mdash; Open-World Drop-In Component Manifest</span>
+          <button type="button" class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>{
+  "schema_version": "1",
+  "service_id": "engine",
+  "display_name": "OwO Engine",
+  "layer": 2,
+  "daemon_libexec": "libexec/owo-engined",
+  "control_socket": "engine/control.sock",
+  "mcp_prefix": "owo_engine_",
+  "default_mcp_mode": "read-only",
+  "ui_surface": {
+    "route": "engine",
+    "csp_opt_in": ["wasm-unsafe-eval"],
+    "supports_mux_metal_stage": true
+  },
+  "data_plane_dirs": ["workspaces", "artifacts/lpak", "artifacts/tapes", "artifacts/captures"]
+}</code></pre>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 3                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-3" class="spec-section">
+      <div class="sec-label">Section 03</div>
+      <h2>Workspace &amp; Crate Architecture</h2>
+      <p>
+        Determinism is enforced at compile time by isolating pure fixed-point simulation from rendering, audio, and host I/O in separate Cargo workspace crates. Separating <code>owo-engine-render</code> from <code>owo-engine-web</code> (instead of gating rendering behind <code>#[cfg(wasm32)]</code>) enables native Apple Silicon 120 Hz Metal viewports and headless Linux Mesa Lavapipe visual regression tests.
+      </p>
+
+      <!-- Master FigJam Inline SVG Diagram (RULE-049) -->
+      <div class="diagram-frame">
+        <div class="diagram-header">
+          <span class="diagram-title">Master Architecture &mdash; 3-Surface Contract &rarr; Scene IR &amp; Rhai &rarr; Zero-Float Sim &rarr; SIM/GPU Firewall &rarr; wgpu + Progressive .lpak</span>
+          <span class="pill brass">FigJam Architecture</span>
+        </div>
+        <div class="diagram-slot">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 572" width="100%" role="img" aria-label="OwO Engine End-to-End Architecture Diagram" style="max-width:1080px;height:auto;border-radius:12px;border:1px solid #e5e2d9;display:block;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+            <defs>
+              <pattern id="fg-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+                <circle cx="10" cy="10" r="1.2" fill="#d8d5cc" />
+              </pattern>
+              <filter id="fg-shadow" x="-6%" y="-6%" width="114%" height="118%">
+                <feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#1e293b" flood-opacity="0.08" />
+              </filter>
+              <marker id="fg-arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />
+              </marker>
+              <marker id="fg-arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d97706" />
+              </marker>
+              <marker id="fg-arr-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#e11d48" />
+              </marker>
+              <marker id="fg-arr-sky" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0284c7" />
+              </marker>
+            </defs>
+
+            <!-- Dotted FigJam Canvas -->
+            <rect x="0" y="0" width="1080" height="572" fill="#faf9f5" />
+            <rect x="0" y="0" width="1080" height="572" fill="url(#fg-dots)" />
+
+            <!-- Board Header -->
+            <text x="24" y="32" font-size="15.5" font-weight="700" fill="#1e293b">OwO Engine &mdash; End-to-End Deterministic Engine, Editor &amp; Streaming Architecture</text>
+            <text x="24" y="50" font-size="11.2" fill="#64748b">Strict compile-time boundary between fixed-point simulation, Rhai scripting, one-way GPU rebasing, and progressive .lpak streaming</text>
+
+            <!-- STAGE 1: OwO 3-Surface Contract (Top-Left, Lavender) -->
+            <g filter="url(#fg-shadow)">
+              <rect x="24" y="72" width="308" height="202" rx="14" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.8" />
+              <circle cx="46" cy="96" r="12" fill="#7c3aed" />
+              <text x="46" y="100" font-size="11.5" font-weight="700" text-anchor="middle" fill="#ffffff">1</text>
+              <text x="66" y="100" font-size="13" font-weight="700" fill="#4c1d95">OwO 3-Surface Contract</text>
+
+              <rect x="38" y="116" width="280" height="36" rx="8" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2" />
+              <text x="48" y="132" font-size="11" font-weight="700" fill="#5b21b6">One Master CLI</text>
+              <text x="48" y="146" font-size="10.2" fill="#6d28d9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">bin/owo engine build-wasm | sim-run</text>
+
+              <rect x="38" y="159" width="280" height="36" rx="8" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2" />
+              <text x="48" y="175" font-size="11" font-weight="700" fill="#5b21b6">One Master MCP</text>
+              <text x="48" y="189" font-size="10.2" fill="#6d28d9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">owo mcp -&gt; owo_engine_* (Pillar 5)</text>
+
+              <rect x="38" y="202" width="280" height="36" rx="8" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2" />
+              <text x="48" y="218" font-size="11" font-weight="700" fill="#5b21b6">One Master UI (Option C Hybrid)</text>
+              <text x="48" y="232" font-size="10.2" fill="#6d28d9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">owo ui engine + WebGPU &lt;canvas&gt;</text>
+
+              <text x="178" y="261" font-size="10.2" font-weight="600" text-anchor="middle" fill="#5b21b6" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">0600 AF_UNIX · owod.sock / control.sock</text>
+            </g>
+
+            <!-- STAGE 2: Editable Scene IR & Rhai Scripts (Top-Center, Peach) -->
+            <g filter="url(#fg-shadow)">
+              <rect x="384" y="72" width="308" height="202" rx="14" fill="#ffedd5" stroke="#ea580c" stroke-width="1.8" />
+              <circle cx="406" cy="96" r="12" fill="#ea580c" />
+              <text x="406" y="100" font-size="11.5" font-weight="700" text-anchor="middle" fill="#ffffff">2</text>
+              <text x="426" y="100" font-size="13" font-weight="700" fill="#7c2d12">Editable Scene IR &amp; Rhai</text>
+
+              <rect x="398" y="116" width="280" height="44" rx="8" fill="#ffffff" stroke="#fdba74" stroke-width="1.2" />
+              <text x="408" y="133" font-size="11" font-weight="700" fill="#9a3412">owo-engine-editor-ir</text>
+              <text x="408" y="149" font-size="10.4" fill="#475569">Git-friendly RON/TOML + schemars + Undo</text>
+
+              <rect x="398" y="167" width="280" height="48" rx="8" fill="#ffffff" stroke="#fdba74" stroke-width="1.2" />
+              <text x="408" y="184" font-size="11" font-weight="700" fill="#9a3412">owo-engine-script (Rhai no_float)</text>
+              <text x="408" y="200" font-size="10.4" fill="#475569">Fixed/Angle/FxVec3 · BTreeMap · op caps</text>
+
+              <rect x="398" y="222" width="280" height="38" rx="8" fill="#fff7ed" stroke="#fb923c" stroke-width="1.1" />
+              <text x="538" y="245" font-size="10.5" font-weight="700" text-anchor="middle" fill="#9a3412">Unified EditorCommand Bus (1:1 MCP &amp; UI)</text>
+            </g>
+
+            <!-- STAGE 3: Zero-Float Sim Core (Top-Right, Mint) -->
+            <g filter="url(#fg-shadow)">
+              <rect x="744" y="72" width="312" height="202" rx="14" fill="#d1fae5" stroke="#10b981" stroke-width="1.8" />
+              <circle cx="766" cy="96" r="12" fill="#10b981" />
+              <text x="766" y="100" font-size="11.5" font-weight="700" text-anchor="middle" fill="#ffffff">3</text>
+              <text x="786" y="100" font-size="13" font-weight="700" fill="#064e3b">Zero-Float Sim Core</text>
+
+              <rect x="758" y="114" width="284" height="22" rx="6" fill="#ffe4e6" stroke="#f43f5e" stroke-width="1" />
+              <text x="900" y="129" font-size="10" font-weight="700" text-anchor="middle" fill="#9f1239" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">#![deny(clippy::float_arithmetic)] · no i128</text>
+
+              <rect x="758" y="143" width="284" height="58" rx="8" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.2" />
+              <text x="768" y="160" font-size="10.8" font-weight="700" fill="#065f46" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">I48F16 · I16F16 · I2F30 · Angle(u32)</text>
+              <text x="768" y="177" font-size="10.4" fill="#475569">#[repr(C)] World + Pool&lt;T,N&gt; (mark-dead)</text>
+              <text x="768" y="192" font-size="10.4" fill="#475569">KCC + Int Spatial Hash + Static Int BVH</text>
+
+              <rect x="758" y="208" width="284" height="52" rx="8" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.2" />
+              <text x="768" y="225" font-size="11" font-weight="700" fill="#065f46">Rust SimDriver + blake3 / chain_hash</text>
+              <text x="768" y="241" font-size="10.3" fill="#047857">&lt;20 us memcpy · (seed, map_hash, .tape)</text>
+              <text x="768" y="254" font-size="10" fill="#475569">Reads SIM section ONLY (zero GPU deps)</text>
+            </g>
+
+            <!-- STAGE 4: SIM / GPU FIREWALL (Bottom-Right, Rose + Amber) -->
+            <g filter="url(#fg-shadow)">
+              <rect x="744" y="330" width="312" height="218" rx="14" fill="#fff1f2" stroke="#e11d48" stroke-width="2" stroke-dasharray="7 4" />
+              <circle cx="766" cy="354" r="12" fill="#e11d48" />
+              <text x="766" y="358" font-size="11.5" font-weight="700" text-anchor="middle" fill="#ffffff">4</text>
+              <text x="786" y="358" font-size="13" font-weight="700" fill="#881337">SIM &rarr; GPU FIREWALL</text>
+
+              <rect x="760" y="374" width="280" height="56" rx="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4" />
+              <text x="900" y="393" font-size="11.2" font-weight="700" text-anchor="middle" fill="#78350f">Camera-Relative Rebasing</text>
+              <text x="900" y="410" font-size="10.5" font-weight="600" text-anchor="middle" fill="#92400e" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">(entity - cam) in I48F16 -&gt; f32</text>
+              <text x="900" y="424" font-size="10" text-anchor="middle" fill="#b45309">2^-16 exact · zero large-world jitter</text>
+
+              <rect x="760" y="439" width="280" height="44" rx="8" fill="#ffffff" stroke="#fda4af" stroke-width="1.2" />
+              <text x="900" y="457" font-size="10.8" font-weight="700" text-anchor="middle" fill="#9f1239">Mechanical vs. Visual Camera Split</text>
+              <text x="900" y="473" font-size="10.2" text-anchor="middle" fill="#475569">Only input_ref_yaw BAM enters World</text>
+
+              <rect x="760" y="492" width="280" height="40" rx="8" fill="#ffe4e6" stroke="#f43f5e" stroke-width="1.2" />
+              <text x="900" y="510" font-size="10.5" font-weight="700" text-anchor="middle" fill="#881337">ONE-WAY READ-ONLY BOUNDARY</text>
+              <text x="900" y="525" font-size="10" text-anchor="middle" fill="#be123c">No GPU readback · No chunk timing in Sim</text>
+            </g>
+
+            <!-- STAGE 5: wgpu Renderer + Progressive .lpak Web Streamer (Bottom-Left+Center, Sky) -->
+            <g filter="url(#fg-shadow)">
+              <rect x="24" y="330" width="668" height="218" rx="14" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.8" />
+              <circle cx="46" cy="354" r="12" fill="#0284c7" />
+              <text x="46" y="358" font-size="11.5" font-weight="700" text-anchor="middle" fill="#ffffff">5</text>
+              <text x="66" y="358" font-size="13" font-weight="700" fill="#0c4a6e">wgpu Renderer &amp; Progressive .lpak Web Streamer</text>
+              <rect x="524" y="343" width="154" height="22" rx="11" fill="#0284c7" />
+              <text x="601" y="358" font-size="10.2" font-weight="600" text-anchor="middle" fill="#ffffff">Metal 120 Hz + WebGPU</text>
+
+              <!-- Subcard 5A: wgpu Renderer -->
+              <rect x="38" y="376" width="312" height="156" rx="10" fill="#ffffff" stroke="#38bdf8" stroke-width="1.3" />
+              <text x="50" y="396" font-size="11.8" font-weight="700" fill="#0369a1">owo-engine-render (wgpu v31.x)</text>
+              <text x="50" y="416" font-size="10.6" fill="#334155">&bull; <tspan font-weight="700">12 B/vert</tspan> (Sint16x4 + Unorm10_10_10_2)</text>
+              <text x="50" y="434" font-size="10.6" fill="#334155">&bull; <tspan font-weight="700">8 B/vert</tspan> flat-shaded (dpdx/dpdy normals)</text>
+              <text x="50" y="452" font-size="10.6" fill="#334155">&bull; 1 Mega-Buffer + 256 Palette LUT (&lt;50 draws)</text>
+              <text x="50" y="470" font-size="10.6" fill="#334155">&bull; wesl + push_error_scope atomic hot-reload</text>
+              <rect x="50" y="484" width="288" height="36" rx="7" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1" />
+              <text x="194" y="500" font-size="10.4" font-weight="700" text-anchor="middle" fill="#0c4a6e">WebGPU-only WASM: ~200-350 KB Brotli</text>
+              <text x="194" y="514" font-size="9.8" text-anchor="middle" fill="#0369a1">Headless Metal &amp; Mesa Lavapipe SSIM &gt;= 0.995</text>
+
+              <!-- Subcard 5B: Progressive .lpak Web Streamer -->
+              <rect x="364" y="376" width="314" height="156" rx="10" fill="#ffffff" stroke="#38bdf8" stroke-width="1.3" />
+              <text x="376" y="396" font-size="11.8" font-weight="700" fill="#0369a1">owo-engine-asset (.lpak Streamer)</text>
+              <text x="376" y="416" font-size="10.6" fill="#334155">&bull; <tspan font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">core.lpak</tspan> (&lt;1-2 MB): shell + SIM + fallbacks</text>
+              <text x="376" y="434" font-size="10.6" fill="#334155">&bull; <tspan font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">chunk_&lt;blake3&gt;.lpak</tspan>: on-demand RENDER</text>
+              <text x="376" y="452" font-size="10.6" fill="#334155">&bull; Priority fetch queue + AbortController + Cache API</text>
+              <text x="376" y="470" font-size="10.6" fill="#334155">&bull; &lt;=2 ms/frame lz4_flex GPU upload + 64-256 MB LRU</text>
+              <rect x="376" y="484" width="290" height="36" rx="7" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1" />
+              <text x="521" y="500" font-size="10.4" font-weight="700" text-anchor="middle" fill="#065f46">&lt;1 s First Playable Frame · Async Visual Pop-In</text>
+              <text x="521" y="514" font-size="9.8" text-anchor="middle" fill="#047857">Chunk retry/fallback never alters sim state hash</text>
+            </g>
+
+            <!-- Connectors -->
+            <!-- 1 -> 2 -->
+            <path d="M 332 173 L 380 173" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#fg-arr-slate)" />
+            <!-- 2 -> 3 -->
+            <path d="M 692 173 L 740 173" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#fg-arr-slate)" />
+            <!-- 3 -> 4 (vertical down) -->
+            <path d="M 900 274 L 900 326" fill="none" stroke="#e11d48" stroke-width="2.2" marker-end="url(#fg-arr-rose)" />
+            <rect x="832" y="290" width="136" height="20" rx="10" fill="#ffe4e6" stroke="#fda4af" stroke-width="1" />
+            <text x="900" y="304" font-size="10" font-weight="700" text-anchor="middle" fill="#9f1239">read-only World view</text>
+
+            <!-- 4 -> 5 (horizontal left) -->
+            <path d="M 744 439 L 696 439" fill="none" stroke="#d97706" stroke-width="2.2" marker-end="url(#fg-arr-amber)" />
+
+            <!-- 5 -> 1 (dashed viewport presentation back to UI) -->
+            <path d="M 178 330 L 178 278" fill="none" stroke="#0284c7" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#fg-arr-sky)" />
+            <rect x="92" y="293" width="172" height="20" rx="10" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1" />
+            <text x="178" y="307" font-size="10" font-weight="700" text-anchor="middle" fill="#0369a1">canvas / Metal stage + HUD</text>
+          </svg>
+        </div>
+      </div>
+
+      <h3>Cargo Workspace Crate Matrix &amp; Compile-Time Invariants</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Crate</th>
+              <th>Responsibility</th>
+              <th>Target(s)</th>
+              <th>Compile-Time Invariants</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>owo-engine-math</code></td>
+              <td><code>I48F16</code>, <code>I16F16</code>, <code>I2F30</code>, <code>Angle(u32)</code> BAM, <code>FxVec3</code>, <code>u64::isqrt</code>, quarter-wave LUT, <code>cordic</code></td>
+              <td><code>no_std</code> + Native + WASM</td>
+              <td><code>#![deny(clippy::float_arithmetic)]</code>; bans <code>f32</code>/<code>f64</code>/<code>i128</code>/<code>u128</code>; zero <code>libm</code></td>
+            </tr>
+            <tr class="row-hl">
+              <td><code>owo-engine-sim</code></td>
+              <td>Passive-library <code>#[repr(C)] World</code>, <code>Pool&lt;T,N&gt;</code>, <code>SimDriver</code>, KCC, spatial hash, static BVH, <code>blake3</code>/<code>chain_hash</code></td>
+              <td>Native + WASM (headless)</td>
+              <td><code>#![deny(clippy::float_arithmetic)]</code>; <code>clippy.toml</code> bans <code>f32</code>/<code>f64</code>/<code>i128</code>/<code>HashMap</code>/<code>HashSet</code>/<code>SystemTime</code>; zero GPU/OS deps</td>
+            </tr>
+            <tr>
+              <td><code>owo-engine-script</code></td>
+              <td>Rhai (<code>no_float</code>) engine with registered <code>Fixed</code>/<code>Angle</code>/<code>FxVec3</code>, <code>BTreeMap</code> maps, op &amp; memory budgets; Phase 3 <code>wasmi</code></td>
+              <td>Native + WASM</td>
+              <td><code>no_float</code> feature mandatory; zero wall-clock or OS RNG bindings; deterministic error codes</td>
+            </tr>
+            <tr>
+              <td><code>owo-engine-asset</code></td>
+              <td>Shared <code>#[repr(C)]</code> <code>.lpak</code> schema, <code>SIM</code>/<code>RENDER</code> split, offline baker (<code>gltf</code> + <code>meshopt</code> + <code>lz4_flex</code>), progressive chunk streamer</td>
+              <td>Native + WASM</td>
+              <td>Shared types prevent baker/runtime layout drift; bake-time <code>|coord| &lt;= 16384</code> &amp; byte-reproducible output gate</td>
+            </tr>
+            <tr>
+              <td><code>owo-engine-render</code></td>
+              <td>SIM&rarr;GPU firewall (<code>I48F16</code> rebasing), <code>wgpu</code> (v31.x), 1 Mega-Buffer + 256 Palette LUT, <code>wesl</code> shaders, headless capture</td>
+              <td>Native Metal + Lavapipe + WebGPU</td>
+              <td>Separate crate (not <code>#[cfg(wasm32)]</code>-gated) so native Metal &amp; Linux Lavapipe SSIM tests run directly; read-only view of <code>World</code></td>
+            </tr>
+            <tr>
+              <td><code>owo-engine-audio</code></td>
+              <td>Thin <code>AudioBackend</code> trait, <code>sfxr</code>/<code>FunDSP</code> procedural patch compiler, <code>kira</code> (native) + <code>web-sys</code> WebAudio (WASM)</td>
+              <td>Native + WASM</td>
+              <td>Fire-and-forget event sink from sim; audio decode/latency never feeds back into <code>World</code></td>
+            </tr>
+            <tr>
+              <td><code>owo-engine-editor-ir</code></td>
+              <td>Editable git-friendly Scene/Project IR (RON/TOML/JSON), <code>schemars</code> JSON Schema, <code>EditorCommand</code>/<code>EditorEvent</code>, undo/redo</td>
+              <td>Native + WASM</td>
+              <td>Compiles cleanly into immutable runtime <code>SIM</code> + <code>RENDER</code> bundles; 1:1 parity with <code>owo_engine_*</code> MCP</td>
+            </tr>
+            <tr>
+              <td><code>owo-engine-daemon</code></td>
+              <td><code>libexec/owo-engined</code> host daemon: <code>0600</code> <code>AF_UNIX</code> RPC, <code>notify</code> FS watch, Blender 5.2.1 bridge, <code>job_id</code> worker pool</td>
+              <td><code>aarch64-apple-darwin</code></td>
+              <td>Zone B1 zero-network; argv-only subprocesses; <code>256 KiB</code> RPC / <code>4 KiB</code> event caps; <code>0700</code> data-plane dirs</td>
+            </tr>
+            <tr>
+              <td><code>owo-engine-web</code></td>
+              <td><code>wasm-bindgen</code> shell, async WebGPU init, <code>Int32Array</code> HUD bridge, progressive fetch queue, <code>#tape=</code> URL loader</td>
+              <td><code>wasm32-unknown-unknown</code></td>
+              <td><code>wgpu</code> <code>webgpu</code>-only default (200&ndash;350 KB Brotli); single-threaded; pre-allocated arena pools</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="code-block">
+        <div class="code-bar">
+          <span>crates/owo-engine-sim/clippy.toml &mdash; Compile-Time Determinism Enforcement</span>
+          <button type="button" class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>disallowed-types = [
+  { path = "std::collections::HashMap", reason = "RandomState breaks determinism; use BTreeMap or dense Pool&lt;T, N&gt;" },
+  { path = "std::collections::HashSet", reason = "RandomState breaks determinism; use BTreeSet or bitset" },
+  { path = "std::time::SystemTime", reason = "Wall-clock forbidden in sim; use SimHeader::tick_count" },
+  { path = "std::time::Instant", reason = "Monotonic host clock forbidden in sim" },
+]
+disallowed-methods = [
+  { path = "rand::thread_rng", reason = "OS entropy forbidden; derive substream from SimHeader::rng" },
+]
+# Crate root: #![deny(clippy::float_arithmetic, clippy::float_cmp, clippy::cast_possible_truncation)]</code></pre>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 4                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-4" class="spec-section">
+      <div class="sec-label">Section 04</div>
+      <h2>Deterministic Simulation, Math &amp; Physics Specification</h2>
+
+      <h3>Fixed-Point Number Model (Zero-Float, Zero-<code>i128</code>)</h3>
+      <p>
+        <code>wasm32</code> executes <code>i64</code> natively, whereas <code>i128</code>/<code>u128</code> is software-emulated and historically prone to <code>compiler-builtins</code> miscompiles and severe tick-time regressions. Therefore, <code>i128</code> and <code>u128</code> are banned engine-wide, all arithmetic uses explicit saturating or wrapping operations (never bare overflowing <code>+</code>/<code>*</code>), and the offline asset baker enforces a hard <code>|coord| &lt;= 16384</code> local range gate.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>Backing</th>
+              <th>Range &amp; Resolution</th>
+              <th>Role in <code>owo-engine-sim</code></th>
+              <th>Arithmetic Contract</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>I48F16</code></td>
+              <td><code>i64</code></td>
+              <td>&plusmn;1.4&times;10<sup>14</sup> m &middot; 0.015 mm</td>
+              <td><strong>World positions only</strong> (large-world safe)</td>
+              <td><span class="pill warn">Add / Sub ONLY</span> Never multiply; rebase to local <code>I16F16</code> or camera-relative before math/render</td>
+            </tr>
+            <tr class="row-hl">
+              <td><code>I16F16</code></td>
+              <td><code>i32</code></td>
+              <td>&plusmn;32,768 m &middot; 0.015 mm</td>
+              <td><strong>Local offsets, velocities, narrowphase</strong></td>
+              <td><span class="pill ok">Native i64 mul</span> Widening <code>i64</code> intermediate + explicit saturating shift</td>
+            </tr>
+            <tr>
+              <td><code>I2F30</code></td>
+              <td><code>i32</code></td>
+              <td>&plusmn;2.0 &middot; 9.3&times;10<sup>&minus;10</sup></td>
+              <td><strong>Unit normals &amp; quaternions</strong></td>
+              <td><span class="pill ok">Native i64 mul</span> Eliminates <code>I16F16</code> quaternion normalization drift</td>
+            </tr>
+            <tr>
+              <td><code>Angle(u32)</code></td>
+              <td><code>u32</code> BAM</td>
+              <td>0&ndash;360&deg; &middot; 8.38&times;10<sup>&minus;8</sup> deg</td>
+              <td><strong>Yaw, pitch, roll, turret/camera headings</strong></td>
+              <td><span class="pill ok">Wrapping = mod 1 turn</span> Top 3 bits index CORDIC octant directly; zero wrap branches</td>
+            </tr>
+            <tr>
+              <td>Trig / Sqrt</td>
+              <td><code>u64</code> / LUT</td>
+              <td>Exact int / ~2 KB LUT</td>
+              <td><code>u64::isqrt</code> (or <code>fixed-sqrt</code>), quarter-wave <code>sin</code>/<code>cos</code> (~2 ns), <code>cordic</code> <code>atan2</code></td>
+              <td><span class="pill ok">Zero libm</span> 100% bit-identical across ARM64, x86_64, and WASM</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Passive-Library Engine, Static <code>World</code> &amp; Unified <code>SimDriver</code></h3>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h4><code>#[repr(C)] World</code> &amp; Fixed-Cap SoA <code>Pool&lt;T, N&gt;</code></h4>
+            <span class="pill ok">&lt; 20 &mu;s memcpy</span>
+          </div>
+          <ul class="small">
+            <li><strong>Passive-Library Architecture:</strong> The engine never owns the main loop or invokes game callbacks out of band; the host/driver ticks <code>World</code> explicitly.</li>
+            <li><strong>Header &amp; RNG:</strong> <code>SimHeader { tick_count: u64, rng: ChaCha8State }</code> sits at offset 0 of <code>#[repr(C)] World</code> (<code>Copy + bytemuck::Pod</code>).</li>
+            <li><strong>Mark-Dead-in-Place Pools:</strong> Fixed-capacity SoA <code>Pool&lt;T, N&gt;</code> never swap-removes; dead slots push onto an in-<code>World</code> LIFO free-list so <code>snapshot = memcpy</code> captures entity and allocator state atomically (~256 KB for 2,000 entities) and hashes directly with <code>blake3</code>.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h4>Rust-Owned <code>SimDriver</code> &amp; Camera Split</h4>
+            <span class="pill info">Zero Host Drift</span>
+          </div>
+          <ul class="small">
+            <li><strong>Single Rust <code>SimDriver</code>:</strong> Owns <code>restore(snap)</code>, <code>set_input(frame)</code>, <code>tick()</code>, <code>state_hash()</code>, and running <code>chain_hash()</code> in Rust (compiled to native and WASM) &mdash; eliminating JS-host timeline duplication bugs.</li>
+            <li><strong>Always-On Release Stamp-Assert:</strong> Every <code>tick()</code> verifies monotonic <code>tick_count</code> advancement and canonical hash chaining even in release builds.</li>
+            <li><strong>Mechanical vs. Visual Camera Split:</strong> Only <code>input_ref_yaw: Angle(u32)</code> enters <code>World</code> for movement projection; free-fly/orbit/spring visual cameras live purely outside <code>World</code> and cannot perturb simulation.</li>
+          </ul>
+        </div>
+      </div>
+
+      <h3>Stateless Collision Queries &amp; Kinematic Character Controller (KCC)</h3>
+      <ul>
+        <li><strong>Stateless Query Seam:</strong> All physics and script queries call pure functions: <code>raycast(world, ray)</code>, <code>sweep(world, shape, delta)</code>, and <code>overlap(world, shape)</code> &mdash; returning deterministic, entity-ID-sorted hits.</li>
+        <li><strong>Dual Broadphase:</strong> Dynamic entities index into an <strong>Integer Spatial Hash Grid</strong> using power-of-2 bitmasks (eliminating negative <code>%</code> wrap bugs); static level geometry queries a baked <strong>Static Integer BVH</strong> with zero float rounding.</li>
+        <li><strong>Analytical Narrowphase:</strong> Exact integer primitives (<code>AABB</code>, <code>Sphere</code>, <code>Capsule</code>, <code>Triangle</code>) using <code>i64</code> squared distance before a single <code>u64::isqrt</code>, unified around <strong>one swept-sphere-vs-triangle kernel</strong> shared by spheres, capsules, and sweeps.</li>
+        <li><strong>KCC Contact vs. Grip Separation:</strong> Separates geometric <em>contact</em> (blocking slide planes, step-up, ceiling depenetration) from surface <em>grip</em> (slope threshold + <code>.ground</code> material tag traction), preventing sticky wall climbs and jittery slopes.</li>
+        <li><strong>v1 Scope Gate:</strong> Stacked rigid-body solvers and fixed-point GJK/EPA are explicitly deferred out of v1 (~800 LOC custom fixed-point physics replaces float-based <code>rapier3d</code>).</li>
+      </ul>
+
+      <div class="code-block">
+        <div class="code-bar">
+          <span>crates/owo-engine-sim/src/driver.rs &mdash; Canonical World &amp; SimDriver Contract</span>
+          <button type="button" class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SimHeader {
+    pub tick_count: u64,
+    pub world_seed: u64,
+    pub map_hash: [u8; 32],
+    pub rng_state: [u32; 16], // ChaCha8Rng serialized words
+}
+
+pub trait SimDriver {
+    fn restore(&amp;mut self, snapshot: &amp;[u8]) -&gt; Result&lt;(), SimError&gt;;
+    fn set_input(&amp;mut self, player: u8, input: CanonicalInput); // includes input_ref_yaw: Angle
+    fn tick(&amp;mut self) -&gt; TickReceipt; // always-on release assert: new_tick == prev_tick + 1
+    fn state_hash(&amp;self) -&gt; [u8; 32];  // blake3 over Pod World bytes
+    fn chain_hash(&amp;self) -&gt; [u8; 32];  // blake3(prev_chain_hash || state_hash)
+}</code></pre>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 5                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-5" class="spec-section">
+      <div class="sec-label">Section 05</div>
+      <h2>Total Scriptability &amp; Seeded Determinism (Trackmania Model)</h2>
+
+      <div class="card">
+        <div class="card-head">
+          <h4>The 3-Layer Cake Seam (Engine Rust &rarr; Game Rust &rarr; Rhai Scripts)</h4>
+          <span class="pill brass">Canonical Boundary</span>
+        </div>
+        <div class="table-wrap" style="margin-bottom: 10px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Layer</th>
+                <th>Location &amp; Language</th>
+                <th>Owns</th>
+                <th>Turnaround</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>1. Engine</strong></td>
+                <td><code>crates/owo-engine-*</code> (Rust)</td>
+                <td>Game-agnostic machinery: fixed-point math, <code>SimDriver</code>, collision/BVH/spring kernels, <code>wgpu</code>, <code>.lpak</code> streamer, editor, Rhai host</td>
+                <td>Engine rebuild</td>
+              </tr>
+              <tr>
+                <td><strong>2. Game Core</strong></td>
+                <td><code>games/&lt;title&gt;/src/</code> (Rust)</td>
+                <td>Concrete <code>#[repr(C)] World</code> layout + hot per-tick loops (e.g., 4-wheel swept-sphere casts, tire LUT) + registers game&rsquo;s Rhai API</td>
+                <td>Game rebuild</td>
+              </tr>
+              <tr class="row-hl">
+                <td><strong>3. Scripts &amp; Data</strong></td>
+                <td><code>games/&lt;title&gt;/scripts/</code> (Rhai <code>no_float</code>)</td>
+                <td>Tuning presets, game modes/rules, triggers, biome procgen, camera rigs, HUD, editor brushes, AI bots</td>
+                <td><strong>&lt; 5 ms hot-reload</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="small muted">
+          <strong>Seam rule:</strong> Rhai scripts never touch raw memory or floats. They read immutable queries (<code>pos</code>, <code>wheel_grip</code>, <code>seeded_rng</code>) and emit <strong>typed commands</strong> applied by Game Rust in canonical order at hook end &mdash; the exact same command seam used by the editor and <code>owo_engine_*</code> MCP.
+        </p>
+      </div>
+
+      <h3>Scriptable Surfaces Matrix</h3>
+      <p>
+        Every layer of the engine and editor is scriptable through the same deterministic command and fixed-point API &mdash; so human editor actions, Rhai scripts, and <code>owo_engine_*</code> MCP calls share one canonical execution path.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Surface</th>
+              <th>What Scripts Control</th>
+              <th>Determinism Boundary</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Gameplay &amp; Rules</strong></td>
+              <td>Entity state machines, win/lose triggers, scoring, physics modifiers, status effects</td>
+              <td>Runs inside <code>owo-engine-sim</code> tick; Rhai <code>no_float</code> + fixed-point types only</td>
+            </tr>
+            <tr>
+              <td><strong>Procedural Generation</strong></td>
+              <td>Seeded track/dungeon generators, modular-kit placement, low-poly mesh &amp; palette recipes</td>
+              <td>Pure function of <code>(world_seed, recipe_hash)</code>; bakes identical <code>SIM</code> + <code>RENDER</code> bytes</td>
+            </tr>
+            <tr>
+              <td><strong>Editor Tools &amp; Brushes</strong></td>
+              <td>Custom placement brushes, socket snappers, batch transforms, level validation lints</td>
+              <td>Emits <code>EditorCommand</code> transactions (undoable, identical to MCP mutations)</td>
+            </tr>
+            <tr>
+              <td><strong>Camera Rigs</strong></td>
+              <td>Follow/orbit/rail visual cameras, cutscenes, automated QA camera tours</td>
+              <td>Read-only view of <code>World</code>; mechanical <code>input_ref_yaw</code> BAM is the sole sim input</td>
+            </tr>
+            <tr>
+              <td><strong>HUD &amp; Overlays</strong></td>
+              <td>Speedometers, lap timers, ghost splits, debug vectors</td>
+              <td>Reads <code>Int32Array</code> linear-memory snapshot; zero mutation of <code>World</code></td>
+            </tr>
+            <tr>
+              <td><strong>Audio Patches</strong></td>
+              <td>Procedural <code>sfxr</code> / <code>FunDSP</code> synth graphs and adaptive music triggers</td>
+              <td>Consumes sim event stream; never feeds back into sim</td>
+            </tr>
+            <tr>
+              <td><strong>AI &amp; Playtest Bots</strong></td>
+              <td>NPC steering, automated playtesters, soak/fuzzing agents</td>
+              <td>Consumes deterministic substream RNG and emits standard <code>CanonicalInput</code> frames</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h4>Scripting Runtime Stack</h4>
+            <span class="pill ok">&lt; 5 ms Hot-Reload</span>
+          </div>
+          <ul class="small">
+            <li><strong>Primary Runtime &mdash; Rhai (<code>no_float</code>):</strong> Compiled with <code>no_float</code>, registered <code>Fixed</code> / <code>Angle</code> / <code>FxVec3</code> types, <code>BTreeMap</code> ordered object maps, and strict per-tick operation and memory caps. Runs identically in native and browser WASM with <code>&lt; 5 ms</code> hot-reload.</li>
+            <li><strong>Phase 3 Mods &mdash; WASM Guest Plugins:</strong> <code>wasmi</code> (and deterministic <code>wasmtime</code> native) for heavy custom systems and untrusted user-generated mods with fuel metering.</li>
+            <li><strong>Hard Ban:</strong> Zero Lua, LuaJIT, or JavaScript in simulation ticks (<code>f64</code> + platform <code>libm</code> ULP variance silently breaks replay parity).</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h4>Seeded Determinism (Trackmania Model)</h4>
+            <span class="pill brass">15&ndash;50 KB / 10 min</span>
+          </div>
+          <ul class="small">
+            <li><strong>Substream Derivation:</strong> All procgen, spawns, and AI consume explicit <code>ChaCha8Rng</code> substreams keyed by <code>(world_seed, tick_count, stream_id)</code>.</li>
+            <li><strong>Ghost Racing &amp; Multi-Timeline:</strong> A run is fully defined by <code>(world_seed, map_hash, .tape)</code>, allowing dozens of live ghosts simultaneously with zero transform/video bloat.</li>
+            <li><strong>Headless Input-Only Verification:</strong> Leaderboards, achievements, and bug reports verify by re-simulating the <code>.tape</code> headless at 1,000x+ real-time and matching the final <code>blake3</code> / <code>chain_hash</code>.</li>
+            <li><strong>TAS &amp; Edit-and-Re-simulate:</strong> Scrub to any tick, branch from a checkpoint, edit a platform or jump script, and re-simulate the exact tape live.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 6                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-6" class="spec-section">
+      <div class="sec-label">Section 06</div>
+      <h2>WebGPU Rendering, Low-Poly Pipeline &amp; Progressive Web Asset Streaming</h2>
+
+      <h3>Rendering Targets &amp; WASM Bundle Budget</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Target</th>
+              <th>Backend / Feature</th>
+              <th>Size / Frame Target</th>
+              <th>Contract</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Native Host (Apple Silicon)</strong></td>
+              <td><code>wgpu</code> (v31.x) Metal</td>
+              <td>120 Hz ProMotion / <code>0 Hz</code> idle</td>
+              <td>Docked Metal Stage or headless offscreen capture (<code>compatible_surface: None</code>)</td>
+            </tr>
+            <tr class="row-hl">
+              <td><strong>WebGPU-Only WASM (Default)</strong></td>
+              <td><code>wgpu</code> <code>features = ["webgpu"]</code></td>
+              <td><strong>200&ndash;350 KB Brotli</strong> (500&ndash;800 KB raw)</td>
+              <td>Recommended MVP default; <code>naga</code> tree-shaken out; native WGSL &amp; compute shaders</td>
+            </tr>
+            <tr>
+              <td><strong>WebGPU + WebGL2 (Avoid)</strong></td>
+              <td><code>features = ["webgpu", "webgl"]</code></td>
+              <td>3&ndash;6+ MB raw (1.1&ndash;2.2 MB Brotli)</td>
+              <td><span class="pill danger">Bundle Cliff</span> Pulls <code>naga</code> + <code>wgpu-core</code>; use optional 10-line dual-WASM loader if fallback needed</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Int-Packed Low-Poly Pipeline &amp; Audio</h3>
+      <ul>
+        <li><strong>Camera-Relative Rebasing:</strong> Every frame subtracts <code>entity_pos - cam_pos</code> in <code>I48F16</code> <em>before</em> casting to <code>f32</code> (exact at <code>2<sup>&minus;16</sup></code>) plus render-only alpha interpolation &mdash; zero GPU jitter at any world coordinate.</li>
+        <li><strong>Compact Vertex Formats:</strong> <strong>12 B/vert</strong> (<code>Sint16x4</code> quantized local position + palette index, <code>Unorm10_10_10_2</code> normal) for smooth/mixed meshes, or <strong>8 B/vert</strong> flat-shaded (normals computed via <code>dpdx</code>/<code>dpdy</code> in fragment shader, eliminating hard-edge vertex duplication).</li>
+        <li><strong>1 Mega-Buffer + 256-Entry Palette LUT:</strong> Unified vertex/index mega-buffer + 1D palette texture keeps scenes under <strong>&lt; 50 draw calls/frame</strong> with 1 pipeline and 1 bind group.</li>
+        <li><strong>Lighting &amp; Shaders:</strong> Single texel-snapped directional shadow map (<code>1024</code>/<code>2048</code> + 2&times;2 PCF); build-time WGSL modules via <code>wesl</code> + <code>device.push_error_scope</code> atomic crash-free hot-reload.</li>
+        <li><strong>Thin <code>AudioBackend</code> Trait:</strong> <code>kira</code> on native Apple Silicon and <code>web-sys</code> WebAudio on WASM (unlocking <code>AudioContext</code> on first user gesture).</li>
+      </ul>
+
+      <div class="card">
+        <div class="card-head">
+          <h4>Enforced PS1 / N64 &ldquo;Limit the Canvas&rdquo; Budgets (Bake-Time Gate)</h4>
+          <span class="pill warn">Hard Baker Rejection</span>
+        </div>
+        <p class="small muted">
+          Intentional retro hardware ceilings (configurable per title in <code>game.toml</code>) are enforced at bake time by <code>owo-engine-asset</code> and <code>level_validate</code> &mdash; so humans, procedural scripts, and AI agents cannot accidentally break the aesthetic or blow frame/web-streaming budgets.
+        </p>
+        <div class="table-wrap" style="margin-bottom: 0;">
+          <table>
+            <thead>
+              <tr>
+                <th>Budget Dimension</th>
+                <th>Default Ceiling (PS1 / N64 Era)</th>
+                <th>Why It Matters</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Hero Model (e.g., SxS)</strong></td>
+                <td><code>&le; 1,500&ndash;3,000</code> tris (chassis + wheels + suspension)</td>
+                <td>Crisp readable silhouettes; sub-millisecond vertex/shadow cost</td>
+              </tr>
+              <tr>
+                <td><strong>Props / Modular Kit</strong></td>
+                <td><code>&le; 100&ndash;400</code> tris per mesh</td>
+                <td>Fits cleanly in <code>u16</code> submesh indices + 1 Mega-Buffer</td>
+              </tr>
+              <tr>
+                <td><strong>On-Screen Scene Budget</strong></td>
+                <td><code>&le; 15,000&ndash;30,000</code> visible tris/frame</td>
+                <td>Effortless 120 Hz Apple Silicon Metal &amp; 60+ Hz WebGPU on any laptop/phone</td>
+              </tr>
+              <tr>
+                <td><strong>Materials &amp; Textures</strong></td>
+                <td><strong>Vertex-color + 256-entry Palette LUT first.</strong> Optional textures hard-capped at <strong><code>64&times;64</code> or <code>128&times;128</code> px</strong> (POT only), indexed <strong>4-bit (16-color) / 8-bit (256-color)</strong> CLUT palettes, <code>Nearest</code> filtering, <strong>zero 4K PBR maps</strong> (no normal/roughness/AO texture bloat)</td>
+                <td>Authentic N64 TMEM / PS1 CLUT look; eliminates blurry textures and giant VRAM/download payloads</td>
+              </tr>
+              <tr>
+                <td><strong>Per-Biome Texture VRAM</strong></td>
+                <td><code>&le; 2&ndash;4 MB</code> per active streaming chunk</td>
+                <td>Guarantees sub-second progressive web chunk streaming and tiny <code>core.lpak</code> boot</td>
+              </tr>
+              <tr>
+                <td><strong>Retro Stylization Suite (Built-In)</strong></td>
+                <td>PS1 clip-space vertex snap, flat/Gouraud shading, 4&times;4 Bayer dither + color quantization, depth/normal outlines, crisp internal low-res pass (<code>320&times;240</code> / <code>640&times;360</code>)</td>
+                <td>First-class toggleable render passes (zero effect on fixed-point sim or <code>blake3</code> hashes)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="callout info">
+        <div class="callout-title">
+          <span class="pill info">ASSET AUTHORING NOTES</span>
+          <span>Blender for Low-Poly Models &middot; Official Figma MCP (or future <code>owo-texture</code>) for Textures</span>
+        </div>
+        <ul class="small" style="margin-bottom: 0;">
+          <li><strong>Low-Poly 3D Models:</strong> Author in <strong>Blender 5.2.1 LTS</strong> (composing cleanly with <code>OwO Maker</code> / headless Python scripts) &rarr; export <code>.glb</code> &rarr; <code>owo-engine-asset</code> enforces PS1/N64 tri ceilings and quantizes into <code>.lpak</code>.</li>
+          <li><strong>Textures &amp; Palettes:</strong> Use the <strong>official Figma MCP directly</strong> (zero OwO wrapper, same pattern as <code>OwO Maker</code>) &mdash; or pixel/tile tools (Aseprite/LibreSprite/procedural Rust) &mdash; exporting source PNGs that the baker enforces to <code>64&times;64</code>/<code>128&times;128</code> indexed 4-bit/8-bit CLUTs.</li>
+          <li><strong>Planned Companion (<code>owo-texture</code>):</strong> Dedicated local-first pixel / indexed-CLUT / Bayer-dithered / tileable PS1&ndash;N64 texture generator following the OwO 3-surface contract (alongside official Figma MCP for layout/UI art).</li>
+        </ul>
+      </div>
+
+      <h3>Progressive Web Asset Loading Pipeline (Sim-Safe Streaming)</h3>
+      <div class="callout info">
+        <div class="callout-title">
+          <span class="pill info">HARD DETERMINISM INVARIANT</span>
+          <span>Visual chunk streaming latency or network failure MUST NEVER alter simulation ticks or hashes</span>
+        </div>
+        <p class="small">
+          <code>owo-engine-sim</code> reads exclusively from the <code>SIM</code> section bundled in <code>core.lpak</code>. Visual meshes, higher LODs, level dressing, extra palettes, and audio banks stream asynchronously from content-addressed <code>chunk_&lt;blake3&gt;.lpak</code> files over lightweight low-poly placeholders. Material dot-tags (<code>.ground</code>, <code>.alpha</code>) and an automated <strong>visual-dressing isolation test gate</strong> prove that editing or omitting visual chunks produces zero byte changes in collision or sim state.
+        </p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h4>Two-Tier <code>.lpak</code> Split</h4>
+            <span class="pill ok">&lt; 1 s Boot</span>
+          </div>
+          <ul class="small">
+            <li><strong><code>core.lpak</code> (<code>&lt; 1&ndash;2 MB</code>, blocking boot):</strong> Engine shell, base 256-entry palette, fallback low-poly primitives, and the complete <strong><code>SIM</code> section</strong> (colliders, static integer BVH, triggers, scripts, seeds &mdash; tens of KB per level).</li>
+            <li><strong><code>chunk_&lt;blake3&gt;.lpak</code> (on-demand):</strong> Spatial-zone <code>RENDER</code> meshes, LODs, extra palettes, and audio banks baked via <code>gltf</code> + <code>meshopt</code> + <code>lz4_flex</code>.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h4>Resilient Fetch, Upload &amp; LRU</h4>
+            <span class="pill brass">Hitch-Free</span>
+          </div>
+          <ul class="small">
+            <li><strong>Prioritized Queue:</strong> Ranks chunks by camera distance, visibility, and preload hints; caps concurrent <code>fetch()</code> calls and cancels stale fetches via <code>AbortController</code> on zone exit.</li>
+            <li><strong>Persistence:</strong> Immutable <code>blake3</code> URLs backed by HTTP cache + <strong>Cache API / IndexedDB</strong> for instant repeat visits and offline play.</li>
+            <li><strong>Time-Sliced Upload &amp; LRU:</strong> Caps <code>lz4_flex</code> decode + <code>queue.write_buffer</code> at <strong><code>&lt;= 2 ms/frame</code></strong>, drops CPU staging immediately, and evicts distant chunks under a <strong>64&ndash;256 MB LRU</strong> ceiling.</li>
+            <li><strong>Graceful Failure:</strong> Exponential-backoff retries; persistent failures render low-poly placeholders and log telemetry without stalling or panicking sim.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="code-block">
+        <div class="code-bar">
+          <span>Cargo.toml &mdash; Minimal WebGPU WASM Release Profile + wasm-opt</span>
+          <button type="button" class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Post-build:
+# wasm-opt -Oz --converge -o dist/game.wasm target/wasm32-unknown-unknown/wasm-release/owo_engine_web.wasm</code></pre>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 7                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-7" class="spec-section">
+      <div class="sec-label">Section 07</div>
+      <h2>Editor UX &amp; 3-Surface Contract (CLI, MCP, WebView)</h2>
+
+      <h3>Option C Hybrid Editor Architecture (Recommended)</h3>
+      <p>
+        Rather than fighting <code>owo ui</code> with pure <code>egui</code> (breaks 9 OwO themes and 3-surface parity) or suffering DOM projection lag in a pure WebView, <strong>OwO Engine</strong> adopts <strong>Option C Hybrid</strong>:
+      </p>
+      <ul>
+        <li><strong>WebView Chrome (<code>owo ui engine</code>):</strong> Built with <code>.owo-spec/ui-kit/</code> + all 9 OwO themes. Hosts the Scene Hierarchy, <code>schemars</code>-generated Inspector, Modular Kit &amp; Palette LUT Browser, and Replay Scrubber.</li>
+        <li><strong>WASM / WebGPU <code>&lt;canvas&gt;</code> (or Docked Metal Stage):</strong> Owns 3D picking (integer raycast), grid, and fixed-point-snapped 3D gizmos with zero pointer latency.</li>
+        <li><strong>Zero-Copy HUD Bridge:</strong> Exposes live 60 Hz simulation metrics to WebView chrome via a shared <code>Int32Array</code> view into WASM linear memory.</li>
+        <li><strong>Editable Scene IR &rarr; Runtime Bundle:</strong> All edits mutate the git-friendly Scene IR (RON/TOML) via <code>EditorCommand</code> and compile on Play/hot-reload into immutable runtime <code>SIM</code> + <code>RENDER</code> bundles.</li>
+      </ul>
+
+      <h3>4 Determinism-Powered Editor Workflows</h3>
+      <div class="grid-2">
+        <div class="card">
+          <h4>1. Instant PIE Snapshot / Restore (&lt; 1 ms)</h4>
+          <p class="small muted">Entering Play-In-Editor snapshots Tick 0 via <code>memcpy</code>; hitting Stop restores bit-exact pre-play state with zero leaked mutations.</p>
+        </div>
+        <div class="card">
+          <h4>2. Frame-by-Frame Stepping (+1 / -1 Tick)</h4>
+          <p class="small muted">Single-step forward or backward while inspecting fixed-point registers, KCC contact/grip state, and <code>ChaCha8Rng</code> words.</p>
+        </div>
+        <div class="card">
+          <h4>3. Replay Scrubber + Edit-and-Re-simulate</h4>
+          <p class="small muted">Sparse snapshots + <code>.tape</code> enable instant timeline scrubbing and live trajectory updates while moving platforms or tuning Rhai scripts.</p>
+        </div>
+        <div class="card">
+          <h4>4. State Diff Viewer &amp; 3D Heatmaps</h4>
+          <p class="small muted">Highlights the exact tick, entity ID, and field where two runs diverge; renders local-first death, stuck-spot, and frame-drop heatmaps + <code>#tape=</code> URL deep links.</p>
+        </div>
+      </div>
+
+      <h3>Complete <code>owo_engine_*</code> MCP &amp; CLI Surface Contract (Pillar 5)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Trust Tier</th>
+              <th>MCP Tool (<code>owo_engine_*</code>)</th>
+              <th>CLI Equivalent (<code>owo engine ...</code>)</th>
+              <th>Purpose &amp; Output</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="pill ok">Read-Only</span></td>
+              <td><code>owo_engine_scene_query</code><br><code>owo_engine_entity_inspect</code></td>
+              <td><code>scene query</code> / <code>entity inspect</code></td>
+              <td>Query Scene IR hierarchy, components, and fixed-point transforms</td>
+            </tr>
+            <tr>
+              <td><span class="pill ok">Read-Only</span></td>
+              <td><code>owo_engine_level_validate</code></td>
+              <td><code>level validate</code></td>
+              <td>Check grounding, overlapping static colliders, <code>|coord| &lt;= 16384</code>, navmesh reachability</td>
+            </tr>
+            <tr>
+              <td><span class="pill ok">Read-Only</span></td>
+              <td><code>owo_engine_sim_run</code><br><code>owo_engine_replay_verify</code><br><code>owo_engine_replay_bisect</code></td>
+              <td><code>sim run</code> / <code>replay verify</code> / <code>replay bisect</code></td>
+              <td>Headless 1,000x+ sim, cross-target <code>blake3</code> verification, binary-search divergent tick/field</td>
+            </tr>
+            <tr>
+              <td><span class="pill ok">Read-Only</span></td>
+              <td><code>owo_engine_viewport_capture</code><br><code>owo_engine_telemetry_summary</code></td>
+              <td><code>viewport capture</code> / <code>telemetry summary</code></td>
+              <td>Offscreen Metal/Lavapipe PNG (with wireframe/hitbox/heatmap overlays) &amp; local JSONL telemetry stats</td>
+            </tr>
+            <tr>
+              <td><span class="pill ok">Read-Only / Session</span></td>
+              <td><code>owo_engine_play_session_start</code><br><code>owo_engine_play_observe</code><br><code>owo_engine_play_act</code><br><code>owo_engine_play_rewind</code></td>
+              <td><code>play start</code> / <code>play observe</code> / <code>play act</code> / <code>play rewind</code></td>
+              <td><strong>First-class agent gameplay:</strong> spawn a seeded session (headless or live-mirrored in <code>owo ui engine</code>), read structured state + POV/chase screenshot, inject canonical <code>InputSnapshot</code> for <em>N</em> ticks, rewind/branch, and save ghost <code>.tape</code></td>
+            </tr>
+            <tr>
+              <td><span class="pill info">Workspace Write</span></td>
+              <td><code>owo_engine_scene_mutate</code><br><code>owo_engine_palette_generate</code></td>
+              <td><code>scene mutate</code> / <code>palette generate</code></td>
+              <td>Apply undoable <code>EditorCommand</code> batch or update 256-entry palette LUT</td>
+            </tr>
+            <tr>
+              <td><span class="pill info">Workspace Write</span></td>
+              <td><code>owo_engine_mesh_generate</code><br><code>owo_engine_audio_generate</code></td>
+              <td><code>mesh generate</code> / <code>audio generate</code></td>
+              <td>Procedural Rust geo / headless Blender 5.2.1 <code>.glb</code> &amp; <code>sfxr</code>/<code>FunDSP</code> recipes</td>
+            </tr>
+            <tr>
+              <td><span class="pill info">Workspace Write</span></td>
+              <td><code>owo_engine_tape_record_bot</code></td>
+              <td><code>tape record-bot</code></td>
+              <td>Run deterministic bot script and write compact <code>.tape</code> artifact to <code>0700</code> dir</td>
+            </tr>
+            <tr class="row-hl">
+              <td><span class="pill warn">prompt-user</span></td>
+              <td><code>owo_engine_baseline_update</code></td>
+              <td><code>baseline update</code></td>
+              <td>Stages 3-up visual diff <code>[expected, actual, heatmap]</code> in 1-click Micro-Approval Card before updating golden PNGs</td>
+            </tr>
+            <tr class="row-hl">
+              <td><span class="pill warn">prompt-user</span></td>
+              <td><code>owo_engine_build_publish_wasm</code></td>
+              <td><code>build publish-wasm</code></td>
+              <td>Builds &amp; publishes release WebGPU WASM + <code>.lpak</code> bundle outside workspace (requires human approval)</td>
+            </tr>
+            <tr class="row-hl">
+              <td><span class="pill warn">prompt-user</span></td>
+              <td><code>owo_engine_config_write</code></td>
+              <td><code>config write</code></td>
+              <td>Modifies <code>~/.config/owo/engine.toml</code> or workspace policy (requires human approval)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>First-Class Agent Play Surface (Pillar 5 Gameplay Parity)</h3>
+          <span class="pill accent">Zero Synthetic OS Input</span>
+        </div>
+        <p class="small muted">
+          Agents don&rsquo;t just build and unit-test games &mdash; they <strong>play</strong> them through the exact same canonical <code>InputSnapshot</code> port as a human, with zero timing flakiness and zero OS mouse/keyboard hacks.
+        </p>
+        <div class="grid-2" style="margin-bottom: 0;">
+          <div>
+            <h4>Mode 1 &middot; Interactive Agent Play (<code>owo_engine_play_*</code>)</h4>
+            <ul class="small">
+              <li><strong>Observe:</strong> Structured telemetry (pose, velocity, wheel compression/grip, nearby checkpoints/hazards, timer) + optional <code>viewport_capture</code> chase/POV screenshot.</li>
+              <li><strong>Act &amp; Rewind:</strong> Submit canonical integer inputs (<code>steer</code>, <code>throttle</code>, <code>brake</code>, <code>diff_lock</code>, etc.) for <code>hold_ticks</code>, advance deterministically, rewind mistakes via snapshot ring buffer, and save best runs as ghost <code>.tape</code>s.</li>
+              <li><strong>Live Watchable (Built-In):</strong> Mirror any agent&rsquo;s live play session inside <code>owo ui engine</code> so humans can watch an agent drive, climb, jump, and playtest in real time.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Mode 2 &middot; Scripted High-Speed Play (1,000x RT)</h4>
+            <ul class="small">
+              <li>Agent authors a deterministic <strong>Rhai (<code>no_float</code>)</strong> driver/player script and runs it via <code>sim_run</code> across hundreds of seeds in seconds.</li>
+              <li>Automatically records failing or record-breaking runs as 15&ndash;50 KB <code>.tape</code> files that humans can scrub in the editor or race as live ghosts.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 8                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-8" class="spec-section">
+      <div class="sec-label">Section 08</div>
+      <h2>OwO 4-Tier Testing &amp; Verification Contract (<code>RULE-030</code>)</h2>
+      <p>
+        Because <code>owo-engine-sim</code> has zero GPU, window, or wall-clock dependencies, a 60 Hz tick runs in <strong>20&ndash;150 &mu;s</strong> (6,000&ndash;50,000 ticks/sec). Every change passes all four mandatory OwO verification tiers:
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Tier (<code>RULE-030</code>)</th>
+              <th>Budget</th>
+              <th>Scope &amp; Required Assertions</th>
+              <th>Enforcement Mechanism</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. Unit</strong></td>
+              <td><code>&lt; 1 s</code></td>
+              <td><code>I48F16</code>/<code>I16F16</code>/<code>I2F30</code> saturating overflow guards, <code>Angle(u32)</code> BAM &amp; LUT error bounds, analytical collision primitives, Rhai <code>no_float</code> bindings &amp; op/memory caps, <code>.lpak</code> header/chunk decoders</td>
+              <td><code>cargo test</code> + <code>#![deny(clippy::float_arithmetic)]</code> + <code>clippy.toml</code></td>
+            </tr>
+            <tr>
+              <td><strong>2. Integration</strong></td>
+              <td><code>1&ndash;5 s</code></td>
+              <td>Level grounding, zero overlapping static colliders, bake-time <code>|coord| &lt;= 16384</code>, <code>EditorCommand</code> &harr; MCP round-trips, <strong>byte-reproducible <code>.lpak</code> re-bake gate</strong>, <strong>visual-dressing isolation gate</strong>, and <strong>progressive chunk-fault resilience</strong> (delayed/dropped <code>chunk_&lt;blake3&gt;.lpak</code> never alters sim hash)</td>
+              <td>Headless <code>level_validate</code> + deterministic mock chunk loader</td>
+            </tr>
+            <tr class="row-hl">
+              <td><strong>3. Sim (Replay &amp; Visual)</strong></td>
+              <td><code>2&ndash;10 s</code></td>
+              <td><strong>Cross-target parity:</strong> bit-exact <code>state_hash</code> &amp; running <code>chain_hash</code> across <code>aarch64-macos</code>, <code>x86_64-linux</code>, and shipped <code>wasm32</code> (via <code>wasmtime</code>). <strong>Additive-only golden corpus gate</strong> (old tapes never silently mutated). <strong>Headless visual regression:</strong> Metal &amp; Linux Mesa Lavapipe <code>SSIM &gt;= 0.995</code> with 3-up diff bundle</td>
+              <td><code>replay_verify</code> + <strong><code>replay_bisect</code></strong> (binary-searches exact divergent tick, system &amp; entity field) + offscreen <code>wgpu</code></td>
+            </tr>
+            <tr>
+              <td><strong>4. Agent Fuzzing</strong></td>
+              <td><code>100k&ndash;1M+ ticks</code></td>
+              <td>Zero panics, integer overflows, OOB pool access, Rhai budget escapes, or level soft-locks across randomized seeds, adversarial input tapes, and injected chunk-streaming faults</td>
+              <td>OwO Harness <code>agent-fuzzing</code> + deterministic bot drivers + soak runner</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 9                                                           -->
+    <!-- =================================================================== -->
+    <section id="sec-9" class="spec-section">
+      <div class="sec-label">Section 09</div>
+      <h2>Security-to-a-Fault Threat Model &amp; Invariants</h2>
+      <p>
+        Per <code>policies/security.md</code> and <code>CHARTER.md</code> Pillar 5, <strong>OwO Engine</strong> enforces strict local-only, least-privilege boundaries across daemon, subprocesses, scripts, and MCP surfaces:
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Surface</th>
+              <th>Threat</th>
+              <th>Enforced Invariant</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Zone B1 Zero-Network</strong></td>
+              <td>Silent asset exfiltration, telemetry phone-home, or unauthorized remote fetches from host daemon</td>
+              <td><code>local_only = true</code> is a hard <code>const</code> in <code>engine.schema.json</code>. <code>libexec/owo-engined</code> carries zero outbound network entitlements; telemetry is local opt-in JSONL only.</td>
+            </tr>
+            <tr>
+              <td><strong>Subprocess Execution</strong></td>
+              <td>Shell injection or path traversal when invoking <code>blender</code>, <code>cargo</code>, or <code>wasm-opt</code></td>
+              <td>Direct argv arrays only (zero <code>sh -c</code> / <code>eval</code>), bounded execution timeouts, and strict rejection of <code>..</code>, NUL bytes, and symlink escapes on all workspace/export paths.</td>
+            </tr>
+            <tr>
+              <td><strong>Control vs. Data Plane</strong></td>
+              <td>Memory exhaustion or socket DoS from large meshes, textures, or runaway build jobs</td>
+              <td><code>owod.sock</code> enforces <code>256 KiB</code> RPC frame cap, <code>4 KiB</code> event cap, and <code>30 s</code> <code>command.invoke</code> timeout. Long jobs return <code>job_id</code> immediately and stream progress; heavy artifacts live in <code>0700</code> dirs passed by ID/path only.</td>
+            </tr>
+            <tr>
+              <td><strong>Script Sandbox</strong></td>
+              <td>Infinite loops, OOM bombs, or host-state leaks inside user/agent Rhai or WASM scripts</td>
+              <td>Rhai enforces hard per-tick max-operations, max-call-depth, and max-string/array allocation budgets with zero FS/network/clock bindings; Phase 3 <code>wasmi</code> adds fuel metering.</td>
+            </tr>
+            <tr>
+              <td><strong>WebView CSP Boundary</strong></td>
+              <td>XSS or arbitrary JS evaluation inside <code>owo ui engine</code></td>
+              <td>Zero external CDNs/URLs; JS <code>'unsafe-eval'</code> strictly banned. Component-scoped <code>'wasm-unsafe-eval'</code> opt-in only if Path A is chosen (or zero opt-in under Path B Docked Metal Stage).</td>
+            </tr>
+            <tr>
+              <td><strong>Pillar 5 MCP Governance</strong></td>
+              <td>Prompt-injected agent silently overwriting golden visual baselines, publishing builds, or editing config</td>
+              <td><code>services.engine.mode</code> defaults to <code>read-only</code>. <code>baseline_update</code>, <code>build_publish_wasm</code>, and <code>config_write</code> always resolve to <code>prompt-user</code> (<code>allow_unapproved_writes = false</code>), staging a 1-click human Micro-Approval Card.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 10                                                          -->
+    <!-- =================================================================== -->
+    <section id="sec-10" class="spec-section">
+      <div class="sec-label">Section 10</div>
+      <h2>Phased Roadmap &amp; Pre-Build Spike Gates</h2>
+
+      <div class="phase-grid">
+        <div class="phase-card p0">
+          <div class="phase-head">
+            <span class="phase-tag">PHASE 0</span>
+            <span class="pill">Weeks 1&ndash;2</span>
+          </div>
+          <h4>Deterministic Core &amp; CI Parity</h4>
+          <ul class="small">
+            <li><code>owo-engine-math</code> (<code>I48F16</code>/<code>I16F16</code>/<code>I2F30</code>/<code>Angle</code> BAM + LUTs) &amp; <code>owo-engine-sim</code></li>
+            <li><code>#[repr(C)] World</code> + <code>Pool&lt;T,N&gt;</code> + Rust <code>SimDriver</code></li>
+            <li><code>EditorCommand</code> bus + read/sim MCP tools</li>
+            <li>Native-vs-<code>wasmtime</code> CI matrix + <code>replay_bisect</code></li>
+          </ul>
+        </div>
+
+        <div class="phase-card p1">
+          <div class="phase-head">
+            <span class="phase-tag">PHASE 1</span>
+            <span class="pill brass">Weeks 3&ndash;5</span>
+          </div>
+          <h4>Hybrid Editor &amp; WebGPU MVP</h4>
+          <ul class="small">
+            <li><code>owo ui engine</code> Hybrid MVP + <code>schemars</code> Inspector</li>
+            <li><code>owo-engine-render</code>: 1 Mega-Buffer + 256 Palette LUT + fixed-point 3D gizmos</li>
+            <li>Instant <code>&lt; 1 ms</code> PIE play/pause/step</li>
+            <li>Headless Metal &amp; Lavapipe <code>viewport_capture</code> (<code>SSIM &gt;= 0.995</code>) + atomic <code>wesl</code> reload</li>
+          </ul>
+        </div>
+
+        <div class="phase-card p2">
+          <div class="phase-head">
+            <span class="phase-tag">PHASE 2</span>
+            <span class="pill info">Weeks 6&ndash;9</span>
+          </div>
+          <h4>Assets, Streaming &amp; Scrubber</h4>
+          <ul class="small">
+            <li><code>.lpak</code> baker (<code>SIM</code>/<code>RENDER</code> split) + progressive chunk streamer (<code>&lt;= 2 ms/frame</code>)</li>
+            <li><code>OwO Maker</code> Blender 5.2.1 <code>.glb</code> bridge &amp; kit stamp/socket snapping</li>
+            <li>Live 256-entry palette LUT editor</li>
+            <li>Replay Scrubber + Edit-and-Re-simulate + <code>sfxr</code>/<code>FunDSP</code> audio</li>
+          </ul>
+        </div>
+
+        <div class="phase-card p3">
+          <div class="phase-head">
+            <span class="phase-tag">PHASE 3</span>
+            <span class="pill ok">Weeks 10+</span>
+          </div>
+          <h4>Scripting, Sharing &amp; Mods</h4>
+          <ul class="small">
+            <li>Full Rhai (<code>no_float</code>) total scriptability across gameplay/procgen/editor/bots</li>
+            <li>WASM <code>#tape=</code> URL deep-link sharing &amp; 3D telemetry heatmaps</li>
+            <li><strong>Included:</strong> <code>ggrs</code> rollback netcode multiplayer (seeded synthetic-transport CI harness)</li>
+            <li><strong>Included:</strong> <code>wasmi</code> / deterministic <code>wasmtime</code> sandboxed UGC mod plugins + native <code>dev-overlay</code> debug HUD</li>
+            <li><strong>Included:</strong> 10-line dual-WASM loader (<code>game_webgpu.wasm</code> primary + <code>game_webgl.wasm</code> fallback) &amp; <code>owo-texture</code> companion hook</li>
+          </ul>
+        </div>
+      </div>
+
+      <h3>Recommended Crate Stack Summary</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Domain</th>
+              <th>Canonical Crates / Tools</th>
+              <th>Rationale</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Math &amp; Sim</strong></td>
+              <td><code>fixed</code>, <code>cordic</code>, <code>fixed-sqrt</code> / <code>u64::isqrt</code>, <code>bytemuck</code>, <code>blake3</code>, <code>rand_chacha</code></td>
+              <td>Zero-float, zero-<code>i128</code>, <code>&lt; 20 &mu;s</code> snapshots, bit-exact hashing</td>
+            </tr>
+            <tr>
+              <td><strong>Render &amp; Profile</strong></td>
+              <td><code>wgpu</code> (v31.x, <code>webgpu</code>), <code>wesl</code>, <code>notify</code>, <code>wgpu-profiler</code>, <code>tracy-client</code></td>
+              <td>200&ndash;350 KB Brotli WASM, atomic WGSL reload, Metal + Lavapipe headless</td>
+            </tr>
+            <tr>
+              <td><strong>Assets &amp; Audio</strong></td>
+              <td><code>gltf</code>, <code>meshopt</code>, <code>lz4_flex</code>, <code>kira</code> (native), <code>web-sys</code> WebAudio (WASM)</td>
+              <td>Offline <code>.lpak</code> zero-copy load, progressive chunking, thin audio trait</td>
+            </tr>
+            <tr>
+              <td><strong>Editor, Script &amp; CI</strong></td>
+              <td><code>schemars</code>, <code>rhai</code> (<code>no_float</code>), <code>subsecond</code>, <code>wasmtime</code>, <code>wasmi</code>, <code>ggrs</code></td>
+              <td>Schema-driven UI, instant deterministic scripting, cross-target CI parity</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>4 Pre-Build Decisions &amp; Spike Gates</h3>
+      <div class="gate-row">
+        <div class="gate-num">1</div>
+        <div>
+          <h4>Trademark Name Sign-Off (<code>TRADEMARK.md:39</code>) &mdash; <span class="pill ok">DECIDED: OwO Engine</span></h4>
+          <p class="small muted">Locked in as <strong><code>OwO Engine</code> / <code>owo-engine</code></strong> (retiring <code>owo-gaming</code> to avoid Boreal Technology's <strong>OWO / OWO Game</strong> haptic vest conflict while matching the single-word OwO Line convention: <code>owo engine &lt;action&gt;</code>, <code>owo ui engine</code>, <code>owo_engine_*</code>).</p>
+        </div>
+      </div>
+
+      <div class="gate-row">
+        <div class="gate-num">2</div>
+        <div>
+          <h4>1-Day <code>WKWebView</code> WebGPU + <code>'wasm-unsafe-eval'</code> Spike</h4>
+          <p class="small muted">Verify <code>navigator.gpu</code> and <code>WebAssembly.instantiateStreaming</code> inside <code>OwO Mux</code>'s <code>owo-ui://</code> <code>WKWebView</code> on macOS 15/26 under a scoped CSP opt-in &mdash; or commit upfront to Path B (<code>OwO Mux</code> Docked 120 Hz Metal Stage via <code>watch-stage</code> / <code>StageRectHub</code>).</p>
+        </div>
+      </div>
+
+      <div class="gate-row">
+        <div class="gate-num">3</div>
+        <div>
+          <h4>WebGPU-Only vs. Dual-WASM Bundle &mdash; <span class="pill ok">DECIDED: Dual-WASM Loader</span></h4>
+          <p class="small muted">Ship <code>game_webgpu.wasm</code> (200&ndash;350 KB Brotli) as the primary fast path picked by a 10-line JS loader on <code>navigator.gpu</code>, with automatic fallback to <code>game_webgl.wasm</code> on older devices so every shared <code>#tape=</code> link just works.</p>
+        </div>
+      </div>
+
+      <div class="gate-row" style="margin-bottom: 0;">
+        <div class="gate-num">4</div>
+        <div>
+          <h4>v1 Physics Scope Gate &mdash; <span class="pill ok">DECIDED: SxS Vehicle + Primitives</span></h4>
+          <p class="small muted">Driven by the first dogfood game (<strong>&sect;11 SxS / UTV Driving Sandbox</strong>): v1 ships with <strong>single-rigid-body chassis dynamics</strong> (diagonal local inverse inertia tensor, <code>I48F16</code> pos + <code>I2F30</code> quat) + <strong>4-wheel raycast/swept-sphere spring-damper suspension</strong> + analytical primitives (<code>AABB</code>, <code>Sphere</code>, <code>Capsule</code>, <code>Triangle</code>) + Static Integer BVH + KCC. General stacked multi-body joint solvers and arbitrary fixed-point GJK/EPA remain deferred post-v1.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- §11 FIRST DOGFOOD GAME: SxS / UTV DRIVING SANDBOX                   -->
+    <!-- =================================================================== -->
+    <section id="sec-11" class="spec-section">
+      <div class="sec-kicker">Section 11 &middot; Vertical Slice &amp; Engine Proof</div>
+      <h2>&sect;11 First Dogfood Game: Scriptable SxS / UTV Driving Sandbox</h2>
+      <p class="sec-lead">
+        Following <code>CHARTER.md</code> Pillar 4 (Dogfooding), the first game built on <strong>OwO Engine</strong> is a <strong>scriptable Side-by-Side (SxS / UTV) physics driving sandbox</strong> with realistic suspension and wheel articulation across <strong>4 streaming biomes</strong> built for climbing, jumping, and racing.
+      </p>
+
+      <div class="callout accent">
+        <div class="callout-title">
+          <span class="pill accent">WHY THIS IS THE PERFECT ENGINE STRESS TEST</span>
+          <span>Exercises every pillar of OwO Engine in one playable vertical slice</span>
+        </div>
+        <ul>
+          <li><strong>Fixed-Point Vehicle Physics:</strong> Forces real 3D rigid-body chassis dynamics, 4-wheel suspension travel, anti-roll bars, and surface-dependent tire grip without float drift or solver blowups.</li>
+          <li><strong>Progressive Web Streaming:</strong> 4 distinct biomes directly validate <code>core.lpak</code> instant web boot + seamless on-demand <code>chunk_&lt;blake3&gt;.lpak</code> biome streaming and palette swaps.</li>
+          <li><strong>Total Scriptability &amp; Trackmania Determinism:</strong> Players and agents live-script suspension tuning, drivetrain modes, custom race/climb rules, and race 15&ndash;50 KB ghost <code>.tape</code> replays with instant Edit-and-Re-simulate.</li>
+        </ul>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Deterministic SxS Vehicle Physics Architecture</h3>
+          <p class="small muted">Raycast / swept-sphere spring-damper vehicle physics: rock-solid in pure fixed-point, zero dynamic 3&times;3 matrix inversions, and ~100 &mu;s/tick headless.</p>
+          <ul class="small">
+            <li><strong>Chassis Rigid Body:</strong> Single <code>#[repr(C)]</code> body (<code>I48F16</code> world pos, <code>I16F16</code> linear/angular vel, <code>I2F30</code> orientation quat) with a precomputed constant local-space diagonal inverse inertia tensor.</li>
+            <li><strong>4 Independent Wheel Casts:</strong> Swept-sphere (or multi-ray) casts from chassis suspension mounts against the Static Integer BVH terrain &amp; climbable rocks &mdash; handles rock ledges smoothly without snagging.</li>
+            <li><strong>Spring-Damper + Anti-Roll + Bump Stops:</strong> <code>F = clamp(k * comp - c * comp_vel)</code> in <code>I16F16</code> (<code>i64</code> intermediates), left/right anti-roll transfer, and hard bump-stop travel limits for authentic SxS rock-crawl articulation and big-air landings.</li>
+            <li><strong>Tire Friction LUT (Contact vs. Grip Split):</strong> Fixed-point Pacejka-lite slip-ratio &amp; slip-angle lookup tables keyed by material dot-tags (<code>.rock</code>, <code>.sand</code>, <code>.mud</code>, <code>.snow</code>, <code>.ice</code>, <code>.wood</code>), supporting 2WD / 4WD / locking differentials.</li>
+            <li><strong>Derived Visual Articulation:</strong> Wheel spin, steering knuckle, coilover compression, and A-arm / trailing-arm angles read straight from per-wheel sim state (never feeding back into <code>World</code>).</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h3>4 Streaming Biomes &amp; Sandbox Play</h3>
+          <p class="small muted">Each biome is a content-addressed <code>chunk_&lt;blake3&gt;.lpak</code> zone + 1D palette LUT + biome surface physics tags, linked in one continuous sandbox or instant-warp map.</p>
+          <div class="table-wrap" style="margin-bottom: 10px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Biome</th>
+                  <th>Surface Tags</th>
+                  <th>Signature Playground</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>1. Red-Rock Canyon</strong></td>
+                  <td><code>.rock</code>, <code>.gravel</code></td>
+                  <td>High-grip slickrock crawls, steep ledges, articulated boulder gardens</td>
+                </tr>
+                <tr>
+                  <td><strong>2. Desert Dunes</strong></td>
+                  <td><code>.sand</code>, <code>.salt</code></td>
+                  <td>Soft-sand drift bowls, massive tabletop jumps, flat-out speed runs</td>
+                </tr>
+                <tr>
+                  <td><strong>3. Alpine Mud &amp; Forest</strong></td>
+                  <td><code>.mud</code>, <code>.dirt</code>, <code>.wood</code></td>
+                  <td>Deep rut climbs, log bridges, technical hill-climb switchbacks</td>
+                </tr>
+                <tr>
+                  <td><strong>4. Glacier Ridge</strong></td>
+                  <td><code>.snow</code>, <code>.ice</code></td>
+                  <td>Low-grip drift hairpins, icy ramp gaps, high-elevation jump chains</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="small muted"><strong>Scriptable Sandbox Modes &amp; Agent Play (Rhai <code>no_float</code> + <code>owo_engine_play_*</code>):</strong> Live-tune spring/damper rates, wheelbase, tire grip, diff-lock, and turbo; script checkpoint races, rock-crawl gate challenges, and jump-distance leaderboards &mdash; and let <strong>AI agents directly drive the SxS</strong> across all 4 biomes (interactive or 1,000x scripted bots) to playtest climbs/jumps and race human ghost <code>.tape</code> URLs.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Dogfood Verification Across the 4 Test Tiers (<code>RULE-030</code>)</h3>
+        <ul class="small">
+          <li><strong>1. Unit:</strong> Spring-damper clamp bounds (zero explosion on max compression), tire slip LUT monotonicity, inertia/torque fixed-point overflow guards, Rhai vehicle-tuning API bindings.</li>
+          <li><strong>2. Integration:</strong> All 4 biome spawn pads grounded, every rock-crawl &amp; race checkpoint reachable, biome chunk load/unload/failure never alters chassis tick hash.</li>
+          <li><strong>3. Sim:</strong> Golden SxS climb/jump/race <code>.tape</code> replays match <code>blake3</code> &amp; <code>chain_hash</code> bit-for-bit across <code>aarch64-macos</code>, <code>x86_64-linux</code>, and shipped <code>wasm32</code> + Lavapipe visual checks of suspension articulation.</li>
+          <li><strong>4. Agent Fuzzing:</strong> Autonomous driver bots hammer ramps, ledges, and extreme Rhai suspension configs for 1M+ ticks checking zero wheel-tunneling, zero NaN/overflow, zero chassis-stuck soft-locks, and clean recovery from rollovers.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- §12 TITLE STORAGE, LAYOUT & DISTRIBUTION                            -->
+    <!-- =================================================================== -->
+    <section id="sec-12" class="spec-section">
+      <div class="sec-kicker">Section 12 &middot; Repository Layout &amp; Shipping</div>
+      <h2>&sect;12 Title Storage, Layout &amp; Distribution</h2>
+      <p class="sec-lead">
+        Start with zero-friction <strong>in-monorepo titles under <code>owo-engine/games/</code></strong> while keeping every title folder self-contained and extraction-ready if it later graduates to its own repository.
+      </p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Separate Workspace per Game (<code>owo-engine/games/&lt;title&gt;/</code>)</h3>
+          <ul class="small">
+            <li><strong>Isolated Consumer Workspaces:</strong> Root <code>Cargo.toml</code> sets <code>exclude = ["games/*"]</code>; each game (starting with <code>games/sxs-sandbox/</code>) has its own <code>[workspace]</code> + <code>Cargo.lock</code> and pulls <code>owo-engine-*</code> crates via <code>path = "../../crates/..."</code>.</li>
+            <li><strong>Prevents Feature-Unification Leaks:</strong> Stops native daemon/editor features (<code>std</code>, <code>tokio</code>, <code>winit</code>) from silently bleeding into a game&rsquo;s <code>wasm32</code> / <code>no_std</code> build, while dogfooding real external-consumer ergonomics from Day 1.</li>
+            <li><strong>Atomic Co-Dev + Trivial Graduation:</strong> <code>ci.sh</code> runs all 4 test tiers across both root and <code>games/*</code> (atomic engine + game PRs). Graduating a title to its own repo later is a 1-line swap from <code>path = "../../crates/..."</code> to <code>git = "..."</code>.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h3>Build Output &amp; Distribution</h3>
+          <ul class="small">
+            <li><strong>Git Stores Source Recipes Only:</strong> Text/code (<code>.rs</code>, <code>.rhai</code>, <code>.ron</code>, procedural Blender <code>.py</code>, <code>sfxr</code> JSON) + tiny 15&ndash;50 KB golden <code>.tape</code> replays. Never commit <code>dist/</code> or baked binaries.</li>
+            <li><strong>Web Shipping (Primary):</strong> <code>owo engine build --game sxs-sandbox</code> bakes 100% static <code>dist/</code> (<code>index.html</code>, <code>game.wasm</code>, <code>core.lpak</code>, content-addressed <code>chunks/&lt;blake3&gt;.lpak</code>) for Cloudflare Pages / R2 or GitHub Pages with immutable chunk caching and <code>#tape=</code> replay URLs.</li>
+            <li><strong>Native Apple Silicon:</strong> <code>owo engine build --game sxs-sandbox --native</code> produces a local Metal binary + <code>.lpak</code> bundle compatible with pull-only <code>*-ship</code> / GitHub Releases workflows.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="code-block">
+        <div class="code-bar">
+          <span>OwO-Workshop/owo-engine &mdash; Workspace &amp; Title Layout</span>
+          <button type="button" class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre><code>owo-engine/
+├── Cargo.toml                 # Root workspace (members = ["crates/*"], exclude = ["games/*"])
+├── ci.sh                      # Runs 4-tier tests across root workspace + all games/*
+├── crates/                    # Reusable engine, editor, baker, daemon crates
+└── games/
+    └── sxs-sandbox/           # Own [workspace] + Cargo.lock (pulls ../../crates/owo-engine-*)
+        ├── game.toml          # Title manifest (default seeds, tick Hz, 4 biomes, LRU budgets)
+        ├── Cargo.toml         # Consumer workspace depending on owo-engine-{math,sim,script,render,web}
+        ├── src/               # SxS rigid-body + 4-wheel suspension sim glue (zero floats)
+        ├── scripts/           # Rhai (no_float) tunings, race/crawl/jump modes, AI driver bots
+        ├── scenes/            # Text Scene IR (.ron/.toml) &mdash; clean Git diffs + MCP editable
+        ├── assets/src/        # Procedural Blender .py / .glb, 1D palettes, sfxr JSON
+        ├── tests/replays/     # Frozen golden .tape files (15-50 KB, additive-only CI)
+        └── dist/              # (.gitignored) baked game.wasm + core.lpak + chunks/</code></pre>
+      </div>
+    </section>
+
+      <footer class="spec-footer">
+        <span>OwO-Workshop/owo-spec#25 &middot; Draft Product Design &amp; Engine Specification (Product Name: OwO Engine)</span>
+        <span>100% self-contained offline HTML (zero external URLs, fonts, or CDNs)</span>
+      </footer>
+    </main>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  // Print / PDF action
+  var printBtn = document.getElementById("printBtn");
+  if (printBtn) {
+    printBtn.addEventListener("click", function () {
+      window.print();
+    });
+  }
+
+  // Copy buttons for code/schema blocks
+  var copyBtns = Array.prototype.slice.call(document.querySelectorAll("[data-copy]"));
+  copyBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var block = btn.closest(".code-block");
+      if (!block) { return; }
+      var codeEl = block.querySelector("pre code");
+      if (!codeEl) { return; }
+      var text = codeEl.textContent || "";
+
+      function markCopied() {
+        btn.textContent = "Copied!";
+        btn.classList.add("copied");
+        setTimeout(function () {
+          btn.textContent = "Copy";
+          btn.classList.remove("copied");
+        }, 1500);
+      }
+
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(markCopied, fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+
+      function fallbackCopy() {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand("copy");
+          markCopied();
+        } catch (_err) {
+          btn.textContent = "Select & Copy";
+        }
+        document.body.removeChild(ta);
+      }
+    });
+  });
+
+  // Active-section scroll spy for sticky TOC
+  var tocLinks = Array.prototype.slice.call(document.querySelectorAll(".toc-link"));
+  var sections = tocLinks
+    .map(function (link) {
+      var href = link.getAttribute("href") || "";
+      var id = href.charAt(0) === "#" ? href.slice(1) : "";
+      return id ? document.getElementById(id) : null;
+    })
+    .filter(Boolean);
+
+  function setActive(id) {
+    tocLinks.forEach(function (link) {
+      var match = link.getAttribute("href") === "#" + id;
+      link.classList.toggle("active", match);
+    });
+  }
+
+  if ("IntersectionObserver" in window && sections.length > 0) {
+    var observer = new IntersectionObserver(
+      function (entries) {
+        var visible = entries
+          .filter(function (entry) { return entry.isIntersecting; })
+          .sort(function (a, b) { return a.boundingClientRect.top - b.boundingClientRect.top; });
+        if (visible.length > 0) {
+          setActive(visible[0].target.id);
+        }
+      },
+      { rootMargin: "-12% 0px -72% 0px", threshold: 0 }
+    );
+    sections.forEach(function (sec) { observer.observe(sec); });
+  } else {
+    window.addEventListener("scroll", function () {
+      var currentId = sections.length > 0 ? sections[0].id : "";
+      var offset = 110;
+      sections.forEach(function (sec) {
+        if (sec.getBoundingClientRect().top <= offset) {
+          currentId = sec.id;
+        }
+      });
+      if (currentId) { setActive(currentId); }
+    }, { passive: true });
+  }
+})();
+</script>
+</body>
+</html>

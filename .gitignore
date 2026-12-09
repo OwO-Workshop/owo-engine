@@ -1,0 +1,23 @@
+# Rust / Cargo (root + separate per-game workspaces)
+/target/
+games/*/target/
+
+# Baked game / web / packaging outputs
+/dist/
+games/*/dist/
+/.packaging-test-tmp/
+*.lpak
+*.wasm
+
+# Editor / OS / env
+.DS_Store
+*.swp
+*.swo
+.env
+.env.*
+
+# Tooling caches (Blender / Python / Web UI)
+.venv/
+__pycache__/
+*.pyc
+node_modules/
