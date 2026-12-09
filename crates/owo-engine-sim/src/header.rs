@@ -31,9 +31,8 @@ impl RngState {
         }
     }
 
-    /// Reconstruct a [`ChaCha8Rng`] positioned at `(seed, stream, word_index)` in O(1) time.
     #[inline]
-    pub fn chacha8(&self) -> ChaCha8Rng {
+    fn chacha8(&self) -> ChaCha8Rng {
         let mut rng = ChaCha8Rng::from_seed(self.seed);
         rng.set_stream(self.stream);
         let skip = self.word_index % CHACHA_BLOCK_WORDS;
@@ -44,6 +43,7 @@ impl RngState {
     }
 
     /// Draw the next deterministic `u32` and advance the POD state.
+    // shortcut: recomputes a 16-word ChaCha8 block per draw to keep RngState 48 B POD; cache block if tick RNG profiles hot
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
         let mut rng = self.chacha8();

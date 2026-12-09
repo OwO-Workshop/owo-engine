@@ -49,9 +49,10 @@ pub trait World: Copy + Pod + Zeroable {
     /// Check that `self.header()` resides at byte offset `0` of `self`.
     #[inline]
     fn header_is_at_offset_zero(&self) -> bool {
-        core::ptr::eq(
-            core::ptr::from_ref(self.header()).cast::<u8>(),
-            core::ptr::from_ref(self).cast::<u8>(),
-        )
+        core::mem::size_of::<Self>() >= core::mem::size_of::<SimHeader>()
+            && core::ptr::eq(
+                core::ptr::from_ref(self.header()).cast::<u8>(),
+                core::ptr::from_ref(self).cast::<u8>(),
+            )
     }
 }

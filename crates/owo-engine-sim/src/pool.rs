@@ -4,8 +4,55 @@ use core::fmt;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::{RngState, SimHeader};
+
 const ALIVE_BIT: u32 = 0x8000_0000;
 const GEN_MASK: u32 = 0x7FFF_FFFF;
+
+/// Marker trait for [`Pod`] item types with `align_of::<Self>() <= 8`, guaranteeing zero padding
+/// inside [`Pool<T, N>`] for every capacity `N`.
+///
+/// Implement via [`crate::impl_pool_pod!`] rather than hand-writing `unsafe impl`.
+///
+/// ```compile_fail
+/// use bytemuck::{Pod, Zeroable};
+/// use owo_engine_sim::impl_pool_pod;
+///
+/// #[repr(C, align(16))]
+/// #[derive(Clone, Copy, Pod, Zeroable)]
+/// struct OverAligned([u64; 2]);
+///
+/// impl_pool_pod!(OverAligned);
+/// ```
+///
+/// # Safety
+/// Implementors must satisfy `core::mem::align_of::<Self>() <= 8`.
+#[allow(unsafe_code)]
+pub unsafe trait PoolPod: Pod {}
+
+/// Safely implement [`PoolPod`] for one or more [`Pod`] types with a compile-time `align_of <= 8` check.
+#[macro_export]
+macro_rules! impl_pool_pod {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            const _: () = {
+                assert!(
+                    ::core::mem::align_of::<$ty>() <= 8,
+                    "PoolPod requires align_of::<T>() <= 8 so Pool<T, N> has zero padding"
+                );
+            };
+            #[allow(unsafe_code)]
+            unsafe impl $crate::PoolPod for $ty {}
+        )+
+    };
+}
+
+impl_pool_pod!(
+    u8, u16, u32, u64, i8, i16, i32, i64, PoolHandle, RngState, SimHeader
+);
+
+#[allow(unsafe_code)]
+unsafe impl<T: PoolPod, const M: usize> PoolPod for [T; M] {}
 
 /// Generational handle addressing a slot in [`Pool<T, N>`].
 ///
@@ -56,7 +103,7 @@ impl core::error::Error for PoolError {}
 /// Fixed-capacity Structure-of-Arrays (SoA) pool with mark-dead-in-place and an in-`World` LIFO free-list.
 ///
 /// Metadata fields are stored as little-endian `[u8; 4]` words (`8 * N + 16` bytes total), ensuring
-/// zero interior or trailing padding for any `T: Pod` with `align_of::<T>() <= 8` across all `N`
+/// zero interior or trailing padding for any `T: PoolPod` (`align_of::<T>() <= 8`) across all `N`
 /// so `Pool<T, N>` embeds directly inside `#[repr(C)]` POD worlds for `<20 us` `memcpy` snapshots.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,14 +122,26 @@ pub struct Pool<T, const N: usize> {
 unsafe impl<T: Zeroable, const N: usize> Zeroable for Pool<T, N> {}
 
 // SAFETY: `Pool<T, N>` is `#[repr(C)]` with `[T; N]` followed by `8 * N + 16` bytes of align-1
-// byte arrays (a multiple of 8). For all `T: Pod` with `align_of::<T>() <= 8`, there are zero
-// interior or trailing padding bytes (enforced by compile-time const assertion in `Pool::new`).
+// byte arrays (always a multiple of 8). `T: PoolPod` guarantees `T: Pod` and `align_of::<T>() <= 8`,
+// so there are zero interior or trailing padding bytes for any `N`.
 #[allow(unsafe_code)]
-unsafe impl<T: Pod, const N: usize> Pod for Pool<T, N> {}
+unsafe impl<T: PoolPod, const N: usize> Pod for Pool<T, N> {}
 
 impl<T: Zeroable, const N: usize> Default for Pool<T, N> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[inline]
+fn decode_live_handle(idx: usize, raw_bytes: [u8; 4]) -> Option<PoolHandle> {
+    let raw = u32::from_le_bytes(raw_bytes);
+    let generation = raw & GEN_MASK;
+    if (raw & ALIVE_BIT) != 0 && generation != 0 {
+        let index = u32::try_from(idx).ok()?;
+        Some(PoolHandle { index, generation })
+    } else {
+        None
     }
 }
 
@@ -132,7 +191,7 @@ impl<T, const N: usize> Pool<T, N> {
     #[inline]
     pub fn is_alive(&self, handle: PoolHandle) -> bool {
         let idx = handle.index as usize;
-        if idx >= N {
+        if idx >= N || handle.generation == 0 {
             return false;
         }
         let raw = u32::from_le_bytes(self.generations[idx]);
@@ -167,19 +226,7 @@ impl<T, const N: usize> Pool<T, N> {
             .zip(self.items[..limit].iter())
             .enumerate()
             .filter_map(|(idx, (raw_bytes, item))| {
-                let raw = u32::from_le_bytes(*raw_bytes);
-                if (raw & ALIVE_BIT) != 0 {
-                    let index = u32::try_from(idx).ok()?;
-                    Some((
-                        PoolHandle {
-                            index,
-                            generation: raw & GEN_MASK,
-                        },
-                        item,
-                    ))
-                } else {
-                    None
-                }
+                decode_live_handle(idx, *raw_bytes).map(|handle| (handle, item))
             })
     }
 
@@ -191,19 +238,7 @@ impl<T, const N: usize> Pool<T, N> {
             .zip(self.items[..limit].iter_mut())
             .enumerate()
             .filter_map(|(idx, (raw_bytes, item))| {
-                let raw = u32::from_le_bytes(*raw_bytes);
-                if (raw & ALIVE_BIT) != 0 {
-                    let index = u32::try_from(idx).ok()?;
-                    Some((
-                        PoolHandle {
-                            index,
-                            generation: raw & GEN_MASK,
-                        },
-                        item,
-                    ))
-                } else {
-                    None
-                }
+                decode_live_handle(idx, *raw_bytes).map(|handle| (handle, item))
             })
     }
 }
@@ -216,16 +251,11 @@ impl<T: Zeroable, const N: usize> Pool<T, N> {
         Self::zeroed()
     }
 
-    /// Reset all slots, generations, and free-list state back to empty.
-    #[inline]
-    pub fn clear(&mut self) {
-        *self = Self::new();
-    }
-
     /// Allocate a slot (popping from the LIFO free-list first, then taking the next unused slot).
     pub fn alloc(&mut self, value: T) -> Result<PoolHandle, PoolError> {
         let () = Self::LAYOUT_OK;
         let free_len = u32::from_le_bytes(self.free_len);
+        let next_unallocated = u32::from_le_bytes(self.next_unallocated);
         let idx_u32 = if free_len > 0 {
             let new_free_len = free_len - 1;
             let stack_pos = new_free_len as usize;
@@ -236,22 +266,30 @@ impl<T: Zeroable, const N: usize> Pool<T, N> {
                 });
             }
             let reused = u32::from_le_bytes(self.free_stack[stack_pos]);
-            if (reused as usize) >= N {
+            if (reused as usize) >= N || reused >= next_unallocated {
                 return Err(PoolError::IndexOutOfBounds {
                     index: reused,
                     capacity: N,
+                });
+            }
+            let raw = u32::from_le_bytes(self.generations[reused as usize]);
+            if (raw & ALIVE_BIT) != 0 {
+                return Err(PoolError::StaleHandle {
+                    handle: PoolHandle {
+                        index: reused,
+                        generation: raw & GEN_MASK,
+                    },
                 });
             }
             self.free_stack[stack_pos] = 0u32.to_le_bytes();
             self.free_len = new_free_len.to_le_bytes();
             reused
         } else {
-            let next = u32::from_le_bytes(self.next_unallocated);
-            if (next as usize) >= N {
+            if (next_unallocated as usize) >= N {
                 return Err(PoolError::CapacityExhausted { capacity: N });
             }
-            self.next_unallocated = (next + 1).to_le_bytes();
-            next
+            self.next_unallocated = (next_unallocated + 1).to_le_bytes();
+            next_unallocated
         };
 
         let idx = idx_u32 as usize;
@@ -273,9 +311,7 @@ impl<T: Zeroable, const N: usize> Pool<T, N> {
             generation: next_gen,
         })
     }
-}
 
-impl<T: Copy + Zeroable, const N: usize> Pool<T, N> {
     /// Mark `handle`'s slot dead in place, zero its payload, and push its index onto the LIFO free-list.
     pub fn free(&mut self, handle: PoolHandle) -> Result<T, PoolError> {
         let () = Self::LAYOUT_OK;
@@ -285,6 +321,9 @@ impl<T: Copy + Zeroable, const N: usize> Pool<T, N> {
                 index: handle.index,
                 capacity: N,
             });
+        }
+        if handle.generation == 0 {
+            return Err(PoolError::StaleHandle { handle });
         }
 
         let raw = u32::from_le_bytes(self.generations[idx]);
@@ -299,8 +338,7 @@ impl<T: Copy + Zeroable, const N: usize> Pool<T, N> {
 
         // Mark dead in place (clear ALIVE_BIT, keep generation so next alloc increments it).
         self.generations[idx] = (raw & GEN_MASK).to_le_bytes();
-        let removed = self.items[idx];
-        self.items[idx] = T::zeroed();
+        let removed = core::mem::replace(&mut self.items[idx], T::zeroed());
 
         self.free_stack[free_len as usize] = handle.index.to_le_bytes();
         self.free_len = (free_len + 1).to_le_bytes();

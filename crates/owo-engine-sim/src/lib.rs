@@ -13,5 +13,5 @@ mod pool;
 mod world;
 
 pub use header::{RngState, SimHeader};
-pub use pool::{Pool, PoolError, PoolHandle};
+pub use pool::{Pool, PoolError, PoolHandle, PoolPod};
 pub use world::World;

@@ -1,6 +1,6 @@
 //! 4-Tier verification suite for `CORE-03` (`RULE-030`):
-//! - Tier 1 (Unit): `#[repr(C)] SimHeader` layout & zero-padding, `ChaCha8Rng` determinism,
-//!   SoA `Pool<T, N>` alloc/free/LIFO reuse, stale-handle rejection, capacity-exhaustion errors.
+//! - Tier 1 (Unit): `#[repr(C)] SimHeader` layout & zero-padding, `ChaCha8Rng` determinism &
+//!   `fill_bytes`, SoA `Pool<T, N>` alloc/free/LIFO reuse/`iter`/corrupted-POD/capacity errors.
 //! - Tier 2 (Integration): Passive-library `World` trait with zero engine-loop coupling.
 //! - Tier 3 (Sim): POD `World` `memcpy` snapshot/restore `<20 us` + bit-identical `blake3` hash.
 //! - Tier 4 (Agent Fuzzing): Randomized alloc/delete/reuse/snapshot/restore up to full capacity.
@@ -8,7 +8,7 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use bytemuck::{Pod, Zeroable};
-use owo_engine_sim::{Pool, PoolError, PoolHandle, RngState, SimHeader, World};
+use owo_engine_sim::{Pool, PoolError, PoolHandle, RngState, SimHeader, World, impl_pool_pod};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -21,20 +21,21 @@ struct TestEntity {
     flags: u32,
 }
 
+impl_pool_pod!(TestEntity);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 struct TestInput {
     accel_x: i32,
     accel_y: i32,
     spawn_requested: u32,
-    despawn_slot: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 struct TestWorld {
     header: SimHeader,
-    entities: Pool<TestEntity, 32>,
+    entities: Pool<TestEntity, 256>,
     score: u64,
 }
 
@@ -72,70 +73,16 @@ impl World for TestWorld {
 
         if input.spawn_requested != 0 && !self.entities.is_full() {
             let hp = 100u32.wrapping_add(self.header.rng_state.next_u32() % 50);
-            let _ = self.entities.alloc(TestEntity {
-                x: i64::from((self.header.tick_count & 0xFFFF_FFFF) as u32),
-                y: 0,
-                vx: input.accel_x,
-                vy: input.accel_y,
-                hp,
-                flags: 1,
-            });
-        }
-
-        self.score = self.score.wrapping_add(self.entities.len() as u64);
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
-struct BenchWorld {
-    header: SimHeader,
-    entities: Pool<TestEntity, 256>,
-    score: u64,
-}
-
-impl BenchWorld {
-    fn new(world_seed: u64, map_hash: [u8; 32]) -> Self {
-        Self {
-            header: SimHeader::new(world_seed, map_hash),
-            entities: Pool::new(),
-            score: 0,
-        }
-    }
-}
-
-impl World for BenchWorld {
-    type Input = TestInput;
-
-    fn header(&self) -> &SimHeader {
-        &self.header
-    }
-
-    fn header_mut(&mut self) -> &mut SimHeader {
-        &mut self.header
-    }
-
-    fn step(&mut self, input: &Self::Input) {
-        self.header.tick_count = self.header.tick_count.wrapping_add(1);
-        let jitter = (self.header.rng_state.next_u32() & 0x7) as i32;
-
-        for (_, ent) in self.entities.iter_mut() {
-            ent.vx = ent.vx.saturating_add(input.accel_x).saturating_add(jitter);
-            ent.vy = ent.vy.saturating_add(input.accel_y);
-            ent.x = ent.x.saturating_add(i64::from(ent.vx));
-            ent.y = ent.y.saturating_add(i64::from(ent.vy));
-        }
-
-        if input.spawn_requested != 0 && !self.entities.is_full() {
-            let hp = 100u32.wrapping_add(self.header.rng_state.next_u32() % 50);
-            let _ = self.entities.alloc(TestEntity {
-                x: i64::from((self.header.tick_count & 0xFFFF_FFFF) as u32),
-                y: 0,
-                vx: input.accel_x,
-                vy: input.accel_y,
-                hp,
-                flags: 1,
-            });
+            self.entities
+                .alloc(TestEntity {
+                    x: i64::from((self.header.tick_count & 0xFFFF_FFFF) as u32),
+                    y: 0,
+                    vx: input.accel_x,
+                    vy: input.accel_y,
+                    hp,
+                    flags: 1,
+                })
+                .expect("pool was checked non-full");
         }
 
         self.score = self.score.wrapping_add(self.entities.len() as u64);
@@ -168,7 +115,7 @@ fn tier1_sim_header_repr_c_layout_and_zero_padding() {
 }
 
 #[test]
-fn tier1_chacha8_rng_determinism_and_snapshot_continuity() {
+fn tier1_chacha8_rng_determinism_fill_bytes_and_snapshot_continuity() {
     let map_hash = [0x5A; 32];
     let mut a = SimHeader::new(1337, map_hash);
     let mut b = SimHeader::new(1337, map_hash);
@@ -186,6 +133,14 @@ fn tier1_chacha8_rng_determinism_and_snapshot_continuity() {
     assert_eq!(seq_a, seq_b);
     assert_ne!(seq_a, seq_c);
     assert_eq!(a.rng_state, b.rng_state);
+
+    // Non-multiple-of-4 fill_bytes matches deterministic continuation.
+    let mut buf_a = [0u8; 7];
+    let mut buf_b = [0u8; 7];
+    a.rng_state.fill_bytes(&mut buf_a);
+    b.rng_state.fill_bytes(&mut buf_b);
+    assert_eq!(buf_a, buf_b);
+    assert_ne!(buf_a, [0u8; 7]);
 
     // POD memcpy snapshot/restore preserves exact RNG continuation.
     let snap = a;
@@ -207,7 +162,7 @@ fn tier1_chacha8_rng_determinism_and_snapshot_continuity() {
 }
 
 #[test]
-fn tier1_pool_alloc_free_lifo_reuse_and_typed_errors() {
+fn tier1_pool_alloc_free_lifo_reuse_iter_and_typed_errors() {
     let mut pool: Pool<u64, 4> = Pool::new();
     assert_eq!(pool.capacity(), 4);
     assert_eq!(pool.len(), 0);
@@ -233,11 +188,25 @@ fn tier1_pool_alloc_free_lifo_reuse_and_typed_errors() {
     assert_eq!(pool.len(), 2);
     assert_eq!(pool.free_list_len(), 2);
 
+    // Immutable iter() skips dead slots and preserves deterministic slot-index order.
+    let live_items: Vec<(PoolHandle, u64)> = pool.iter().map(|(h, &v)| (h, v)).collect();
+    assert_eq!(live_items, vec![(h0, 10), (h3, 40)]);
+
     // Stale handles rejected on get, get_mut, and double-free.
     assert_eq!(pool.get(h1), None);
     assert_eq!(pool.get_mut(h2), None);
     assert_eq!(pool.free(h1), Err(PoolError::StaleHandle { handle: h1 }));
     assert!(!pool.is_alive(h1));
+
+    // Zero-initialized handle is always stale.
+    let zero_handle = PoolHandle::zeroed();
+    assert!(!pool.is_alive(zero_handle));
+    assert_eq!(
+        pool.free(zero_handle),
+        Err(PoolError::StaleHandle {
+            handle: zero_handle
+        })
+    );
 
     // Mark-dead-in-place: live handles h0 and h3 retain their exact indices and values.
     assert_eq!(pool.get(h0), Some(&10));
@@ -269,6 +238,17 @@ fn tier1_pool_alloc_free_lifo_reuse_and_typed_errors() {
             capacity: 4
         })
     );
+
+    // Corrupted POD bytes: ALIVE_BIT with generation == 0 is rejected by is_alive/iter/free.
+    let mut raw_bytes = bytemuck::bytes_of(&Pool::<u32, 2>::new()).to_vec();
+    // items = [u32; 2] (8 B), generations[0] at offset 8 -> set ALIVE_BIT with gen 0.
+    raw_bytes[8..12].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    let corrupted: &Pool<u32, 2> = bytemuck::from_bytes(&raw_bytes);
+    assert!(!corrupted.is_alive(PoolHandle {
+        index: 0,
+        generation: 0
+    }));
+    assert_eq!(corrupted.iter().count(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -290,19 +270,16 @@ fn tier2_passive_world_trait_offset_zero_and_deterministic_replay() {
             accel_x: 3,
             accel_y: -1,
             spawn_requested: 1,
-            despawn_slot: 0,
         },
         TestInput {
             accel_x: -2,
             accel_y: 4,
             spawn_requested: 1,
-            despawn_slot: 0,
         },
         TestInput {
             accel_x: 1,
             accel_y: 1,
             spawn_requested: 0,
-            despawn_slot: 0,
         },
     ];
 
@@ -325,13 +302,12 @@ fn tier2_passive_world_trait_offset_zero_and_deterministic_replay() {
 fn tier3_pod_world_memcpy_snapshot_restore_under_20us_and_bit_identical_hash() {
     // Realistic POD world: SimHeader (96 B) + Pool<TestEntity, 256> (~10.3 KB).
     let map_hash = *blake3::hash(b"bench-map-v1").as_bytes();
-    let mut world = BenchWorld::new(0xDEAD_BEEF, map_hash);
+    let mut world = TestWorld::new(0xDEAD_BEEF, map_hash);
 
     let spawn_inp = TestInput {
         accel_x: 2,
         accel_y: -1,
         spawn_requested: 1,
-        despawn_slot: 0,
     };
     for _ in 0..200 {
         world.step(&spawn_inp);
@@ -368,7 +344,7 @@ fn tier3_pod_world_memcpy_snapshot_restore_under_20us_and_bit_identical_hash() {
     assert!(
         ns_per_roundtrip < 20_000,
         "snapshot/restore round-trip took {ns_per_roundtrip} ns (budget < 20,000 ns / 20 us; world_bytes={})",
-        size_of::<BenchWorld>()
+        size_of::<TestWorld>()
     );
 }
 
