@@ -17,8 +17,6 @@ pub enum SimError {
     ZeroSnapshotCapacity,
     /// Advancing `tick_count` would overflow `u64::MAX`.
     TickOverflow { tick: u64 },
-    /// `World::header().tick_count` did not match `SimDriver`'s expected pre-tick stamp.
-    PreTickMismatch { expected: u64, actual: u64 },
     /// `World::step` failed to advance `tick_count` by exactly `+1`.
     PostTickMismatch { expected: u64, actual: u64 },
     /// `World::step` mutated immutable `world_seed` or `map_hash` in `SimHeader`.
@@ -47,12 +45,6 @@ impl fmt::Display for SimError {
             }
             Self::TickOverflow { tick } => {
                 write!(f, "tick counter overflow at tick {tick}")
-            }
-            Self::PreTickMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "pre-tick stamp mismatch: expected tick {expected}, found {actual}"
-                )
             }
             Self::PostTickMismatch { expected, actual } => {
                 write!(
@@ -193,16 +185,32 @@ impl<W: World> SimDriver<W> {
     /// `world_seed`/`map_hash`), `self.world` is atomically rolled back to its pre-tick snapshot
     /// and `Err(SimError)` is returned so bad state is never silently committed.
     pub fn try_tick(&mut self) -> Result<TickReceipt, SimError> {
+        let rollback = self.world.snapshot();
+        match self.step_and_validate() {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                self.world.restore(&rollback);
+                Err(err)
+            }
+        }
+    }
+
+    /// Advance the simulation by one tick, panicking unconditionally (in both debug and release
+    /// builds) if any tick stamp-assert invariant fails.
+    ///
+    /// Avoids taking a rollback copy of `World` on the hot path because violations abort.
+    pub fn tick(&mut self) -> TickReceipt {
+        match self.step_and_validate() {
+            Ok(receipt) => receipt,
+            Err(err) => panic!("SimDriver tick stamp-assert failed: {err}"),
+        }
+    }
+
+    fn step_and_validate(&mut self) -> Result<TickReceipt, SimError> {
         if !self.world.header_is_at_offset_zero() {
             return Err(SimError::HeaderNotAtOffsetZero);
         }
         let before_header = *self.world.header();
-        if before_header.tick_count != self.last_tick {
-            return Err(SimError::PreTickMismatch {
-                expected: self.last_tick,
-                actual: before_header.tick_count,
-            });
-        }
         let expected_tick =
             before_header
                 .tick_count
@@ -211,12 +219,10 @@ impl<W: World> SimDriver<W> {
                     tick: before_header.tick_count,
                 })?;
 
-        let rollback = self.world.snapshot();
         self.world.step(&self.pending_input);
 
         let after_header = *self.world.header();
         if after_header.tick_count != expected_tick {
-            self.world.restore(&rollback);
             return Err(SimError::PostTickMismatch {
                 expected: expected_tick,
                 actual: after_header.tick_count,
@@ -225,7 +231,6 @@ impl<W: World> SimDriver<W> {
         if after_header.world_seed != before_header.world_seed
             || after_header.map_hash != before_header.map_hash
         {
-            self.world.restore(&rollback);
             return Err(SimError::HeaderIdentityMutated {
                 tick: expected_tick,
             });
@@ -243,15 +248,6 @@ impl<W: World> SimDriver<W> {
             state_hash,
             chain_hash,
         })
-    }
-
-    /// Advance the simulation by one tick, panicking unconditionally (in both debug and release
-    /// builds) if any tick stamp-assert invariant fails.
-    pub fn tick(&mut self) -> TickReceipt {
-        match self.try_tick() {
-            Ok(receipt) => receipt,
-            Err(err) => panic!("SimDriver tick stamp-assert failed: {err}"),
-        }
     }
 
     /// Latest committed `blake3` hash of the full POD [`World`].
@@ -308,14 +304,14 @@ impl<W: World> SimDriver<W> {
         target_tick: u64,
     ) -> Result<u64, SimError> {
         let snapshot =
-            *ring
-                .nearest_at_or_before(target_tick)
+            ring.nearest_at_or_before(target_tick)
                 .ok_or(SimError::SnapshotNotFound {
                     requested_tick: target_tick,
                 })?;
-        self.restore(&snapshot)?;
-        ring.truncate_after(snapshot.tick);
-        Ok(snapshot.tick)
+        let restored_tick = snapshot.tick;
+        self.restore(snapshot)?;
+        ring.truncate_after(restored_tick);
+        Ok(restored_tick)
     }
 }
 

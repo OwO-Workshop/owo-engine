@@ -1,5 +1,7 @@
 //! Bounded [`SnapshotRing<W>`] for instant rewind, branching, and Play-In-Editor (PIE).
 
+use std::collections::VecDeque;
+
 use crate::{SimError, World};
 
 /// Atomic simulation snapshot pairing a POD [`World`] copy with its tick stamp and `chain_hash`.
@@ -11,12 +13,6 @@ pub struct Snapshot<W: World> {
 }
 
 impl<W: World> Snapshot<W> {
-    /// Compute the deterministic `blake3` state hash of the captured world.
-    #[inline]
-    pub fn state_hash(&self) -> [u8; 32] {
-        self.world.state_hash()
-    }
-
     /// Validate that the snapshot's header is at offset 0 and matches `self.tick`.
     #[inline]
     pub(crate) fn validate(&self) -> Result<(), SimError> {
@@ -36,14 +32,12 @@ impl<W: World> Snapshot<W> {
 
 /// Bounded circular buffer of monotonically increasing [`Snapshot<W>`] entries.
 ///
-/// Pre-allocates up to `capacity` slots with zero allocations on wrap-around, supporting
-/// `O(log N)` rewind lookups and timeline truncation on branch.
+/// Pre-allocates `capacity` slots in a [`VecDeque`] with zero allocations on wrap-around,
+/// supporting `O(log N)` rewind lookups and timeline truncation on branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRing<W: World> {
-    buf: Vec<Snapshot<W>>,
+    buf: VecDeque<Snapshot<W>>,
     capacity: usize,
-    start: usize,
-    len: usize,
 }
 
 impl<W: World> SnapshotRing<W> {
@@ -53,10 +47,8 @@ impl<W: World> SnapshotRing<W> {
             return Err(SimError::ZeroSnapshotCapacity);
         }
         Ok(Self {
-            buf: Vec::with_capacity(capacity),
+            buf: VecDeque::with_capacity(capacity),
             capacity,
-            start: 0,
-            len: 0,
         })
     }
 
@@ -66,25 +58,24 @@ impl<W: World> SnapshotRing<W> {
     }
 
     #[inline]
-    pub const fn len(&self) -> usize {
-        self.len
+    pub fn len(&self) -> usize {
+        self.buf.len()
     }
 
     #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
     }
 
     #[inline]
-    pub const fn is_full(&self) -> bool {
-        self.len == self.capacity
+    pub fn is_full(&self) -> bool {
+        self.buf.len() == self.capacity
     }
 
     /// Drop all retained snapshots without freeing ring capacity.
     #[inline]
     pub fn clear(&mut self) {
-        self.start = 0;
-        self.len = 0;
+        self.buf.clear();
     }
 
     /// Push a validated snapshot whose `tick` is strictly greater than [`Self::latest`].
@@ -101,103 +92,52 @@ impl<W: World> SnapshotRing<W> {
                 incoming_tick: snapshot.tick,
             });
         }
-
-        if self.len < self.capacity {
-            let write_idx = self.slot_index(self.len);
-            if write_idx == self.buf.len() {
-                self.buf.push(snapshot);
-            } else {
-                self.buf[write_idx] = snapshot;
-            }
-            self.len += 1;
-        } else {
-            self.buf[self.start] = snapshot;
-            self.start = (self.start + 1) % self.capacity;
+        if self.buf.len() == self.capacity {
+            let _ = self.buf.pop_front();
         }
+        self.buf.push_back(snapshot);
         Ok(())
     }
 
     /// Oldest retained snapshot in the ring.
     #[inline]
     pub fn oldest(&self) -> Option<&Snapshot<W>> {
-        if self.len == 0 {
-            None
-        } else {
-            Some(&self.buf[self.start])
-        }
+        self.buf.front()
     }
 
     /// Most recently pushed snapshot in the ring.
     #[inline]
     pub fn latest(&self) -> Option<&Snapshot<W>> {
-        if self.len == 0 {
-            None
-        } else {
-            Some(&self.buf[self.slot_index(self.len - 1)])
-        }
+        self.buf.back()
     }
 
     /// Look up the snapshot with exact `tick` in `O(log N)` time.
     pub fn get_tick(&self, tick: u64) -> Option<&Snapshot<W>> {
-        let mut lo = 0usize;
-        let mut hi = self.len;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let entry = &self.buf[self.slot_index(mid)];
-            match entry.tick.cmp(&tick) {
-                core::cmp::Ordering::Equal => return Some(entry),
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        None
+        self.buf
+            .binary_search_by_key(&tick, |entry| entry.tick)
+            .ok()
+            .and_then(|idx| self.buf.get(idx))
     }
 
     /// Find the latest snapshot with `entry.tick <= tick` in `O(log N)` time.
     pub fn nearest_at_or_before(&self, tick: u64) -> Option<&Snapshot<W>> {
-        if self.len == 0 || self.buf[self.start].tick > tick {
-            return None;
-        }
-        let mut lo = 0usize;
-        let mut hi = self.len;
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.buf[self.slot_index(mid)].tick <= tick {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(&self.buf[self.slot_index(lo)])
+        let idx = self.buf.partition_point(|entry| entry.tick <= tick);
+        idx.checked_sub(1).and_then(|i| self.buf.get(i))
     }
 
     /// Drop all snapshots strictly newer than `tick` (used when branching after rewind).
     ///
     /// Returns the number of dropped snapshots.
     pub fn truncate_after(&mut self, tick: u64) -> usize {
-        let mut dropped = 0usize;
-        while self.len > 0 {
-            let last_idx = self.slot_index(self.len - 1);
-            if self.buf[last_idx].tick > tick {
-                self.len -= 1;
-                dropped += 1;
-            } else {
-                break;
-            }
-        }
-        if self.len == 0 {
-            self.start = 0;
-        }
+        let keep = self.buf.partition_point(|entry| entry.tick <= tick);
+        let dropped = self.buf.len().saturating_sub(keep);
+        self.buf.truncate(keep);
         dropped
     }
 
     /// Iterate retained snapshots from oldest to newest.
-    pub fn iter(&self) -> impl Iterator<Item = &Snapshot<W>> {
-        (0..self.len).map(|offset| &self.buf[self.slot_index(offset)])
-    }
-
     #[inline]
-    fn slot_index(&self, logical_offset: usize) -> usize {
-        (self.start + logical_offset) % self.capacity
+    pub fn iter(&self) -> impl Iterator<Item = &Snapshot<W>> {
+        self.buf.iter()
     }
 }

@@ -361,6 +361,35 @@ fn tier1_snapshot_ring_wrap_lookup_and_monotonic_guard() {
     assert_eq!(dropped, 2);
     assert_eq!(ring.len(), 2);
     assert_eq!(ring.latest().map(|s| s.tick), Some(4));
+
+    // Logical equality holds across wrapped/truncated/cleared rings, and iter() yields oldest->newest.
+    let mut fresh = SnapshotRing::try_new(4).expect("cap 4");
+    for snap in ring.iter().copied() {
+        fresh.push(snap).expect("copy into fresh ring");
+    }
+    assert_eq!(ring, fresh);
+    assert_eq!(ring.iter().map(|s| s.tick).collect::<Vec<_>>(), vec![3, 4]);
+
+    let dropped_all = ring.truncate_after(0);
+    assert_eq!(dropped_all, 2);
+    assert!(ring.is_empty());
+    fresh.clear();
+    assert_eq!(ring, fresh);
+    assert_eq!(ring.capacity(), 4);
+}
+
+#[test]
+fn tier1_visual_camera_zoom_clamps_and_saturates() {
+    let mut cam = VisualCamera::new(Angle::ZERO, Fixed::from_int(-5));
+    assert_eq!(cam.zoom_distance(), Fixed::ZERO);
+
+    cam.zoom(Fixed::MAX);
+    assert_eq!(cam.zoom_distance(), Fixed::MAX);
+    cam.zoom(Fixed::from_int(1));
+    assert_eq!(cam.zoom_distance(), Fixed::MAX);
+
+    cam.zoom(Fixed::MIN);
+    assert_eq!(cam.zoom_distance(), Fixed::ZERO);
 }
 
 // ---------------------------------------------------------------------------
@@ -377,8 +406,8 @@ fn tier2_visual_camera_mutations_have_zero_effect_on_world_hashes() {
 
     // Set identical mechanical input_ref_yaw on both cameras.
     let initial_yaw = Angle::QUARTER_TURN;
-    baseline.visual_camera_mut().set_input_ref_yaw(initial_yaw);
-    mutated.visual_camera_mut().set_input_ref_yaw(initial_yaw);
+    baseline.visual_camera_mut().input_ref_yaw = initial_yaw;
+    mutated.visual_camera_mut().input_ref_yaw = initial_yaw;
 
     for t in 1..=250u64 {
         // Aggressively mutate visual-only camera state on `mutated`.
@@ -393,20 +422,20 @@ fn tier2_visual_camera_mutations_have_zero_effect_on_world_hashes() {
             } else {
                 Fixed::from_int(-2)
             });
-            cam.set_mode(match t % 3 {
+            cam.mode = match t % 3 {
                 0 => VisualCameraMode::Follow,
                 1 => VisualCameraMode::Orbit,
                 _ => VisualCameraMode::FreeFly,
-            });
-            cam.set_follow_offset(FxVec3::new(
+            };
+            cam.follow_offset = FxVec3::new(
                 Fixed::from_int((t % 11) as i16),
                 Fixed::from_int(4),
                 Fixed::from_int(-((t % 7) as i16)),
-            ));
+            );
         }
 
-        let in_a = synthetic_input(t, baseline.visual_camera().input_ref_yaw());
-        let in_b = synthetic_input(t, mutated.visual_camera().input_ref_yaw());
+        let in_a = synthetic_input(t, baseline.visual_camera().input_ref_yaw);
+        let in_b = synthetic_input(t, mutated.visual_camera().input_ref_yaw);
         assert_eq!(in_a, in_b);
 
         baseline.set_input(in_a);
@@ -420,17 +449,11 @@ fn tier2_visual_camera_mutations_have_zero_effect_on_world_hashes() {
     // Mutating mechanical input_ref_yaw MUST deterministically change World hashes.
     mutated.visual_camera_mut().latch_orbit_as_input_ref_yaw();
     assert_ne!(
-        baseline.visual_camera().input_ref_yaw(),
-        mutated.visual_camera().input_ref_yaw()
+        baseline.visual_camera().input_ref_yaw,
+        mutated.visual_camera().input_ref_yaw
     );
-    baseline.set_input(synthetic_input(
-        251,
-        baseline.visual_camera().input_ref_yaw(),
-    ));
-    mutated.set_input(synthetic_input(
-        251,
-        mutated.visual_camera().input_ref_yaw(),
-    ));
+    baseline.set_input(synthetic_input(251, baseline.visual_camera().input_ref_yaw));
+    mutated.set_input(synthetic_input(251, mutated.visual_camera().input_ref_yaw));
     let ra = baseline.tick();
     let rb = mutated.tick();
     assert_ne!(ra.state_hash, rb.state_hash);

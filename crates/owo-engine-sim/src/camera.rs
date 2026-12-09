@@ -18,12 +18,14 @@ pub enum VisualCameraMode {
 /// Visual-only camera state owned outside [`crate::World`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisualCamera {
-    mode: VisualCameraMode,
-    orbit_yaw: Angle,
-    orbit_pitch: Angle,
+    pub mode: VisualCameraMode,
+    pub orbit_yaw: Angle,
+    pub orbit_pitch: Angle,
+    pub follow_offset: FxVec3,
+    /// Mechanical camera-relative steering reference yaw (`Angle` BAM) — the only camera value
+    /// permitted to enter [`crate::World`] via `World::Input`.
+    pub input_ref_yaw: Angle,
     zoom_distance: Fixed,
-    follow_offset: FxVec3,
-    input_ref_yaw: Angle,
 }
 
 impl VisualCamera {
@@ -39,48 +41,15 @@ impl VisualCamera {
             mode: VisualCameraMode::Follow,
             orbit_yaw: input_ref_yaw,
             orbit_pitch: Angle::ZERO,
-            zoom_distance: clamped_zoom,
             follow_offset: FxVec3::ZERO,
             input_ref_yaw,
+            zoom_distance: clamped_zoom,
         }
-    }
-
-    #[inline]
-    pub const fn mode(&self) -> VisualCameraMode {
-        self.mode
-    }
-
-    #[inline]
-    pub const fn orbit_yaw(&self) -> Angle {
-        self.orbit_yaw
-    }
-
-    #[inline]
-    pub const fn orbit_pitch(&self) -> Angle {
-        self.orbit_pitch
     }
 
     #[inline]
     pub const fn zoom_distance(&self) -> Fixed {
         self.zoom_distance
-    }
-
-    #[inline]
-    pub const fn follow_offset(&self) -> FxVec3 {
-        self.follow_offset
-    }
-
-    /// Mechanical camera-relative steering reference yaw (`Angle` BAM).
-    ///
-    /// This is the only camera value permitted to enter [`crate::World`] via `World::Input`.
-    #[inline]
-    pub const fn input_ref_yaw(&self) -> Angle {
-        self.input_ref_yaw
-    }
-
-    #[inline]
-    pub fn set_mode(&mut self, mode: VisualCameraMode) {
-        self.mode = mode;
     }
 
     /// Mutate visual orbit yaw/pitch without altering [`Self::input_ref_yaw`].
@@ -99,17 +68,6 @@ impl VisualCamera {
         } else {
             next
         };
-    }
-
-    #[inline]
-    pub fn set_follow_offset(&mut self, offset: FxVec3) {
-        self.follow_offset = offset;
-    }
-
-    /// Explicitly update the mechanical steering reference yaw (`Angle` BAM).
-    #[inline]
-    pub fn set_input_ref_yaw(&mut self, yaw: Angle) {
-        self.input_ref_yaw = yaw;
     }
 
     /// Explicitly latch the current visual `orbit_yaw` as the mechanical `input_ref_yaw`.
