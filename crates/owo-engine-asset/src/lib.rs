@@ -8,6 +8,7 @@ pub mod codec;
 pub mod error;
 pub mod schema;
 pub mod sim_bvh;
+pub mod streamer;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use baker::{
@@ -31,3 +32,11 @@ pub use schema::{
     SectionTag, SimBvhNode, SimColliderTri, SimSectionHeader, SimTrigger, hash_asset_name,
 };
 pub use sim_bvh::build_static_bvh;
+pub use streamer::{
+    AssetStreamer, ChunkFetcher, ChunkId, ChunkPriority, ChunkRenderState, ChunkRequestHandle,
+    CoreBootBundle, DEFAULT_BACKOFF_BASE_US, DEFAULT_BACKOFF_MAX_US, DEFAULT_DECODE_COST_US,
+    DEFAULT_FRAME_UPLOAD_BUDGET_US, DEFAULT_LRU_BUDGET_BYTES, DEFAULT_MAX_IN_FLIGHT,
+    DEFAULT_MAX_RETRIES, DEFAULT_UPLOAD_SLICE_BYTES, FetchError, FetchPoll, FrameReport,
+    GpuUploadError, GpuUploadSink, MAX_LRU_BUDGET_BYTES, MIN_LRU_BUDGET_BYTES, StreamerConfig,
+    StreamerError, UploadSlice,
+};
