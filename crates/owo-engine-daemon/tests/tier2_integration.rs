@@ -1,52 +1,31 @@
 //! Tier 2 (Integration, 1–5 s) verification for CTRL-01 (`RULE-030`).
 //!
 //! Verifies `libexec/owo-engined` boots cleanly in standalone `0600` `control.sock` mode
-//! and `owod.sock` bridge mode with `0700` data-plane dirs and zero listening TCP/UDP sockets.
+//! and `owod.sock` bridge mode with `0700` data-plane dirs, schema-compliant `owo-ctl/v1`
+//! responses, CLI validation, and zero listening TCP/UDP sockets.
 
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::TempTestDir;
 use owo_ctl::{
-    ClientIdentity, CtlClient, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode,
-    HelloParams, HelloSnapshot, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole,
-    ServerConfig, ThemePreset,
+    AbilitiesGetResult, ClientIdentity, ConfigGetResult, CtlClient, CtlError, CtlServerSession,
+    CtlUnixListener, Envelope, ErrorCode, HealthGetResult, HelloParams, HelloSnapshot,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ServerConfig, ServiceHealthStatus,
+    ThemePreset,
 };
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
 use serde_json::{Map, Value, json};
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempTestDir(PathBuf);
-
-impl TempTestDir {
-    fn new(tag: &str) -> Self {
-        let base = owo_ctl::darwin_user_temp_dir().unwrap_or_else(std::env::temp_dir);
-        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = base.join(format!("oe-t2-{tag}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn client_hello() -> HelloParams {
     HelloParams {
@@ -67,7 +46,7 @@ fn client_hello() -> HelloParams {
 
 #[test]
 fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
-    let tmp = TempTestDir::new("standalone");
+    let tmp = TempTestDir::new("t2-standalone");
     let runtime_dir = tmp.path().join("rt");
     let sock_path = runtime_dir.join("control.sock");
 
@@ -82,7 +61,6 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
         .expect("bind standalone DaemonServer"),
     );
 
-    // Verify 0700 data-plane dirs and 0600 socket permissions
     for dir in [
         &server.dirs().runtime,
         &server.dirs().cache,
@@ -105,28 +83,34 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
         thread::spawn(move || srv.run().expect("server run"))
     };
 
-    // Connect with mutual peer auth (getpeereid + LOCAL_PEERTOKEN)
     let mut client =
         CtlClient::connect(&sock_path, Duration::from_secs(2)).expect("connect to control.sock");
     let hello_res = client.handshake(&client_hello()).expect("hello handshake");
     assert_eq!(hello_res.negotiated_version, 1);
     assert_eq!(hello_res.max_frame_bytes, 262_144);
 
-    // abilities.get
-    let abilities = client.call("abilities.get", Map::new()).expect("abilities.get");
-    assert_eq!(
-        abilities.get("service_id").and_then(Value::as_str),
-        Some("engine")
-    );
+    // abilities.get conforms to AbilitiesGetResult schema
+    let abilities_raw = client.call("abilities.get", Map::new()).expect("abilities.get");
+    let abilities: AbilitiesGetResult =
+        serde_json::from_value(Value::Object(abilities_raw)).expect("parse AbilitiesGetResult");
+    assert_eq!(abilities.products.len(), 1);
+    assert_eq!(abilities.products[0].service_id, "engine");
 
-    // health.get
-    let health = client.call("health.get", Map::new()).expect("health.get");
-    assert_eq!(health.get("status").and_then(Value::as_str), Some("healthy"));
-    assert_eq!(health.get("local_only").and_then(Value::as_bool), Some(true));
+    // health.get conforms to HealthGetResult schema
+    let health_raw = client.call("health.get", Map::new()).expect("health.get");
+    let health: HealthGetResult =
+        serde_json::from_value(Value::Object(health_raw)).expect("parse HealthGetResult");
+    assert_eq!(health.daemon_status, ServiceHealthStatus::Healthy);
+    assert_eq!(health.services[0].service_id, "engine");
 
-    // config.get
-    let cfg = client.call("config.get", Map::new()).expect("config.get");
-    assert_eq!(cfg.get("local_only").and_then(Value::as_bool), Some(true));
+    // config.get conforms to ConfigGetResult schema
+    let mut cfg_req = Map::new();
+    cfg_req.insert("file".into(), json!("engine.toml"));
+    let cfg_raw = client.call("config.get", cfg_req).expect("config.get");
+    let cfg: ConfigGetResult =
+        serde_json::from_value(Value::Object(cfg_raw)).expect("parse ConfigGetResult");
+    assert_eq!(cfg.file, "engine.toml");
+    assert_eq!(cfg.blake3.len(), 64);
 
     // command.invoke -> engine.version
     let mut invoke_params = Map::new();
@@ -137,7 +121,7 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
         .expect("command.invoke engine.version");
     assert_eq!(inv.get("service_id").and_then(Value::as_str), Some("engine"));
 
-    // Pillar 5: privileged command without approval_token fails closed with APPROVAL_REQUIRED
+    // Pillar 5: privileged command without approval_token fails closed
     let mut priv_params = Map::new();
     priv_params.insert("command".into(), json!("engine.config_write"));
     priv_params.insert("arguments".into(), json!({}));
@@ -149,19 +133,25 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
         CtlError::Remote(ref obj) if obj.code == ErrorCode::ApprovalRequired
     ));
 
-    // Path traversal in command.invoke arguments fails closed with INVALID_PARAMS
-    let mut trav_params = Map::new();
-    trav_params.insert("command".into(), json!("engine.level_validate"));
-    trav_params.insert("arguments".into(), json!({ "path": "../../etc/passwd" }));
-    let trav_err = client
-        .call("command.invoke", trav_params)
-        .expect_err("path traversal must fail closed");
-    assert!(matches!(
-        trav_err,
-        CtlError::Remote(ref obj) if obj.code == ErrorCode::InvalidParams
-    ));
+    // Nested path traversal and absolute path in command.invoke both fail closed
+    for bad_args in [
+        json!({ "path": "../../etc/passwd" }),
+        json!({ "nested": { "target_path": "../escape.lpak" } }),
+        json!({ "path": "/etc/passwd" }),
+    ] {
+        let mut trav_params = Map::new();
+        trav_params.insert("command".into(), json!("engine.level_validate"));
+        trav_params.insert("arguments".into(), bad_args);
+        let trav_err = client
+            .call("command.invoke", trav_params)
+            .expect_err("hostile path argument must fail closed");
+        assert!(matches!(
+            trav_err,
+            CtlError::Remote(ref obj) if obj.code == ErrorCode::InvalidParams
+        ));
+    }
 
-    // Timeout > 30 s fails closed with INVALID_PARAMS
+    // Timeout > 30 s fails closed
     let mut to_params = Map::new();
     to_params.insert("command".into(), json!("engine.health"));
     to_params.insert("arguments".into(), json!({}));
@@ -174,7 +164,41 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
         CtlError::Remote(ref obj) if obj.code == ErrorCode::InvalidParams
     ));
 
-    // Event > 4 KiB fails closed with FRAME_TOO_LARGE
+    // RULE-036 secret in RPC params rejected fail-closed
+    let mut sec_params = Map::new();
+    sec_params.insert("command".into(), json!("engine.health"));
+    sec_params.insert(
+        "arguments".into(),
+        json!({ "token": format!("{}0123456789abcdef", concat!("gh", "p_")) }),
+    );
+    let sec_err = client
+        .call("command.invoke", sec_params)
+        .expect_err("secret in RPC params must fail closed");
+    assert!(matches!(
+        sec_err,
+        CtlError::Remote(ref obj) if obj.code == ErrorCode::SecretRejected
+    ));
+
+    // event.emit: valid declared topic accepted, undeclared topic rejected, > 4 KiB rejected
+    let mut ok_ev = Map::new();
+    ok_ev.insert("topic".into(), json!("engine.play.tick"));
+    ok_ev.insert("source_service".into(), json!("engine"));
+    ok_ev.insert("payload".into(), json!({ "tick": 1 }));
+    let ev_ok = client.call("event.emit", ok_ev).expect("declared event.emit");
+    assert_eq!(ev_ok.get("accepted").and_then(Value::as_bool), Some(true));
+
+    let mut undeclared_ev = Map::new();
+    undeclared_ev.insert("topic".into(), json!("engine.undeclared.topic"));
+    undeclared_ev.insert("source_service".into(), json!("engine"));
+    undeclared_ev.insert("payload".into(), json!({}));
+    let undecl_err = client
+        .call("event.emit", undeclared_ev)
+        .expect_err("undeclared topic must fail closed");
+    assert!(matches!(
+        undecl_err,
+        CtlError::Remote(ref obj) if obj.code == ErrorCode::Unauthorized
+    ));
+
     let mut big_ev = Map::new();
     big_ev.insert("topic".into(), json!("engine.play.tick"));
     big_ev.insert("source_service".into(), json!("engine"));
@@ -185,6 +209,16 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     assert!(matches!(
         ev_err,
         CtlError::Remote(ref obj) if obj.code == ErrorCode::FrameTooLarge
+    ));
+
+    // update.prepare validates target_version
+    let mut prep_ok = Map::new();
+    prep_ok.insert("target_version".into(), json!("0.2.0"));
+    let prep_res = client.call("update.prepare", prep_ok).expect("update.prepare");
+    assert_eq!(prep_res.get("ready").and_then(Value::as_bool), Some(true));
+    assert!(matches!(
+        client.call("update.prepare", Map::new()),
+        Err(CtlError::Remote(ref obj)) if obj.code == ErrorCode::InvalidParams
     ));
 
     // Verify Zone B1 zero-network invariant: zero TCP/UDP sockets opened by this process
@@ -208,7 +242,7 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
 
 #[test]
 fn owod_sock_bridge_registers_and_serves_hub_commands() {
-    let tmp = TempTestDir::new("owod");
+    let tmp = TempTestDir::new("t2-owod");
     let owod_dir = tmp.path().join("hub");
     let owod_sock = owod_dir.join("owod.sock");
     let engine_dir = tmp.path().join("eng");
@@ -231,7 +265,6 @@ fn owod_sock_bridge_registers_and_serves_hub_commands() {
         assert_eq!(hello.role, PeerRole::Product);
         assert_eq!(hello.client.service_id.as_deref(), Some("engine"));
 
-        // Expect `register`
         let reg_env = session.recv_envelope().expect("recv register");
         let (reg_id, reg_params) = match reg_env {
             Envelope::Req { id, method, params } if method == "register" => (id, params),
@@ -247,14 +280,15 @@ fn owod_sock_bridge_registers_and_serves_hub_commands() {
             .send_response_ok(reg_id, reg_ok)
             .expect("reply register ok");
 
-        // Expect `health.report` notify
         let health_env = session.recv_envelope().expect("recv health.report");
         assert!(matches!(
             health_env,
             Envelope::Notify { ref method, .. } if method == "health.report"
         ));
 
-        // Send hub-initiated `command.invoke` -> `engine.version`
+        // Sleep > 300 ms to prove the bridge stays connected across idle poll intervals
+        thread::sleep(Duration::from_millis(350));
+
         let mut cmd = Map::new();
         cmd.insert("command".into(), json!("engine.version"));
         cmd.insert("arguments".into(), json!({}));
@@ -270,9 +304,12 @@ fn owod_sock_bridge_registers_and_serves_hub_commands() {
             other => panic!("expected ResOk, got {other:?}"),
         }
 
-        // Send `update.drain` to gracefully stop owo-engined
+        // Send schema-valid `update.drain` to gracefully stop owo-engined
+        let mut drain_params = Map::new();
+        drain_params.insert("target_version".into(), json!("0.2.0"));
+        drain_params.insert("deadline_ms".into(), json!(5000));
         let drain_id = session
-            .send_request("update.drain", Map::new())
+            .send_request("update.drain", drain_params)
             .expect("send update.drain");
         let drain_resp = session.recv_envelope().expect("recv update.drain res");
         assert!(matches!(drain_resp, Envelope::ResOk { id, .. } if id == drain_id));
@@ -305,4 +342,38 @@ fn owod_sock_bridge_registers_and_serves_hub_commands() {
         "update.drain should have triggered graceful shutdown"
     );
     srv_thread.join().expect("join server thread");
+}
+
+#[test]
+fn cli_binary_validate_config_and_argument_guards() {
+    let bin = env!("CARGO_BIN_EXE_owo-engined");
+    let tmp = TempTestDir::new("t2-cli");
+
+    let ver = Command::new(bin).arg("--version").output().expect("run --version");
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("owo-engined "));
+
+    let bad_flag = Command::new(bin)
+        .arg("--bogus-flag")
+        .output()
+        .expect("run --bogus-flag");
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    let good_cfg = tmp.path().join("good.toml");
+    fs::write(&good_cfg, "schema_version = 1\nlocal_only = true\n").expect("write good");
+    fs::set_permissions(&good_cfg, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let ok = Command::new(bin)
+        .args(["--config", good_cfg.to_str().expect("utf8"), "--validate-config"])
+        .output()
+        .expect("run --validate-config good");
+    assert!(ok.status.success());
+
+    let bad_cfg = tmp.path().join("bad.toml");
+    fs::write(&bad_cfg, "schema_version = 1\nlocal_only = false\n").expect("write bad");
+    fs::set_permissions(&bad_cfg, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let fail = Command::new(bin)
+        .args(["--config", bad_cfg.to_str().expect("utf8"), "--validate-config"])
+        .output()
+        .expect("run --validate-config bad");
+    assert!(!fail.status.success());
 }

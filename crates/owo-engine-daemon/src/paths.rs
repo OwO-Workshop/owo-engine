@@ -148,6 +148,12 @@ pub fn resolve_tilde_path(raw: &str, home: Option<&Path>) -> Result<PathBuf, Dae
                 })?,
         };
         reject_traversal_or_control(&base)?;
+        if !base.is_absolute() {
+            return Err(DaemonError::InvalidPath {
+                path: base.display().to_string(),
+                reason: "HOME directory for '~/' expansion must be absolute".into(),
+            });
+        }
         let joined = base.join(rest);
         reject_traversal_or_control(&joined)?;
         Ok(joined)

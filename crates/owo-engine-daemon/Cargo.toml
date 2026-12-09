@@ -22,8 +22,5 @@ toml = "0.8"
 [target.'cfg(unix)'.dependencies]
 owo-ctl = { path = "../../.owo-spec/crates/owo-ctl" }
 
-[target.'cfg(unix)'.dev-dependencies]
-owo-ctl = { path = "../../.owo-spec/crates/owo-ctl", features = ["sim"] }
-
 [lints]
 workspace = true

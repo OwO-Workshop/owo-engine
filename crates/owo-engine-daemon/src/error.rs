@@ -29,6 +29,7 @@ pub enum DaemonError {
     },
     TimeoutBounds {
         timeout_ms: u64,
+        min_ms: u64,
         max_ms: u64,
     },
     SecretRejected(String),
@@ -63,29 +64,7 @@ impl DaemonError {
             Self::SecretRejected(_) => "SECRET_REJECTED",
             Self::Io { .. } => "IO_ERROR",
             #[cfg(unix)]
-            Self::Ctl(err) => match err.error_code() {
-                owo_ctl::ErrorCode::InvalidFrame => "INVALID_FRAME",
-                owo_ctl::ErrorCode::FrameTooLarge => "FRAME_TOO_LARGE",
-                owo_ctl::ErrorCode::JsonDepthExceeded => "JSON_DEPTH_EXCEEDED",
-                owo_ctl::ErrorCode::InvalidUtf8 => "INVALID_UTF8",
-                owo_ctl::ErrorCode::HandshakeRequired => "HANDSHAKE_REQUIRED",
-                owo_ctl::ErrorCode::UnsupportedVersion => "UNSUPPORTED_VERSION",
-                owo_ctl::ErrorCode::MethodNotFound => "METHOD_NOT_FOUND",
-                owo_ctl::ErrorCode::InvalidParams => "INVALID_PARAMS",
-                owo_ctl::ErrorCode::Unauthorized => "UNAUTHORIZED",
-                owo_ctl::ErrorCode::PtyAncestryDenied => "PTY_ANCESTRY_DENIED",
-                owo_ctl::ErrorCode::PolicyDenied => "POLICY_DENIED",
-                owo_ctl::ErrorCode::ApprovalRequired => "APPROVAL_REQUIRED",
-                owo_ctl::ErrorCode::SecretRejected => "SECRET_REJECTED",
-                owo_ctl::ErrorCode::RateLimited => "RATE_LIMITED",
-                owo_ctl::ErrorCode::TooManyInflight => "TOO_MANY_INFLIGHT",
-                owo_ctl::ErrorCode::SlowConsumer => "SLOW_CONSUMER",
-                owo_ctl::ErrorCode::Timeout => "TIMEOUT",
-                owo_ctl::ErrorCode::Unavailable => "UNAVAILABLE",
-                owo_ctl::ErrorCode::Conflict => "CONFLICT",
-                owo_ctl::ErrorCode::InternalError => "INTERNAL_ERROR",
-                _ => "CTL_ERROR",
-            },
+            Self::Ctl(err) => err.error_code().as_str(),
         }
     }
 }
@@ -110,12 +89,14 @@ impl fmt::Display for DaemonError {
             Self::LimitExceeded { limit, actual, max } => {
                 write!(f, "{limit} exceeded: {actual} bytes > {max} bytes")
             }
-            Self::TimeoutBounds { timeout_ms, max_ms } => {
-                write!(
-                    f,
-                    "command timeout {timeout_ms} ms out of bounds (must be 1..={max_ms} ms)"
-                )
-            }
+            Self::TimeoutBounds {
+                timeout_ms,
+                min_ms,
+                max_ms,
+            } => write!(
+                f,
+                "command timeout {timeout_ms} ms out of bounds (must be {min_ms}..={max_ms} ms)"
+            ),
             Self::SecretRejected(field) => {
                 write!(f, "RULE-036 secret pattern rejected in `{field}`")
             }

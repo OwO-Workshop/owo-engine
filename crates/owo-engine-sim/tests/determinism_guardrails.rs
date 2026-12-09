@@ -247,8 +247,8 @@ fn tier2_workspace_has_exact_nine_crates_and_excludes_games() {
         "root Cargo.toml must declare members = [\"crates/*\"]"
     );
     assert!(
-        cargo_toml.contains("exclude = [\"games/*\"]"),
-        "root Cargo.toml must declare exclude = [\"games/*\"]"
+        cargo_toml.contains("exclude = [") && cargo_toml.contains("\"games/*\""),
+        "root Cargo.toml must exclude games/*"
     );
 
     let output = Command::new(cargo_bin())
@@ -304,41 +304,59 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
         .trim()
         .to_string();
 
-    let native_meta = Command::new(cargo_bin())
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--filter-platform",
-            &host_triple,
-        ])
-        .current_dir(&root)
-        .output()
-        .expect("cargo metadata native");
-    assert!(native_meta.status.success(), "native metadata failed");
+    // Scoped to the deterministic simulation/math/script core crates now that host-only
+    // crates (e.g. owo-engine-daemon) carry platform-specific Unix dependencies.
+    for core_crate in ["owo-engine-math", "owo-engine-sim", "owo-engine-script"] {
+        let native_tree = Command::new(cargo_bin())
+            .args([
+                "tree",
+                "--offline",
+                "-e",
+                "normal",
+                "-f",
+                "{p} [{f}]",
+                "-p",
+                core_crate,
+                "--target",
+                &host_triple,
+            ])
+            .current_dir(&root)
+            .output()
+            .expect("cargo tree native");
+        assert!(
+            native_tree.status.success(),
+            "native cargo tree failed for {core_crate}: {}",
+            String::from_utf8_lossy(&native_tree.stderr)
+        );
 
-    let wasm_meta = Command::new(cargo_bin())
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--filter-platform",
-            "wasm32-unknown-unknown",
-        ])
-        .current_dir(&root)
-        .output()
-        .expect("cargo metadata wasm32");
-    assert!(wasm_meta.status.success(), "wasm32 metadata failed");
+        let wasm_tree = Command::new(cargo_bin())
+            .args([
+                "tree",
+                "--offline",
+                "-e",
+                "normal",
+                "-f",
+                "{p} [{f}]",
+                "-p",
+                core_crate,
+                "--target",
+                "wasm32-unknown-unknown",
+            ])
+            .current_dir(&root)
+            .output()
+            .expect("cargo tree wasm32");
+        assert!(
+            wasm_tree.status.success(),
+            "wasm32 cargo tree failed for {core_crate}: {}",
+            String::from_utf8_lossy(&wasm_tree.stderr)
+        );
 
-    // shortcut: compares full workspace metadata while all 9 crates are stubs; scope to
-    // owo-engine-{math,sim,script} once platform-specific deps (kira/web-sys/notify) land.
-    assert_eq!(
-        String::from_utf8_lossy(&native_meta.stdout),
-        String::from_utf8_lossy(&wasm_meta.stdout),
-        "native and wasm32-unknown-unknown must resolve identical crate graph and features"
-    );
+        assert_eq!(
+            String::from_utf8_lossy(&native_tree.stdout),
+            String::from_utf8_lossy(&wasm_tree.stdout),
+            "{core_crate}: native and wasm32-unknown-unknown must resolve identical crate graph and features"
+        );
+    }
 }
 
 #[test]

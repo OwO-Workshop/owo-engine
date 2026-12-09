@@ -10,10 +10,12 @@ fn main() -> std::process::ExitCode {
     use std::path::PathBuf;
     use std::process::ExitCode;
 
-    use owo_ctl::{PeerAuthPolicy, resolve_socket_path};
+    use owo_ctl::{PeerAuthPolicy, resolve_socket_path, validate_socket_path};
     use owo_engine_daemon::config::EngineConfig;
     use owo_engine_daemon::control::{DAEMON_VERSION, DaemonOptions, DaemonServer};
-    use owo_engine_daemon::paths::{default_config_path, resolve_direct_socket_path};
+    use owo_engine_daemon::paths::{
+        default_config_path, reject_traversal_or_control, resolve_direct_socket_path,
+    };
 
     let mut args = std::env::args().skip(1);
     let mut config_path: Option<PathBuf> = None;
@@ -66,7 +68,13 @@ fn main() -> std::process::ExitCode {
     }
 
     let cfg_path = match config_path {
-        Some(p) => p,
+        Some(p) => {
+            if let Err(err) = reject_traversal_or_control(&p) {
+                eprintln!("error [{}]: {err}", err.code());
+                return ExitCode::FAILURE;
+            }
+            p
+        }
         None => match default_config_path(None) {
             Ok(p) => p,
             Err(err) => {
@@ -104,7 +112,13 @@ fn main() -> std::process::ExitCode {
     }
 
     let control_socket_path = match socket_override {
-        Some(p) => p,
+        Some(p) => {
+            if let Err(err) = validate_socket_path(&p) {
+                eprintln!("error [{}]: {err}", err.error_code().as_str());
+                return ExitCode::FAILURE;
+            }
+            p
+        }
         None => match resolve_direct_socket_path(&config, None) {
             Ok(p) => p,
             Err(err) => {
@@ -115,17 +129,23 @@ fn main() -> std::process::ExitCode {
     };
 
     let runtime_dir = match control_socket_path.parent() {
-        Some(parent) => parent.to_path_buf(),
-        None => {
-            eprintln!("error: control socket path has no parent directory");
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => {
+            eprintln!("error: control socket path must have a non-empty parent directory");
             return ExitCode::FAILURE;
         }
     };
 
     let owod_socket_path = if standalone {
         None
+    } else if let Some(p) = owod_override {
+        if let Err(err) = validate_socket_path(&p) {
+            eprintln!("error [{}]: {err}", err.error_code().as_str());
+            return ExitCode::FAILURE;
+        }
+        Some(p)
     } else {
-        owod_override.or_else(|| resolve_socket_path().ok())
+        resolve_socket_path().ok()
     };
 
     let options = DaemonOptions {

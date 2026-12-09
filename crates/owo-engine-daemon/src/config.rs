@@ -1,13 +1,14 @@
 //! Fail-closed `~/.config/owo/engine.toml` configuration model and validator
 //! matching `.owo-spec/schemas/v1/engine.schema.json`.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::limits::contains_secret_pattern;
+use crate::limits::{MAX_CONFIG_BYTES, contains_secret_pattern};
 
 /// Canonical default standalone control socket path (`engine.schema.json`).
 pub const DEFAULT_CONTROL_SOCKET_PATH: &str =
@@ -361,34 +362,62 @@ impl EngineConfig {
         Ok(())
     }
 
-    /// Loads and validates `engine.toml` from disk, rejecting symlinks and group/world-writable files.
+    /// Loads and validates `engine.toml` from disk, rejecting symlinks, non-`0600` files,
+    /// TOCTOU inode swaps, and oversized files (`> 256 KiB`).
     pub fn load_from_file(path: &Path) -> Result<Self, DaemonError> {
-        let meta = fs::symlink_metadata(path)
+        let lstat = fs::symlink_metadata(path)
             .map_err(|err| DaemonError::io(format!("lstat {}", path.display()), err))?;
-        if meta.file_type().is_symlink() {
+        if lstat.file_type().is_symlink() {
             return Err(DaemonError::SymlinkRefused(path.to_path_buf()));
         }
-        if !meta.is_file() {
+        if !lstat.is_file() {
             return Err(DaemonError::InvalidPath {
                 path: path.display().to_string(),
                 reason: "config path is not a regular file".into(),
             });
         }
+
+        let file = File::open(path)
+            .map_err(|err| DaemonError::io(format!("open {}", path.display()), err))?;
+        let fstat = file
+            .metadata()
+            .map_err(|err| DaemonError::io(format!("fstat {}", path.display()), err))?;
+        if !fstat.is_file() {
+            return Err(DaemonError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "opened config target is not a regular file".into(),
+            });
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let mode = meta.mode() & 0o7777;
-            if mode & 0o022 != 0 {
+            if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+                return Err(DaemonError::SymlinkRefused(path.to_path_buf()));
+            }
+            let mode = fstat.mode() & 0o7777;
+            if mode & 0o077 != 0 {
                 return Err(DaemonError::InsecurePermissions {
                     path: path.to_path_buf(),
                     mode,
-                    reason: "engine.toml must not be group- or world-writable (expected 0600)"
+                    reason: "engine.toml exposes group or world permission bits (must be 0600)"
                         .into(),
                 });
             }
         }
-        let raw = fs::read_to_string(path)
+
+        let mut buf = Vec::new();
+        file.take((MAX_CONFIG_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
             .map_err(|err| DaemonError::io(format!("read {}", path.display()), err))?;
+        if buf.len() > MAX_CONFIG_BYTES {
+            return Err(DaemonError::LimitExceeded {
+                limit: "engine_toml_bytes",
+                actual: buf.len(),
+                max: MAX_CONFIG_BYTES,
+            });
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|err| DaemonError::ConfigParse(format!("engine.toml is not valid UTF-8: {err}")))?;
         Self::parse_toml(&raw)
     }
 
