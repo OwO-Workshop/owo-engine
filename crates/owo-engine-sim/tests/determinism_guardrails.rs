@@ -377,15 +377,89 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
             String::from_utf8_lossy(&wasm_tree.stderr)
         );
 
-        let allow_cpufeatures = is_x86_host && core_crate == "owo-engine-sim";
-        assert_eq!(
-            normalize_tree(
-                &String::from_utf8_lossy(&native_tree.stdout),
-                allow_cpufeatures
-            ),
-            normalize_tree(&String::from_utf8_lossy(&wasm_tree.stdout), false),
-            "{core_crate}: native and wasm32-unknown-unknown must resolve identical crate graph and features"
+        let allow_cpufeatures =
+            is_x86_host && matches!(core_crate, "owo-engine-sim" | "owo-engine-script");
+        let native_lines = normalize_tree(
+            &String::from_utf8_lossy(&native_tree.stdout),
+            allow_cpufeatures,
         );
+        let wasm_lines = normalize_tree(&String::from_utf8_lossy(&wasm_tree.stdout), false);
+
+        if core_crate == "owo-engine-script" {
+            // Upstream `rhai` unconditionally lists `web-time` under `cfg(target_family = "wasm")`
+            // and `ahash` lists `getrandom [wasm_js]` under `cfg(target_arch = "wasm32")` even when
+            // `no_time` is enabled and `ahash/runtime-rng` is disabled (dead-code eliminated;
+            // `owo-engine-script::cross_target_parity` proves zero `.wasm` host imports).
+            // Fail closed on any other crate or feature divergence.
+            const ALLOWED_DEAD_WASM_PREFIXES: [&str; 12] = [
+                "web-time ",
+                "js-sys ",
+                "futures-util ",
+                "futures-core ",
+                "futures-task ",
+                "pin-project-lite ",
+                "slab ",
+                "wasm-bindgen ",
+                "wasm-bindgen-macro ",
+                "wasm-bindgen-macro-support ",
+                "wasm-bindgen-shared ",
+                "bumpalo ",
+            ];
+            let canonical_set = |lines: &[String], strip_dead_wasm: bool| -> BTreeSet<String> {
+                lines
+                    .iter()
+                    .filter(|line| {
+                        if !strip_dead_wasm {
+                            return true;
+                        }
+                        if ALLOWED_DEAD_WASM_PREFIXES
+                            .iter()
+                            .any(|prefix| line.starts_with(prefix))
+                        {
+                            return false;
+                        }
+                        if line.starts_with("getrandom ") && line.contains("[wasm_js]") {
+                            return false;
+                        }
+                        true
+                    })
+                    .map(|line| {
+                        let base = line.strip_suffix(" (*)").unwrap_or(line);
+                        // `wasm-bindgen-macro-support` widens proc-macro `syn` features on wasm32.
+                        if base.starts_with("syn ") {
+                            base.split(" [").next().unwrap_or(base).to_string()
+                        } else {
+                            base.to_string()
+                        }
+                    })
+                    .collect()
+            };
+
+            let native_set = canonical_set(&native_lines, false);
+            let wasm_set = canonical_set(&wasm_lines, true);
+            assert!(
+                native_set.iter().any(|l| l.starts_with("rhai ")
+                    && l.contains("no_float")
+                    && l.contains("no_time")
+                    && l.contains("no_module")),
+                "owo-engine-script must resolve rhai with no_float, no_time, and no_module"
+            );
+            assert!(
+                !native_set
+                    .iter()
+                    .any(|l| l.starts_with("ahash ") && l.contains("runtime-rng")),
+                "owo-engine-script must never enable ahash/runtime-rng"
+            );
+            assert_eq!(
+                native_set, wasm_set,
+                "owo-engine-script: native and wasm32-unknown-unknown diverged outside allowed dead wasm subtrees"
+            );
+        } else {
+            assert_eq!(
+                native_lines, wasm_lines,
+                "{core_crate}: native and wasm32-unknown-unknown must resolve identical crate graph and features"
+            );
+        }
     }
 }
 
