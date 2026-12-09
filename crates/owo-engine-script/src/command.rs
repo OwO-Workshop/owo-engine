@@ -63,6 +63,8 @@ pub struct CommandBufferLimits {
     pub max_command_kind_bytes: usize,
     /// Maximum number of fields in a single command payload map.
     pub max_payload_fields: usize,
+    /// Maximum UTF-8 byte length of any [`CommandValue::Text`] payload value.
+    pub max_text_value_bytes: usize,
 }
 
 impl Default for CommandBufferLimits {
@@ -72,6 +74,7 @@ impl Default for CommandBufferLimits {
             max_commands_per_tick: 1_024,
             max_command_kind_bytes: 64,
             max_payload_fields: 32,
+            max_text_value_bytes: 256,
         }
     }
 }
@@ -80,11 +83,12 @@ impl CommandBufferLimits {
     /// Fails closed with [`ScriptErrorCode::InvalidConfig`] if any limit is zero
     /// or `max_commands_per_script > max_commands_per_tick`.
     pub fn validate(&self) -> Result<(), ScriptError> {
-        let checks: [(&str, bool); 4] = [
+        let checks: [(&str, bool); 5] = [
             ("max_commands_per_script", self.max_commands_per_script > 0),
             ("max_commands_per_tick", self.max_commands_per_tick > 0),
             ("max_command_kind_bytes", self.max_command_kind_bytes > 0),
             ("max_payload_fields", self.max_payload_fields > 0),
+            ("max_text_value_bytes", self.max_text_value_bytes > 0),
         ];
         for (field, ok) in checks {
             if !ok {
@@ -133,7 +137,7 @@ pub enum CommandValue {
 }
 
 impl CommandValue {
-    fn from_dynamic(value: &Dynamic) -> Result<Self, Box<EvalAltResult>> {
+    fn from_dynamic(value: &Dynamic, max_text_bytes: usize) -> Result<Self, Box<EvalAltResult>> {
         if value.is_unit() {
             return Ok(Self::Unit);
         }
@@ -156,7 +160,19 @@ impl CommandValue {
             return Ok(Self::Vec3(*v));
         }
         if let Some(v) = value.read_lock::<rhai::ImmutableString>() {
-            return Ok(Self::Text(v.as_str().to_owned()));
+            let s = v.as_str();
+            if s.bytes().any(|b| b == 0) {
+                return Err(runtime_err(
+                    "command text payload must not contain NUL bytes",
+                ));
+            }
+            if s.len() > max_text_bytes {
+                return Err(overflow_err(format!(
+                    "command text value length {} exceeded max_text_value_bytes ({max_text_bytes})",
+                    s.len()
+                )));
+            }
+            return Ok(Self::Text(s.to_owned()));
         }
         Err(EvalAltResult::ErrorMismatchDataType(
             "unit | bool | i64 | Fixed | WorldFixed | Angle | FxVec3 | string".into(),
@@ -234,9 +250,8 @@ impl CommandBatch {
     }
 }
 
-/// Internal error sentinel carried inside `EvalAltResult::ErrorRuntime` so
-/// [`ScriptError::from_eval_error`] classifies overflows as
-/// [`ScriptErrorCode::CommandBufferOverflow`].
+/// Internal sentinel carried inside non-catchable `EvalAltResult::ErrorTerminated`
+/// so Rhai `try/catch` cannot swallow `CommandBufferOverflow` to bypass rollback.
 #[derive(Clone, Debug)]
 struct CmdOverflowToken(String);
 
@@ -245,7 +260,7 @@ pub(crate) fn extract_cmd_overflow_detail(token: &Dynamic) -> Option<String> {
 }
 
 fn overflow_err(detail: String) -> Box<EvalAltResult> {
-    EvalAltResult::ErrorRuntime(Dynamic::from(CmdOverflowToken(detail)), Position::NONE).into()
+    EvalAltResult::ErrorTerminated(Dynamic::from(CmdOverflowToken(detail)), Position::NONE).into()
 }
 
 fn runtime_err(detail: impl Into<String>) -> Box<EvalAltResult> {
@@ -257,7 +272,6 @@ struct CommandSinkState {
     next_seq: u32,
     limits: CommandBufferLimits,
     tick_emitted: Rc<Cell<usize>>,
-    script_emitted: usize,
     commands: Vec<StampedCommand>,
     closed: bool,
 }
@@ -265,7 +279,7 @@ struct CommandSinkState {
 /// Bounded per-script staging command buffer exposed to Rhai as `CommandBuffer`.
 ///
 /// Closed automatically when its originating hook returns (or rolls back) so a
-/// leaked reference stored in script scope can never mutate future ticks.
+/// leaked reference can never mutate future ticks.
 #[derive(Clone)]
 pub(crate) struct CommandSink {
     inner: Rc<RefCell<CommandSinkState>>,
@@ -275,7 +289,6 @@ impl CommandSink {
     pub(crate) fn new(
         script_id: ScriptId,
         start_seq: u32,
-        script_emitted: usize,
         limits: CommandBufferLimits,
         tick_emitted: Rc<Cell<usize>>,
     ) -> Self {
@@ -285,20 +298,18 @@ impl CommandSink {
                 next_seq: start_seq,
                 limits,
                 tick_emitted,
-                script_emitted,
                 commands: Vec::new(),
                 closed: false,
             })),
         }
     }
 
-    /// Closes the sink and drains all staged commands alongside the next
-    /// `emit_seq` and cumulative per-script count.
-    pub(crate) fn close_and_take(&self) -> (Vec<StampedCommand>, u32, usize) {
+    /// Closes the sink and drains all staged commands alongside the next `emit_seq`.
+    pub(crate) fn close_and_take(&self) -> (Vec<StampedCommand>, u32) {
         let mut state = self.inner.borrow_mut();
         state.closed = true;
         let cmds = std::mem::take(&mut state.commands);
-        (cmds, state.next_seq, state.script_emitted)
+        (cmds, state.next_seq)
     }
 
     /// Closes the sink and discards all staged commands (atomic rollback).
@@ -332,7 +343,9 @@ impl CommandSink {
                 state.limits.max_command_kind_bytes
             )));
         }
-        if state.script_emitted >= state.limits.max_commands_per_script {
+        let emitted_so_far = usize::try_from(state.next_seq)
+            .map_err(|_| overflow_err("emit_seq exceeded usize::MAX".into()))?;
+        if emitted_so_far >= state.limits.max_commands_per_script {
             return Err(overflow_err(format!(
                 "script '{}' exceeded max_commands_per_script ({})",
                 state.script_id, state.limits.max_commands_per_script
@@ -357,15 +370,20 @@ impl CommandSink {
                 )));
             }
             for (k, v) in map {
-                if k.is_empty() || k.len() > state.limits.max_command_kind_bytes {
+                if k.is_empty() || k.bytes().any(|b| b == 0) {
+                    return Err(runtime_err(format!(
+                        "command '{kind}' payload key must be non-empty and contain no NUL bytes"
+                    )));
+                }
+                if k.len() > state.limits.max_command_kind_bytes {
                     return Err(overflow_err(format!(
-                        "command '{}' payload key length {} is invalid (cap {})",
+                        "command '{}' payload key length {} exceeded max_command_kind_bytes ({})",
                         kind,
                         k.len(),
                         state.limits.max_command_kind_bytes
                     )));
                 }
-                let typed = CommandValue::from_dynamic(&v)?;
+                let typed = CommandValue::from_dynamic(&v, state.limits.max_text_value_bytes)?;
                 payload.insert(k.to_string(), typed);
             }
         }
@@ -377,7 +395,6 @@ impl CommandSink {
 
         let script_id = state.script_id.clone();
         state.next_seq = next_seq;
-        state.script_emitted = state.script_emitted.saturating_add(1);
         state.tick_emitted.set(current_tick.saturating_add(1));
         state.commands.push(StampedCommand {
             script_id,
@@ -391,12 +408,13 @@ impl CommandSink {
         Ok(())
     }
 
-    fn len(&self) -> Result<i64, Box<EvalAltResult>> {
+    fn len(&self) -> i64 {
         let state = self.inner.borrow();
-        i64::try_from(state.script_emitted).map_err(|_| {
-            EvalAltResult::ErrorArithmetic("command count exceeds i64::MAX".into(), Position::NONE)
-                .into()
-        })
+        if state.closed {
+            0
+        } else {
+            i64::from(state.next_seq)
+        }
     }
 
     fn remaining(&self) -> Result<i64, Box<EvalAltResult>> {
@@ -404,10 +422,8 @@ impl CommandSink {
         if state.closed {
             return Ok(0);
         }
-        let per_script_rem = state
-            .limits
-            .max_commands_per_script
-            .saturating_sub(state.script_emitted);
+        let emitted = usize::try_from(state.next_seq).unwrap_or(usize::MAX);
+        let per_script_rem = state.limits.max_commands_per_script.saturating_sub(emitted);
         let per_tick_rem = state
             .limits
             .max_commands_per_tick
@@ -450,10 +466,7 @@ pub(crate) fn register_command_buffer(engine: &mut Engine) {
             sink.push_command(kind, None, None)
         },
     );
-    engine.register_fn(
-        "len",
-        |sink: &mut CommandSink| -> Result<i64, Box<EvalAltResult>> { sink.len() },
-    );
+    engine.register_fn("len", |sink: &mut CommandSink| -> i64 { sink.len() });
     engine.register_fn(
         "remaining",
         |sink: &mut CommandSink| -> Result<i64, Box<EvalAltResult>> { sink.remaining() },

@@ -88,13 +88,15 @@ impl ScriptQueryView {
         chain_hash: [u8; 32],
     ) -> ScriptQueryViewBuilder {
         ScriptQueryViewBuilder {
-            tick: header.tick_count,
-            world_seed: header.world_seed,
-            map_hash: header.map_hash,
-            state_hash,
-            chain_hash,
-            values: BTreeMap::new(),
-            entities: BTreeMap::new(),
+            snapshot: QuerySnapshot {
+                tick: header.tick_count,
+                world_seed: header.world_seed,
+                map_hash: header.map_hash,
+                state_hash,
+                chain_hash,
+                values: BTreeMap::new(),
+                entities: BTreeMap::new(),
+            },
         }
     }
 
@@ -181,13 +183,7 @@ impl ScriptQueryView {
 /// Builder used by Layer 2 (Game Core) to construct an immutable [`ScriptQueryView`].
 #[derive(Clone, Debug)]
 pub struct ScriptQueryViewBuilder {
-    tick: u64,
-    world_seed: u64,
-    map_hash: [u8; 32],
-    state_hash: [u8; 32],
-    chain_hash: [u8; 32],
-    values: BTreeMap<String, QueryValue>,
-    entities: BTreeMap<i64, BTreeMap<String, QueryValue>>,
+    snapshot: QuerySnapshot,
 }
 
 impl ScriptQueryViewBuilder {
@@ -228,7 +224,7 @@ impl ScriptQueryViewBuilder {
 
     /// Inserts an arbitrary typed [`QueryValue`] at top level.
     pub fn set_value(&mut self, key: impl Into<String>, value: QueryValue) -> &mut Self {
-        self.values.insert(key.into(), value);
+        self.snapshot.values.insert(key.into(), value);
         self
     }
 
@@ -239,7 +235,8 @@ impl ScriptQueryViewBuilder {
         field: impl Into<String>,
         value: QueryValue,
     ) -> &mut Self {
-        self.entities
+        self.snapshot
+            .entities
             .entry(entity_id)
             .or_default()
             .insert(field.into(), value);
@@ -250,25 +247,28 @@ impl ScriptQueryViewBuilder {
     #[must_use]
     pub fn build(self) -> ScriptQueryView {
         ScriptQueryView {
-            inner: Rc::new(QuerySnapshot {
-                tick: self.tick,
-                world_seed: self.world_seed,
-                map_hash: self.map_hash,
-                state_hash: self.state_hash,
-                chain_hash: self.chain_hash,
-                values: self.values,
-                entities: self.entities,
-            }),
+            inner: Rc::new(self.snapshot),
         }
     }
 }
 
-fn not_found(name: String) -> Box<EvalAltResult> {
-    EvalAltResult::ErrorPropertyNotFound(name, Position::NONE).into()
-}
-
-fn type_mismatch(expected: &str, actual: &str) -> Box<EvalAltResult> {
-    EvalAltResult::ErrorMismatchDataType(expected.into(), actual.into(), Position::NONE).into()
+fn expect_query_value<T>(
+    value: Option<&QueryValue>,
+    missing_label: impl FnOnce() -> String,
+    expected: &str,
+    extract: impl FnOnce(&QueryValue) -> Option<T>,
+) -> Result<T, Box<EvalAltResult>> {
+    match value {
+        Some(v) => extract(v).ok_or_else(|| {
+            EvalAltResult::ErrorMismatchDataType(
+                expected.into(),
+                v.type_name().into(),
+                Position::NONE,
+            )
+            .into()
+        }),
+        None => Err(EvalAltResult::ErrorPropertyNotFound(missing_label(), Position::NONE).into()),
+    }
 }
 
 fn arithmetic_err(msg: String) -> Box<EvalAltResult> {
@@ -306,76 +306,83 @@ pub(crate) fn register_query_view(engine: &mut Engine) {
             .map_or(Dynamic::UNIT, QueryValue::to_dynamic)
     });
 
-    engine.register_fn(
-        "get_int",
-        |q: &mut ScriptQueryView, key: &str| -> Result<i64, Box<EvalAltResult>> {
-            match q.inner.values.get(key) {
-                Some(QueryValue::Int(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("i64", other.type_name())),
-                None => Err(not_found(key.to_owned())),
-            }
-        },
-    );
-    engine.register_fn(
-        "get_bool",
-        |q: &mut ScriptQueryView, key: &str| -> Result<bool, Box<EvalAltResult>> {
-            match q.inner.values.get(key) {
-                Some(QueryValue::Bool(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("bool", other.type_name())),
-                None => Err(not_found(key.to_owned())),
-            }
-        },
-    );
-    engine.register_fn(
-        "get_fixed",
-        |q: &mut ScriptQueryView, key: &str| -> Result<Fixed, Box<EvalAltResult>> {
-            match q.inner.values.get(key) {
-                Some(QueryValue::Fixed(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("Fixed", other.type_name())),
-                None => Err(not_found(key.to_owned())),
-            }
-        },
-    );
-    engine.register_fn(
-        "get_world_fixed",
-        |q: &mut ScriptQueryView, key: &str| -> Result<WorldFixed, Box<EvalAltResult>> {
-            match q.inner.values.get(key) {
-                Some(QueryValue::WorldFixed(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("WorldFixed", other.type_name())),
-                None => Err(not_found(key.to_owned())),
-            }
-        },
-    );
-    engine.register_fn(
-        "get_angle",
-        |q: &mut ScriptQueryView, key: &str| -> Result<Angle, Box<EvalAltResult>> {
-            match q.inner.values.get(key) {
-                Some(QueryValue::Angle(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("Angle", other.type_name())),
-                None => Err(not_found(key.to_owned())),
-            }
-        },
-    );
-    engine.register_fn(
-        "get_vec3",
-        |q: &mut ScriptQueryView, key: &str| -> Result<FxVec3, Box<EvalAltResult>> {
-            match q.inner.values.get(key) {
-                Some(QueryValue::Vec3(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("FxVec3", other.type_name())),
-                None => Err(not_found(key.to_owned())),
-            }
-        },
-    );
-    engine.register_fn(
-        "get_text",
-        |q: &mut ScriptQueryView, key: &str| -> Result<String, Box<EvalAltResult>> {
-            match q.inner.values.get(key) {
-                Some(QueryValue::Text(v)) => Ok(v.clone()),
-                Some(other) => Err(type_mismatch("string", other.type_name())),
-                None => Err(not_found(key.to_owned())),
-            }
-        },
-    );
+    engine.register_fn("get_int", |q: &mut ScriptQueryView, key: &str| {
+        expect_query_value(
+            q.get(key),
+            || key.to_owned(),
+            "i64",
+            |v| match v {
+                QueryValue::Int(x) => Some(*x),
+                _ => None,
+            },
+        )
+    });
+    engine.register_fn("get_bool", |q: &mut ScriptQueryView, key: &str| {
+        expect_query_value(
+            q.get(key),
+            || key.to_owned(),
+            "bool",
+            |v| match v {
+                QueryValue::Bool(x) => Some(*x),
+                _ => None,
+            },
+        )
+    });
+    engine.register_fn("get_fixed", |q: &mut ScriptQueryView, key: &str| {
+        expect_query_value(
+            q.get(key),
+            || key.to_owned(),
+            "Fixed",
+            |v| match v {
+                QueryValue::Fixed(x) => Some(*x),
+                _ => None,
+            },
+        )
+    });
+    engine.register_fn("get_world_fixed", |q: &mut ScriptQueryView, key: &str| {
+        expect_query_value(
+            q.get(key),
+            || key.to_owned(),
+            "WorldFixed",
+            |v| match v {
+                QueryValue::WorldFixed(x) => Some(*x),
+                _ => None,
+            },
+        )
+    });
+    engine.register_fn("get_angle", |q: &mut ScriptQueryView, key: &str| {
+        expect_query_value(
+            q.get(key),
+            || key.to_owned(),
+            "Angle",
+            |v| match v {
+                QueryValue::Angle(x) => Some(*x),
+                _ => None,
+            },
+        )
+    });
+    engine.register_fn("get_vec3", |q: &mut ScriptQueryView, key: &str| {
+        expect_query_value(
+            q.get(key),
+            || key.to_owned(),
+            "FxVec3",
+            |v| match v {
+                QueryValue::Vec3(x) => Some(*x),
+                _ => None,
+            },
+        )
+    });
+    engine.register_fn("get_text", |q: &mut ScriptQueryView, key: &str| {
+        expect_query_value(
+            q.get(key),
+            || key.to_owned(),
+            "string",
+            |v| match v {
+                QueryValue::Text(x) => Some(x.clone()),
+                _ => None,
+            },
+        )
+    });
 
     engine.register_fn(
         "entity_count",
@@ -409,38 +416,44 @@ pub(crate) fn register_query_view(engine: &mut Engine) {
     );
     engine.register_fn(
         "entity_get_int",
-        |q: &mut ScriptQueryView, entity_id: i64, field: &str| -> Result<i64, Box<EvalAltResult>> {
-            match q.entity_get(entity_id, field) {
-                Some(QueryValue::Int(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("i64", other.type_name())),
-                None => Err(not_found(format!("entity({entity_id}).{field}"))),
-            }
+        |q: &mut ScriptQueryView, entity_id: i64, field: &str| {
+            expect_query_value(
+                q.entity_get(entity_id, field),
+                || format!("entity({entity_id}).{field}"),
+                "i64",
+                |v| match v {
+                    QueryValue::Int(x) => Some(*x),
+                    _ => None,
+                },
+            )
         },
     );
     engine.register_fn(
         "entity_get_fixed",
-        |q: &mut ScriptQueryView,
-         entity_id: i64,
-         field: &str|
-         -> Result<Fixed, Box<EvalAltResult>> {
-            match q.entity_get(entity_id, field) {
-                Some(QueryValue::Fixed(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("Fixed", other.type_name())),
-                None => Err(not_found(format!("entity({entity_id}).{field}"))),
-            }
+        |q: &mut ScriptQueryView, entity_id: i64, field: &str| {
+            expect_query_value(
+                q.entity_get(entity_id, field),
+                || format!("entity({entity_id}).{field}"),
+                "Fixed",
+                |v| match v {
+                    QueryValue::Fixed(x) => Some(*x),
+                    _ => None,
+                },
+            )
         },
     );
     engine.register_fn(
         "entity_get_vec3",
-        |q: &mut ScriptQueryView,
-         entity_id: i64,
-         field: &str|
-         -> Result<FxVec3, Box<EvalAltResult>> {
-            match q.entity_get(entity_id, field) {
-                Some(QueryValue::Vec3(v)) => Ok(*v),
-                Some(other) => Err(type_mismatch("FxVec3", other.type_name())),
-                None => Err(not_found(format!("entity({entity_id}).{field}"))),
-            }
+        |q: &mut ScriptQueryView, entity_id: i64, field: &str| {
+            expect_query_value(
+                q.entity_get(entity_id, field),
+                || format!("entity({entity_id}).{field}"),
+                "FxVec3",
+                |v| match v {
+                    QueryValue::Vec3(x) => Some(*x),
+                    _ => None,
+                },
+            )
         },
     );
 }

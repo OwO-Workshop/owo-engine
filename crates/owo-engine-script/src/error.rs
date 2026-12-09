@@ -136,7 +136,7 @@ impl ScriptError {
         // preserving the innermost non-empty source position.
         let (root, pos) = unwrap_eval_error(err);
         let (line, column) = position_coords(pos);
-        if let EvalAltResult::ErrorRuntime(token, _) = root
+        if let EvalAltResult::ErrorTerminated(token, _) = root
             && let Some(detail) = crate::command::extract_cmd_overflow_detail(token)
         {
             return Self::new(ScriptErrorCode::CommandBufferOverflow, line, column, detail);

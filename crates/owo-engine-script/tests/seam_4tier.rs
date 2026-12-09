@@ -210,14 +210,14 @@ fn tier1_faulting_script_rolls_back_commands_and_leaves_world_untouched() {
     let mut driver = make_driver(101);
     let mut rt = make_runtime(CommandBufferLimits::default());
 
-    // Healthy script A emits a command and mutates its own scope variable.
+    // Healthy script A emits a command dependent on its scope variable `calls`.
     rt.register_script(
         sid("01_healthy"),
         r#"
         let calls = 0;
         fn on_tick(q, cmds) {
             calls += 1;
-            cmds.emit("add_score", #{ delta: 50 });
+            cmds.emit("add_score", #{ delta: calls * 50 });
         }
         "#,
     )
@@ -288,6 +288,7 @@ fn tier1_command_buffer_overflow_returns_deterministic_error_and_rolls_back() {
         max_commands_per_tick: 5,
         max_command_kind_bytes: 32,
         max_payload_fields: 4,
+        max_text_value_bytes: 16,
     };
     let mut rt = make_runtime(limits);
 
@@ -352,6 +353,60 @@ fn tier1_command_buffer_overflow_returns_deterministic_error_and_rolls_back() {
     assert_eq!(err_tick.code(), ScriptErrorCode::CommandBufferOverflow);
     assert_eq!(driver.state_hash(), before_hash);
     assert_eq!(driver.world().init_hits, 0);
+
+    // Rhai `try/catch` must NOT be able to swallow CommandBufferOverflow to bypass rollback.
+    assert!(rt.unregister_script(&sid("s_a")));
+    assert!(rt.unregister_script(&sid("s_b")));
+    rt.register_script(
+        sid("try_catch_flooder"),
+        r#"
+        fn on_tick(q, cmds) {
+            try {
+                for i in 0..10 {
+                    cmds.emit("add_score", #{ delta: 10 });
+                }
+            } catch (e) {
+                // Attempt to swallow overflow and commit partial commands.
+            }
+        }
+        "#,
+    )
+    .expect("register try_catch_flooder");
+
+    let err_swallow = rt
+        .step_driver(
+            &mut driver,
+            NativeInput::default(),
+            &[HookInvocation::Tick],
+            SeamWorld::populate_query,
+        )
+        .expect_err("try/catch must not suppress CommandBufferOverflow");
+    assert_eq!(err_swallow.code(), ScriptErrorCode::CommandBufferOverflow);
+    assert_eq!(driver.state_hash(), before_hash);
+    assert_eq!(driver.world().score, 0);
+
+    // Oversized text payload value must also fail with CommandBufferOverflow.
+    assert!(rt.unregister_script(&sid("try_catch_flooder")));
+    rt.register_script(
+        sid("big_text"),
+        r#"
+        fn on_tick(q, cmds) {
+            cmds.emit("note", #{ msg: "0123456789abcdef_overflow" });
+        }
+        "#,
+    )
+    .expect("register big_text");
+
+    let err_text = rt
+        .step_driver(
+            &mut driver,
+            NativeInput::default(),
+            &[HookInvocation::Tick],
+            SeamWorld::populate_query,
+        )
+        .expect_err("oversized text value must fail");
+    assert_eq!(err_text.code(), ScriptErrorCode::CommandBufferOverflow);
+    assert_eq!(driver.state_hash(), before_hash);
 }
 
 #[test]
@@ -371,6 +426,10 @@ fn tier1_invalid_limits_and_script_ids_fail_closed() {
         },
         CommandBufferLimits {
             max_payload_fields: 0,
+            ..CommandBufferLimits::default()
+        },
+        CommandBufferLimits {
+            max_text_value_bytes: 0,
             ..CommandBufferLimits::default()
         },
         CommandBufferLimits {
@@ -425,32 +484,41 @@ fn tier1_query_view_is_read_only_and_leaked_command_sink_fails_closed() {
         .expect_err("mutating ScriptQueryView must fail");
     assert_eq!(err.code(), ScriptErrorCode::NotFound);
 
-    // Leaking CommandBuffer across ticks must fail closed once the hook ends.
+    // Persisting CommandBuffer or ScriptQueryView in script scope must fail closed immediately.
     assert!(rt.unregister_script(&sid("mutator")));
     rt.register_script(
-        sid("leaker"),
+        sid("leaker_cmds"),
         r#"
         let saved = ();
         fn on_init(q, cmds) {
             saved = cmds;
             cmds.emit_signal("init_done");
         }
+        "#,
+    )
+    .expect("register leaker_cmds");
+
+    let leak_cmds_err = rt
+        .dispatch_hook(&HookInvocation::Init, &query)
+        .expect_err("retaining CommandBuffer in scope must fail closed");
+    assert_eq!(leak_cmds_err.code(), ScriptErrorCode::RuntimeError);
+
+    assert!(rt.unregister_script(&sid("leaker_cmds")));
+    rt.register_script(
+        sid("leaker_query"),
+        r#"
+        let saved_q = ();
         fn on_tick(q, cmds) {
-            saved.emit_signal("init_done");
+            saved_q = q;
         }
         "#,
     )
-    .expect("register leaker");
+    .expect("register leaker_query");
 
-    let init_report = rt
-        .dispatch_hook(&HookInvocation::Init, &query)
-        .expect("on_init succeeds");
-    assert_eq!(init_report.commands.len(), 1);
-
-    let leak_err = rt
+    let leak_query_err = rt
         .dispatch_hook(&HookInvocation::Tick, &query)
-        .expect_err("calling closed leaked CommandBuffer must fail");
-    assert_eq!(leak_err.code(), ScriptErrorCode::RuntimeError);
+        .expect_err("retaining ScriptQueryView in scope must fail closed");
+    assert_eq!(leak_query_err.code(), ScriptErrorCode::RuntimeError);
 }
 
 #[test]
@@ -819,6 +887,7 @@ fn tier4_fuzz_random_mid_tick_faults_and_command_floods_never_leak_mutations() {
         max_commands_per_tick: 10,
         max_command_kind_bytes: 32,
         max_payload_fields: 8,
+        max_text_value_bytes: 64,
     };
 
     let mut rt = ScriptRuntime::new(script_limits, cmd_limits).expect("valid fuzz runtime");

@@ -17,7 +17,9 @@ pub struct CompiledScript {
 }
 
 impl CompiledScript {
-    /// Returns `true` if the compiled script defines a function named `name`.
+    /// Returns `true` if the compiled script defines a function named `name`
+    /// (intentionally ignoring arity so wrong-arity lifecycle hooks fail closed
+    /// with [`ScriptErrorCode::NotFound`] rather than being silently skipped).
     #[must_use]
     pub fn has_fn(&self, name: &str) -> bool {
         self.ast.iter_functions().any(|f| f.name == name)
@@ -294,6 +296,18 @@ impl ScriptHost {
     ) -> Result<(), ScriptError> {
         if depth > self.limits.max_expr_depth {
             return Err(memory_limit("nested value depth exceeded max_expr_depth"));
+        }
+
+        // Prevent scripts from persisting transient hook handles (`ScriptQueryView`
+        // or `CommandBuffer`) in scope or return values across ticks.
+        if value.is::<crate::query::ScriptQueryView>() || value.is::<crate::command::CommandSink>()
+        {
+            return Err(ScriptError::new(
+                ScriptErrorCode::RuntimeError,
+                None,
+                None,
+                "transient ScriptQueryView and CommandBuffer handles cannot be retained across hooks",
+            ));
         }
 
         if let Some(s) = value.read_lock::<rhai::ImmutableString>() {

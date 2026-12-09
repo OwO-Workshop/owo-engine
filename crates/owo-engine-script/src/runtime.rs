@@ -117,6 +117,13 @@ struct ScriptSlot {
     scope: Scope<'static>,
 }
 
+struct StagedDispatch {
+    working_scopes: BTreeMap<ScriptId, Scope<'static>>,
+    commands: CommandBatch,
+    total_ops: u64,
+    scripts_executed: usize,
+}
+
 /// Multi-script deterministic lifecycle runtime with atomic command-buffer
 /// rollback and [`SimDriver`] integration.
 pub struct ScriptRuntime {
@@ -201,21 +208,22 @@ impl ScriptRuntime {
     /// Dispatches a single [`HookInvocation`] atomically across all registered
     /// scripts in canonical `ScriptId` order.
     ///
-    /// Scripts that do not define the hook function are skipped. If any script
-    /// faults or overflows the command buffer, all staged commands and scope
-    /// changes are rolled back atomically and `Err(ScriptError)` is returned.
+    /// Scripts that do not define the hook function are skipped (wrong-arity
+    /// functions with the hook's name fail closed with [`ScriptErrorCode::NotFound`]).
+    /// If any script faults or overflows the command buffer, all staged commands
+    /// and scope changes are rolled back atomically and `Err(ScriptError)` is returned.
     pub fn dispatch_hook(
         &mut self,
         invocation: &HookInvocation,
         query: &ScriptQueryView,
     ) -> Result<HookReport, ScriptError> {
-        let (commands, total_ops, scripts_executed) =
-            self.dispatch_hooks_inner(core::slice::from_ref(invocation), query)?;
+        let staged = self.stage_hooks(core::slice::from_ref(invocation), query)?;
+        self.commit_scopes(staged.working_scopes);
         Ok(HookReport {
             hook: invocation.hook(),
-            commands,
-            total_ops,
-            scripts_executed,
+            commands: staged.commands,
+            total_ops: staged.total_ops,
+            scripts_executed: staged.scripts_executed,
         })
     }
 
@@ -230,8 +238,9 @@ impl ScriptRuntime {
         invocations: &[HookInvocation],
         query: &ScriptQueryView,
     ) -> Result<(CommandBatch, u64), ScriptError> {
-        let (commands, total_ops, _) = self.dispatch_hooks_inner(invocations, query)?;
-        Ok((commands, total_ops))
+        let staged = self.stage_hooks(invocations, query)?;
+        self.commit_scopes(staged.working_scopes);
+        Ok((staged.commands, staged.total_ops))
     }
 
     /// Executes `invocations` against an immutable [`ScriptQueryView`] built
@@ -243,8 +252,10 @@ impl ScriptRuntime {
     ///   (`World`, `tick_count`, `state_hash`, `chain_hash`) and all script
     ///   scopes remain completely untouched.
     /// - If `driver.try_tick()` rejects the tick (`SimError`), `SimDriver`
-    ///   rolls back `World` and this method restores script scopes to their
-    ///   pre-tick state.
+    ///   rolls back `World` and staged script scopes are discarded without
+    ///   committing. (Note: `driver`'s pending input was set for the attempted
+    ///   tick; callers retrying a raw `driver.try_tick()` should call
+    ///   `driver.set_input` first.)
     pub fn step_driver<W, I>(
         &mut self,
         driver: &mut SimDriver<W>,
@@ -256,52 +267,50 @@ impl ScriptRuntime {
         W: World<Input = ScriptedInput<I>>,
     {
         let query = ScriptQueryView::from_driver(driver, build_query);
-
-        // Snapshot scopes so a SimDriver failure can also roll back script state.
-        let scope_backup: BTreeMap<ScriptId, Scope<'static>> = self
-            .scripts
-            .iter()
-            .map(|(id, slot)| (id.clone(), slot.scope.clone()))
-            .collect();
-
-        let (commands, total_ops) = self.dispatch_hooks(invocations, &query)?;
-        let commands_emitted = commands.len();
-        driver.set_input(ScriptedInput { input, commands });
+        let staged = self.stage_hooks(invocations, &query)?;
+        let commands_emitted = staged.commands.len();
+        driver.set_input(ScriptedInput {
+            input,
+            commands: staged.commands,
+        });
 
         match driver.try_tick() {
-            Ok(tick_receipt) => Ok(ScriptedTickReceipt {
-                tick_receipt,
-                commands_emitted,
-                total_ops,
-            }),
-            Err(sim_err) => {
-                for (id, saved) in scope_backup {
-                    if let Some(slot) = self.scripts.get_mut(&id) {
-                        slot.scope = saved;
-                    }
-                }
-                Err(ScriptError::new(
-                    ScriptErrorCode::SimError,
-                    None,
-                    None,
-                    sim_err.to_string(),
-                ))
+            Ok(tick_receipt) => {
+                self.commit_scopes(staged.working_scopes);
+                Ok(ScriptedTickReceipt {
+                    tick_receipt,
+                    commands_emitted,
+                    total_ops: staged.total_ops,
+                })
+            }
+            Err(sim_err) => Err(ScriptError::new(
+                ScriptErrorCode::SimError,
+                None,
+                None,
+                sim_err.to_string(),
+            )),
+        }
+    }
+
+    fn commit_scopes(&mut self, working_scopes: BTreeMap<ScriptId, Scope<'static>>) {
+        for (id, scope) in working_scopes {
+            if let Some(slot) = self.scripts.get_mut(&id) {
+                slot.scope = scope;
             }
         }
     }
 
-    fn dispatch_hooks_inner(
-        &mut self,
+    fn stage_hooks(
+        &self,
         invocations: &[HookInvocation],
         query: &ScriptQueryView,
-    ) -> Result<(CommandBatch, u64, usize), ScriptError> {
+    ) -> Result<StagedDispatch, ScriptError> {
         let mut working_scopes: BTreeMap<ScriptId, Scope<'static>> = self
             .scripts
             .iter()
             .map(|(id, slot)| (id.clone(), slot.scope.clone()))
             .collect();
         let mut next_seq_by_script: BTreeMap<ScriptId, u32> = BTreeMap::new();
-        let mut emitted_by_script: BTreeMap<ScriptId, usize> = BTreeMap::new();
         let tick_emitted = Rc::new(Cell::new(0_usize));
         let mut staged_commands: Vec<StampedCommand> = Vec::new();
         let mut total_ops: u64 = 0;
@@ -315,11 +324,9 @@ impl ScriptRuntime {
                 }
 
                 let start_seq = next_seq_by_script.get(script_id).copied().unwrap_or(0);
-                let prev_emitted = emitted_by_script.get(script_id).copied().unwrap_or(0);
                 let sink = CommandSink::new(
                     script_id.clone(),
                     start_seq,
-                    prev_emitted,
                     self.cmd_limits,
                     Rc::clone(&tick_emitted),
                 );
@@ -347,16 +354,15 @@ impl ScriptRuntime {
 
                 match call_result {
                     Ok(report) => {
-                        let (mut cmds, next_seq, script_emitted) = sink.close_and_take();
+                        let (mut cmds, next_seq) = sink.close_and_take();
                         next_seq_by_script.insert(script_id.clone(), next_seq);
-                        emitted_by_script.insert(script_id.clone(), script_emitted);
                         staged_commands.append(&mut cmds);
                         total_ops = total_ops.saturating_add(report.ops_executed);
                         scripts_executed = scripts_executed.saturating_add(1);
                     }
                     Err(err) => {
-                        // Atomic rollback: close sink, discard all staged commands
-                        // and working scopes, and leave self.scripts untouched.
+                        // Atomic rollback: close sink, drop all staged commands and
+                        // working scopes without touching self.scripts.
                         sink.close_and_discard();
                         return Err(err);
                     }
@@ -364,14 +370,11 @@ impl ScriptRuntime {
             }
         }
 
-        // Commit working scopes only after every script in every hook succeeded.
-        for (id, scope) in working_scopes {
-            if let Some(slot) = self.scripts.get_mut(&id) {
-                slot.scope = scope;
-            }
-        }
-
-        let batch = CommandBatch::from_unsorted(staged_commands);
-        Ok((batch, total_ops, scripts_executed))
+        Ok(StagedDispatch {
+            working_scopes,
+            commands: CommandBatch::from_unsorted(staged_commands),
+            total_ops,
+            scripts_executed,
+        })
     }
 }
