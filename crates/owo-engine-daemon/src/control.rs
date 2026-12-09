@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 use crate::abilities::{ENGINE_SERVICE_ID, command_requires_approval, engine_ability_manifest};
 use crate::config::EngineConfig;
 use crate::error::DaemonError;
+use crate::jobs::{JobPool, JobPoolConfig};
 use crate::limits::{
     HANDSHAKE_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS, MAX_CONCURRENT_CONNECTIONS, MAX_RPC_FRAME_BYTES,
     WRITE_TIMEOUT_MS, validate_command_timeout_ms, validate_event_payload, validate_no_secrets_map,
@@ -57,6 +58,7 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub shutdown: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicUsize>,
+    pub job_pool: Arc<JobPool>,
     next_session_seq: AtomicU64,
 }
 
@@ -100,6 +102,8 @@ impl DaemonServer {
         )?;
         listener.set_nonblocking(true)?;
 
+        let job_pool = Arc::new(JobPool::new(JobPoolConfig::default())?);
+
         let state = Arc::new(DaemonState {
             config: options.config,
             dirs,
@@ -107,6 +111,7 @@ impl DaemonServer {
             started_at: Instant::now(),
             shutdown: Arc::new(AtomicBool::new(false)),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            job_pool,
             next_session_seq: AtomicU64::new(0),
         });
 
@@ -211,6 +216,7 @@ impl DaemonServer {
         if let Some(handle) = bridge_handle {
             let _ = handle.join();
         }
+        self.state.job_pool.shutdown();
         Ok(())
     }
 }
@@ -639,6 +645,11 @@ fn engine_subsystems() -> Vec<SubsystemHealth> {
             name: "zone_b1_zero_network".into(),
             status: ServiceHealthStatus::Healthy,
             detail: Some("local_only=true".into()),
+        },
+        SubsystemHealth {
+            name: "job_pool".into(),
+            status: ServiceHealthStatus::Healthy,
+            detail: None,
         },
     ]
 }

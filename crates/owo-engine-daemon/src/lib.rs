@@ -14,4 +14,10 @@ pub mod abilities;
 #[cfg(unix)]
 pub mod control;
 #[cfg(unix)]
+pub mod jobs;
+#[cfg(unix)]
 pub mod paths;
+#[cfg(unix)]
+pub mod subprocess;
+#[cfg(unix)]
+pub mod watcher;

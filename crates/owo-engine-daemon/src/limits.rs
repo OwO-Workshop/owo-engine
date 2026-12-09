@@ -114,3 +114,42 @@ pub fn validate_no_secrets_json(value: &Value, context: &str) -> Result<(), Daem
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
 }
+
+/// Truncates `raw` to at most `max_bytes` on a valid UTF-8 char boundary.
+#[cfg(unix)]
+pub(crate) fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_owned()
+}
+
+/// Redacts `RULE-036` secret patterns and caps `raw` to `max_bytes`.
+#[cfg(unix)]
+pub(crate) fn sanitize_text(raw: &str, max_bytes: usize) -> String {
+    if contains_secret_pattern(raw) {
+        "[redacted: RULE-036 secret pattern]".into()
+    } else {
+        truncate_utf8(raw, max_bytes)
+    }
+}
+
+/// Converts a `Duration` to milliseconds as `u64` without using disallowed `u128`.
+#[cfg(unix)]
+pub(crate) fn duration_to_ms(d: Duration) -> u64 {
+    d.as_secs()
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(d.subsec_millis()))
+}
+
+/// Locks a `Mutex`, recovering its inner guard if a previous holder panicked.
+#[cfg(unix)]
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

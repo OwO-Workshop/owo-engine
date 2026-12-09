@@ -20,6 +20,7 @@ serde_json = "1.0"
 toml = "0.8"
 
 [target.'cfg(unix)'.dependencies]
+notify = "8"
 owo-ctl = { path = "../../.owo-spec/crates/owo-ctl" }
 
 [lints]

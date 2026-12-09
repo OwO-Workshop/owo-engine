@@ -230,6 +230,11 @@ pub fn engine_ability_manifest() -> AbilityManifest {
             payload_schema: None,
         },
         EventSpec {
+            topic: "engine.editor.event".into(),
+            description: "Debounced workspace reload and EditorEvent broadcast (<= 4 KiB).".into(),
+            payload_schema: None,
+        },
+        EventSpec {
             topic: "engine.play.tick".into(),
             description: "Metadata-only play session tick notification (<= 4 KiB).".into(),
             payload_schema: None,
