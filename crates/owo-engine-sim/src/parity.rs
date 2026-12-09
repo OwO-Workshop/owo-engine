@@ -4,6 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use owo_engine_math::{Fixed, FxVec3, UnitFixed};
 
+use crate::bisect::{push_diff, push_diff_with};
 use crate::{
     FieldDiff, ReplayVerifyError, ReplayVerifyReport, SimDriver, SimHeader, Sphere, SurfaceTag,
     Tape, TapeBuilder, TapeError, Triangle, World, WorldDiff, diff_sim_header,
@@ -233,110 +234,57 @@ impl WorldDiff for CoreParityWorld {
     fn diff_fields(&self, other: &Self) -> Vec<FieldDiff> {
         let mut diffs = Vec::new();
         diff_sim_header(&self.header, &other.header, &mut diffs);
-        if self.pos_x != other.pos_x {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "pos_x",
-                expected: self.pos_x.to_string(),
-                actual: other.pos_x.to_string(),
-            });
-        }
-        if self.pos_y != other.pos_y {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "pos_y",
-                expected: self.pos_y.to_string(),
-                actual: other.pos_y.to_string(),
-            });
-        }
-        if self.pos_z != other.pos_z {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "pos_z",
-                expected: self.pos_z.to_string(),
-                actual: other.pos_z.to_string(),
-            });
-        }
-        if self.vel_x != other.vel_x {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "vel_x",
-                expected: self.vel_x.to_string(),
-                actual: other.vel_x.to_string(),
-            });
-        }
-        if self.vel_y != other.vel_y {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "vel_y",
-                expected: self.vel_y.to_string(),
-                actual: other.vel_y.to_string(),
-            });
-        }
-        if self.vel_z != other.vel_z {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "vel_z",
-                expected: self.vel_z.to_string(),
-                actual: other.vel_z.to_string(),
-            });
-        }
-        if self.contact_count != other.contact_count {
-            diffs.push(FieldDiff {
-                system: "collision",
-                field: "contact_count",
-                expected: self.contact_count.to_string(),
-                actual: other.contact_count.to_string(),
-            });
-        }
-        if self.last_toi_raw != other.last_toi_raw {
-            diffs.push(FieldDiff {
-                system: "collision",
-                field: "last_toi_raw",
-                expected: self.last_toi_raw.to_string(),
-                actual: other.last_toi_raw.to_string(),
-            });
-        }
-        if self.last_surface_tag != other.last_surface_tag {
-            diffs.push(FieldDiff {
-                system: "collision",
-                field: "last_surface_tag",
-                expected: self.last_surface_tag.to_string(),
-                actual: other.last_surface_tag.to_string(),
-            });
-        }
-        if self.score != other.score {
-            diffs.push(FieldDiff {
-                system: "gameplay",
-                field: "score",
-                expected: self.score.to_string(),
-                actual: other.score.to_string(),
-            });
-        }
-        if self.energy != other.energy {
-            diffs.push(FieldDiff {
-                system: "gameplay",
-                field: "energy",
-                expected: self.energy.to_string(),
-                actual: other.energy.to_string(),
-            });
-        }
-        if self.last_buttons != other.last_buttons {
-            diffs.push(FieldDiff {
-                system: "gameplay",
-                field: "last_buttons",
-                expected: format!("0x{:08x}", self.last_buttons),
-                actual: format!("0x{:08x}", other.last_buttons),
-            });
-        }
-        if self.rng_digest != other.rng_digest {
-            diffs.push(FieldDiff {
-                system: "rng",
-                field: "rng_digest",
-                expected: format!("0x{:08x}", self.rng_digest),
-                actual: format!("0x{:08x}", other.rng_digest),
-            });
-        }
+        push_diff(&mut diffs, "physics", "pos_x", &self.pos_x, &other.pos_x);
+        push_diff(&mut diffs, "physics", "pos_y", &self.pos_y, &other.pos_y);
+        push_diff(&mut diffs, "physics", "pos_z", &self.pos_z, &other.pos_z);
+        push_diff(&mut diffs, "physics", "vel_x", &self.vel_x, &other.vel_x);
+        push_diff(&mut diffs, "physics", "vel_y", &self.vel_y, &other.vel_y);
+        push_diff(&mut diffs, "physics", "vel_z", &self.vel_z, &other.vel_z);
+        push_diff(
+            &mut diffs,
+            "collision",
+            "contact_count",
+            &self.contact_count,
+            &other.contact_count,
+        );
+        push_diff(
+            &mut diffs,
+            "collision",
+            "last_toi_raw",
+            &self.last_toi_raw,
+            &other.last_toi_raw,
+        );
+        push_diff(
+            &mut diffs,
+            "collision",
+            "last_surface_tag",
+            &self.last_surface_tag,
+            &other.last_surface_tag,
+        );
+        push_diff(&mut diffs, "gameplay", "score", &self.score, &other.score);
+        push_diff(
+            &mut diffs,
+            "gameplay",
+            "energy",
+            &self.energy,
+            &other.energy,
+        );
+        push_diff_with(
+            &mut diffs,
+            "gameplay",
+            "last_buttons",
+            &self.last_buttons,
+            &other.last_buttons,
+            |v| format!("0x{v:08x}"),
+        );
+        push_diff_with(
+            &mut diffs,
+            "rng",
+            "rng_digest",
+            &self.rng_digest,
+            &other.rng_digest,
+            |v| format!("0x{v:08x}"),
+        );
         diffs
     }
 }

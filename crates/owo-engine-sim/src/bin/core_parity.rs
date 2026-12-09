@@ -1,4 +1,4 @@
-//! Native Core Parity Fixture runner, golden `.tape` corpus verifier, and `replay_bisect` CLI.
+//! Native Core Parity Fixture runner and golden `.tape` corpus verifier CLI.
 //!
 //! Compiled as a no-op stub on `wasm32` so workspace `wasm32-unknown-unknown` builds pass cleanly.
 
@@ -19,10 +19,9 @@ mod native {
     use std::process::ExitCode;
 
     use owo_engine_sim::{
-        BisectOutcome, CORE_PARITY_DEFAULT_TICKS, CORE_PARITY_MAP_HASH, CORE_PARITY_SEED,
-        CORE_PARITY_TICK_RATE_HZ, CoreParityInput, CoreParityWorld, DEFAULT_MAX_ENCODED_BYTES,
-        Tape, hex_encode_32, record_core_parity_tape, replay_bisect, verify_core_parity_tape,
-        verify_reference_tape,
+        CORE_PARITY_DEFAULT_TICKS, CORE_PARITY_MAP_HASH, CORE_PARITY_SEED,
+        CORE_PARITY_TICK_RATE_HZ, DEFAULT_MAX_ENCODED_BYTES, Tape, hex_encode_32,
+        record_core_parity_tape, verify_core_parity_tape, verify_reference_tape,
     };
 
     enum Mode {
@@ -38,16 +37,12 @@ mod native {
             ticks: u64,
             seed: u64,
         },
-        BisectDemo {
-            ticks: u64,
-            fault_tick: u64,
-        },
         Help,
     }
 
     fn usage() {
         eprintln!(
-            "Usage:\n  core_parity --tape <path.tape> [--target <name>] [--backend <name>] [--out <file.json>]\n  core_parity --verify-golden-dir <dir>\n  core_parity --record-core-parity <out.tape> [--ticks <N>] [--seed <u64>]\n  core_parity --bisect-demo [--ticks <N>] [--fault-tick <T>]"
+            "Usage:\n  core_parity --tape <path.tape> [--target <name>] [--backend <name>] [--out <file.json>]\n  core_parity --verify-golden-dir <dir>\n  core_parity --record-core-parity <out.tape> [--ticks <N>] [--seed <u64>]"
         );
     }
 
@@ -72,13 +67,11 @@ mod native {
         let mut tape_path: Option<PathBuf> = None;
         let mut golden_dir: Option<PathBuf> = None;
         let mut record_out: Option<PathBuf> = None;
-        let mut bisect_demo = false;
         let mut target = default_target();
         let mut backend = default_backend();
         let mut out_path: Option<PathBuf> = None;
         let mut ticks: Option<u64> = None;
         let mut seed: u64 = CORE_PARITY_SEED;
-        let mut fault_tick: u64 = 42_137;
 
         let mut i = 0usize;
         while i < args.len() {
@@ -112,9 +105,6 @@ mod native {
                     let val = args.get(i).ok_or("--record-core-parity requires a path")?;
                     record_out = Some(PathBuf::from(val));
                 }
-                "--bisect-demo" => {
-                    bisect_demo = true;
-                }
                 "--ticks" => {
                     i += 1;
                     let val = args.get(i).ok_or("--ticks requires an integer")?;
@@ -130,13 +120,6 @@ mod native {
                         .parse::<u64>()
                         .map_err(|_| format!("invalid --seed value: {val}"))?;
                 }
-                "--fault-tick" => {
-                    i += 1;
-                    let val = args.get(i).ok_or("--fault-tick requires a u64")?;
-                    fault_tick = val
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid --fault-tick value: {val}"))?;
-                }
                 other => return Err(format!("unknown argument: {other}")),
             }
             i += 1;
@@ -144,11 +127,10 @@ mod native {
 
         let modes_selected = u8::from(tape_path.is_some())
             + u8::from(golden_dir.is_some())
-            + u8::from(record_out.is_some())
-            + u8::from(bisect_demo);
+            + u8::from(record_out.is_some());
         if modes_selected != 1 {
             return Err(
-                "specify exactly one of --tape, --verify-golden-dir, --record-core-parity, or --bisect-demo"
+                "specify exactly one of --tape, --verify-golden-dir, or --record-core-parity"
                     .to_string(),
             );
         }
@@ -162,16 +144,11 @@ mod native {
             })
         } else if let Some(d) = golden_dir {
             Ok(Mode::VerifyGoldenDir(d))
-        } else if let Some(p) = record_out {
+        } else {
             Ok(Mode::RecordCoreParity {
-                out_path: p,
+                out_path: record_out.expect("checked above"),
                 ticks: ticks.unwrap_or(CORE_PARITY_DEFAULT_TICKS),
                 seed,
-            })
-        } else {
-            Ok(Mode::BisectDemo {
-                ticks: ticks.unwrap_or(65_536),
-                fault_tick,
             })
         }
     }
@@ -318,6 +295,7 @@ mod native {
                             return ExitCode::from(1);
                         }
                     };
+                    // shortcut: dispatches by CORE_PARITY_MAP_HASH vs ReferenceWorld; extend when game worlds add golden tapes
                     let res = if tape.header().map_hash == CORE_PARITY_MAP_HASH {
                         verify_core_parity_tape(&tape)
                     } else {
@@ -380,70 +358,6 @@ mod native {
                     hex_encode_32(&tape.header().expected_chain_hash),
                 );
                 ExitCode::SUCCESS
-            }
-            Mode::BisectDemo { ticks, fault_tick } => {
-                let tape = match record_core_parity_tape(
-                    CORE_PARITY_SEED,
-                    CORE_PARITY_MAP_HASH,
-                    CORE_PARITY_TICK_RATE_HZ,
-                    ticks,
-                ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        eprintln!("core_parity: bisect tape record failed: {err}");
-                        return ExitCode::from(1);
-                    }
-                };
-                let report = match replay_bisect(
-                    &tape,
-                    CoreParityWorld::new,
-                    CoreParityInput::from_le_bytes,
-                    |tick, world| {
-                        if tick == fault_tick {
-                            world.vel_y ^= 1;
-                        }
-                    },
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        eprintln!("core_parity: replay_bisect failed: {err}");
-                        return ExitCode::from(1);
-                    }
-                };
-                match report.outcome {
-                    BisectOutcome::Diverged(div) => {
-                        let diffs_json: Vec<String> = div
-                            .diffs
-                            .iter()
-                            .map(|d| {
-                                format!(
-                                    "{{\"system\":\"{}\",\"field\":\"{}\",\"expected\":\"{}\",\"actual\":\"{}\"}}",
-                                    json_escape(d.system),
-                                    json_escape(d.field),
-                                    json_escape(&d.expected),
-                                    json_escape(&d.actual),
-                                )
-                            })
-                            .collect();
-                        println!(
-                            "{{\"status\":\"diverged\",\"total_ticks\":{},\"probes\":{},\"tick\":{},\"expected_chain_hash\":\"{}\",\"actual_chain_hash\":\"{}\",\"diffs\":[{}]}}",
-                            report.total_ticks,
-                            report.probes,
-                            div.tick,
-                            hex_encode_32(&div.expected_chain_hash),
-                            hex_encode_32(&div.actual_chain_hash),
-                            diffs_json.join(","),
-                        );
-                        ExitCode::SUCCESS
-                    }
-                    BisectOutcome::NoDivergence => {
-                        println!(
-                            "{{\"status\":\"clean\",\"total_ticks\":{},\"probes\":{}}}",
-                            report.total_ticks, report.probes
-                        );
-                        ExitCode::SUCCESS
-                    }
-                }
             }
         }
     }

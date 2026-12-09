@@ -2,10 +2,11 @@
 """CORE-06 CI parity runner: native == exact shipped wasm32-unknown-unknown .wasm artifact.
 
 Builds a standalone zero-import `wasm32-unknown-unknown` `--release` `.wasm` module that
-embeds the golden Core Parity `.tape`, executes it via `wasmtime` (or `node` fallback in
-`--runtime auto` mode when `wasmtime` is not installed locally), and asserts bit-exact
-`state_hash` and `chain_hash` parity with native execution and any uploaded CI target
-artifacts (`aarch64-macos`, `x86_64-linux`).
+embeds the golden Core Parity `.tape`, verifies zero WASM imports directly from the binary's
+section headers, executes it via `wasmtime` (or `node` fallback in `--runtime auto` mode
+when `wasmtime` is not installed locally), and asserts bit-exact `state_hash` and
+`chain_hash` parity with native execution and any uploaded CI target artifacts
+(`aarch64-macos`, `x86_64-linux`).
 """
 
 from __future__ import annotations
@@ -47,6 +48,39 @@ def _run(cmd: list[str], *, cwd: Path, env: dict[str, str], label: str) -> str:
     return proc.stdout
 
 
+def _read_leb128_u32(data: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        if pos >= len(data) or shift >= 35:
+            raise RuntimeError("malformed LEB128 in wasm binary")
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def _assert_zero_wasm_imports(wasm_bytes: bytes) -> None:
+    """Parse WASM section headers and fail closed if the module declares any imports."""
+    if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm" or wasm_bytes[4:8] != b"\x01\x00\x00\x00":
+        raise RuntimeError("invalid WebAssembly v1 binary header")
+    pos = 8
+    while pos < len(wasm_bytes):
+        sec_id = wasm_bytes[pos]
+        pos += 1
+        sec_len, pos = _read_leb128_u32(wasm_bytes, pos)
+        sec_end = pos + sec_len
+        if sec_end > len(wasm_bytes):
+            raise RuntimeError("truncated WebAssembly section")
+        if sec_id == 2:  # Import section
+            count, _ = _read_leb128_u32(wasm_bytes, pos)
+            if count != 0:
+                raise RuntimeError(f"shipped .wasm must have 0 imports, found {count}")
+        pos = sec_end
+
+
 def _words_to_hex32(words: list[int]) -> str:
     if len(words) != 4:
         raise RuntimeError(f"expected 4 u64 words, got {len(words)}")
@@ -61,14 +95,20 @@ def _parse_i64_output(out: str, fn_name: str) -> int:
     return int(lines[-1])
 
 
-def _build_shipped_wasm(repo_root: Path, tape_path: Path, build_root: Path, env: dict[str, str]) -> Path:
+def _build_shipped_wasm(
+    repo_root: Path,
+    tape_path: Path,
+    build_root: Path,
+    env: dict[str, str],
+    *,
+    offline: bool,
+) -> Path:
     probe_dir = build_root / "probe-crate"
     probe_src = probe_dir / "src"
     probe_src.mkdir(parents=True, exist_ok=True)
 
-    sim_path = (repo_root / "crates" / "owo-engine-sim").resolve().as_posix()
-    math_path = (repo_root / "crates" / "owo-engine-math").resolve().as_posix()
-    tape_abs = tape_path.resolve().as_posix()
+    sim_path_lit = json.dumps((repo_root / "crates" / "owo-engine-sim").resolve().as_posix())
+    tape_abs_lit = json.dumps(tape_path.resolve().as_posix())
 
     cargo_toml = f"""[package]
 name = "owo-core-parity-wasm"
@@ -79,8 +119,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-owo-engine-math = {{ path = "{math_path}" }}
-owo-engine-sim = {{ path = "{sim_path}" }}
+owo-engine-sim = {{ path = {sim_path_lit} }}
 
 [profile.release]
 opt-level = "z"
@@ -95,7 +134,7 @@ strip = true
 
     lib_rs = f"""use owo_engine_sim::{{Tape, verify_core_parity_tape}};
 
-const GOLDEN_TAPE: &[u8] = include_bytes!("{tape_abs}");
+const GOLDEN_TAPE: &[u8] = include_bytes!({tape_abs_lit});
 
 fn run_report() -> Option<(u64, [u8; 32], [u8; 32])> {{
     let tape = Tape::decode(GOLDEN_TAPE).ok()?;
@@ -155,7 +194,6 @@ pub extern "C" fn core_parity_chain_hash_word(idx: i32) -> i64 {{
 """
     (probe_src / "lib.rs").write_text(lib_rs, encoding="utf-8")
 
-    # Copy root Cargo.lock into probe dir so offline/locked builds resolve identically.
     root_lock = repo_root / "Cargo.lock"
     if root_lock.is_file():
         shutil.copy2(root_lock, probe_dir / "Cargo.lock")
@@ -164,20 +202,19 @@ pub extern "C" fn core_parity_chain_hash_word(idx: i32) -> i64 {{
     build_env = env.copy()
     build_env["CARGO_TARGET_DIR"] = str(wasm_target_dir)
 
-    _run(
-        [
-            "cargo",
-            "build",
-            "--release",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--manifest-path",
-            str(probe_dir / "Cargo.toml"),
-        ],
-        cwd=repo_root,
-        env=build_env,
-        label="cargo build wasm32 shipped parity module",
-    )
+    cmd = [
+        "cargo",
+        "build",
+        "--release",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--manifest-path",
+        str(probe_dir / "Cargo.toml"),
+    ]
+    if offline:
+        cmd.append("--offline")
+
+    _run(cmd, cwd=repo_root, env=build_env, label="cargo build wasm32 shipped parity module")
 
     wasm_path = wasm_target_dir / "wasm32-unknown-unknown" / "release" / "owo_core_parity_wasm.wasm"
     if not wasm_path.is_file():
@@ -230,11 +267,9 @@ def _execute_in_wasmtime(wasm_path: Path, repo_root: Path, env: dict[str, str]) 
         for i in range(4)
     ]
     return {
-        "runtime": "wasmtime",
         "ticks_verified": ticks,
         "state_hash": _words_to_hex32(state_words),
         "chain_hash": _words_to_hex32(chain_words),
-        "imports": 0,
     }
 
 
@@ -243,11 +278,6 @@ def _execute_in_node(wasm_path: Path, repo_root: Path, env: dict[str, str]) -> d
 const fs = require('fs');
 const bytes = fs.readFileSync(process.argv[1]);
 const mod = new WebAssembly.Module(bytes);
-const imports = WebAssembly.Module.imports(mod);
-if (imports.length !== 0) {
-  console.error('unexpected wasm imports:', JSON.stringify(imports));
-  process.exit(2);
-}
 const inst = new WebAssembly.Instance(mod, {});
 const ex = inst.exports;
 const rc = ex.core_parity_verify();
@@ -264,11 +294,9 @@ const readHex = (fn) => {
   return buf.toString('hex');
 };
 console.log(JSON.stringify({
-  runtime: 'node',
   ticks_verified: ticks,
   state_hash: readHex(ex.core_parity_state_hash_word),
   chain_hash: readHex(ex.core_parity_chain_hash_word),
-  imports: imports.length,
 }));
 """
     out = _run(["node", "-e", js, str(wasm_path)], cwd=repo_root, env=env, label="node wasm parity")
@@ -318,6 +346,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory containing parity-aarch64-macos.json and parity-x86_64-linux.json",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Pass --offline to cargo build when building the shipped .wasm artifact",
+    )
+    parser.add_argument(
         "--repo-root",
         default=".",
         help="Repository root directory (default: .)",
@@ -347,34 +380,20 @@ def main(argv: list[str] | None = None) -> int:
     build_root.mkdir(parents=True, exist_ok=True)
 
     try:
-        wasm_path = _build_shipped_wasm(repo_root, tape_path, build_root, env)
-        wasm_sha256 = hashlib.sha256(wasm_path.read_bytes()).hexdigest()
-        wasm_bytes = wasm_path.stat().st_size
+        wasm_path = _build_shipped_wasm(repo_root, tape_path, build_root, env, offline=args.offline)
+        wasm_raw = wasm_path.read_bytes()
+        _assert_zero_wasm_imports(wasm_raw)
+        wasm_sha256 = hashlib.sha256(wasm_raw).hexdigest()
+        wasm_bytes = len(wasm_raw)
 
         if runtime == "wasmtime":
             wasm_res = _execute_in_wasmtime(wasm_path, repo_root, env)
         else:
             wasm_res = _execute_in_node(wasm_path, repo_root, env)
-
-        native_res = _run_native(repo_root, tape_path, env)
     except Exception as exc:
         return _die(str(exc), 1)
 
-    comparisons: dict[str, dict[str, Any]] = {
-        "native": {
-            "ticks_verified": native_res["ticks_verified"],
-            "state_hash": native_res["state_hash"],
-            "chain_hash": native_res["chain_hash"],
-            "tape_blake3": native_res["tape_blake3"],
-        },
-        f"wasm32-{runtime}": {
-            "ticks_verified": wasm_res["ticks_verified"],
-            "state_hash": wasm_res["state_hash"],
-            "chain_hash": wasm_res["chain_hash"],
-            "tape_blake3": native_res["tape_blake3"],
-        },
-    }
-
+    comparisons: dict[str, dict[str, Any]] = {}
     if args.compare_artifacts:
         art_dir = Path(args.compare_artifacts).resolve()
         for name in ("aarch64-macos", "x86_64-linux"):
@@ -388,13 +407,35 @@ def main(argv: list[str] | None = None) -> int:
                 "chain_hash": data.get("chain_hash"),
                 "tape_blake3": data.get("tape_blake3"),
             }
+        ref_name = "aarch64-macos"
+        tape_blake3 = comparisons[ref_name]["tape_blake3"]
+    else:
+        try:
+            native_res = _run_native(repo_root, tape_path, env)
+        except Exception as exc:
+            return _die(str(exc), 1)
+        ref_name = "native"
+        tape_blake3 = native_res["tape_blake3"]
+        comparisons["native"] = {
+            "ticks_verified": native_res["ticks_verified"],
+            "state_hash": native_res["state_hash"],
+            "chain_hash": native_res["chain_hash"],
+            "tape_blake3": tape_blake3,
+        }
 
-    ref = comparisons["native"]
+    comparisons[f"wasm32-{runtime}"] = {
+        "ticks_verified": wasm_res["ticks_verified"],
+        "state_hash": wasm_res["state_hash"],
+        "chain_hash": wasm_res["chain_hash"],
+        "tape_blake3": tape_blake3,
+    }
+
+    ref = comparisons[ref_name]
     for key in ("ticks_verified", "state_hash", "chain_hash", "tape_blake3"):
         for name, data in comparisons.items():
             if data.get(key) != ref.get(key):
                 return _die(
-                    f"BIT-EXACT PARITY MISMATCH on {key}: native={ref.get(key)!r} != {name}={data.get(key)!r}",
+                    f"BIT-EXACT PARITY MISMATCH on {key}: {ref_name}={ref.get(key)!r} != {name}={data.get(key)!r}",
                     1,
                 )
 
@@ -408,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         "chain_hash": ref["chain_hash"],
         "wasm_bytes": wasm_bytes,
         "wasm_sha256": wasm_sha256,
+        "wasm_imports": 0,
     }
     print(json.dumps(summary, indent=2))
     return 0

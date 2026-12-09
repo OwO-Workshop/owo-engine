@@ -32,110 +32,111 @@ pub trait WorldDiff: World {
     fn diff_fields(&self, other: &Self) -> Vec<FieldDiff>;
 }
 
+/// Append a [`FieldDiff`] when `expected != actual`, formatting values via [`fmt::Display`].
+#[inline]
+pub(crate) fn push_diff<T: Eq + fmt::Display>(
+    out: &mut Vec<FieldDiff>,
+    system: &'static str,
+    field: &'static str,
+    expected: &T,
+    actual: &T,
+) {
+    if expected != actual {
+        out.push(FieldDiff {
+            system,
+            field,
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+}
+
+/// Append a [`FieldDiff`] when `expected != actual`, formatting values via `format_fn`.
+#[inline]
+pub(crate) fn push_diff_with<T: Eq, F: Fn(&T) -> String>(
+    out: &mut Vec<FieldDiff>,
+    system: &'static str,
+    field: &'static str,
+    expected: &T,
+    actual: &T,
+    format_fn: F,
+) {
+    if expected != actual {
+        out.push(FieldDiff {
+            system,
+            field,
+            expected: format_fn(expected),
+            actual: format_fn(actual),
+        });
+    }
+}
+
 /// Helper that appends `"header"` and `"rng"` [`FieldDiff`] entries for [`SimHeader`].
 pub fn diff_sim_header(expected: &SimHeader, actual: &SimHeader, out: &mut Vec<FieldDiff>) {
-    if expected.tick_count != actual.tick_count {
-        out.push(FieldDiff {
-            system: "header",
-            field: "tick_count",
-            expected: expected.tick_count.to_string(),
-            actual: actual.tick_count.to_string(),
-        });
-    }
-    if expected.world_seed != actual.world_seed {
-        out.push(FieldDiff {
-            system: "header",
-            field: "world_seed",
-            expected: format!("0x{:016x}", expected.world_seed),
-            actual: format!("0x{:016x}", actual.world_seed),
-        });
-    }
-    if expected.map_hash != actual.map_hash {
-        out.push(FieldDiff {
-            system: "header",
-            field: "map_hash",
-            expected: hex_encode_32(&expected.map_hash),
-            actual: hex_encode_32(&actual.map_hash),
-        });
-    }
-    if expected.rng_state.seed != actual.rng_state.seed {
-        out.push(FieldDiff {
-            system: "rng",
-            field: "seed",
-            expected: hex_encode_32(&expected.rng_state.seed),
-            actual: hex_encode_32(&actual.rng_state.seed),
-        });
-    }
-    if expected.rng_state.stream != actual.rng_state.stream {
-        out.push(FieldDiff {
-            system: "rng",
-            field: "stream",
-            expected: expected.rng_state.stream.to_string(),
-            actual: actual.rng_state.stream.to_string(),
-        });
-    }
-    if expected.rng_state.word_index != actual.rng_state.word_index {
-        out.push(FieldDiff {
-            system: "rng",
-            field: "word_index",
-            expected: expected.rng_state.word_index.to_string(),
-            actual: actual.rng_state.word_index.to_string(),
-        });
-    }
+    push_diff(
+        out,
+        "header",
+        "tick_count",
+        &expected.tick_count,
+        &actual.tick_count,
+    );
+    push_diff_with(
+        out,
+        "header",
+        "world_seed",
+        &expected.world_seed,
+        &actual.world_seed,
+        |v| format!("0x{v:016x}"),
+    );
+    push_diff_with(
+        out,
+        "header",
+        "map_hash",
+        &expected.map_hash,
+        &actual.map_hash,
+        hex_encode_32,
+    );
+    push_diff_with(
+        out,
+        "rng",
+        "seed",
+        &expected.rng_state.seed,
+        &actual.rng_state.seed,
+        hex_encode_32,
+    );
+    push_diff(
+        out,
+        "rng",
+        "stream",
+        &expected.rng_state.stream,
+        &actual.rng_state.stream,
+    );
+    push_diff(
+        out,
+        "rng",
+        "word_index",
+        &expected.rng_state.word_index,
+        &actual.rng_state.word_index,
+    );
 }
 
 impl WorldDiff for ReferenceWorld {
     fn diff_fields(&self, other: &Self) -> Vec<FieldDiff> {
         let mut diffs = Vec::new();
         diff_sim_header(&self.header, &other.header, &mut diffs);
-        if self.pos_x != other.pos_x {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "pos_x",
-                expected: self.pos_x.to_string(),
-                actual: other.pos_x.to_string(),
-            });
-        }
-        if self.pos_y != other.pos_y {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "pos_y",
-                expected: self.pos_y.to_string(),
-                actual: other.pos_y.to_string(),
-            });
-        }
-        if self.vel_x != other.vel_x {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "vel_x",
-                expected: self.vel_x.to_string(),
-                actual: other.vel_x.to_string(),
-            });
-        }
-        if self.vel_y != other.vel_y {
-            diffs.push(FieldDiff {
-                system: "physics",
-                field: "vel_y",
-                expected: self.vel_y.to_string(),
-                actual: other.vel_y.to_string(),
-            });
-        }
-        if self.score != other.score {
-            diffs.push(FieldDiff {
-                system: "gameplay",
-                field: "score",
-                expected: self.score.to_string(),
-                actual: other.score.to_string(),
-            });
-        }
-        if self.last_buttons != other.last_buttons {
-            diffs.push(FieldDiff {
-                system: "gameplay",
-                field: "last_buttons",
-                expected: format!("0x{:08x}", self.last_buttons),
-                actual: format!("0x{:08x}", other.last_buttons),
-            });
-        }
+        push_diff(&mut diffs, "physics", "pos_x", &self.pos_x, &other.pos_x);
+        push_diff(&mut diffs, "physics", "pos_y", &self.pos_y, &other.pos_y);
+        push_diff(&mut diffs, "physics", "vel_x", &self.vel_x, &other.vel_x);
+        push_diff(&mut diffs, "physics", "vel_y", &self.vel_y, &other.vel_y);
+        push_diff(&mut diffs, "gameplay", "score", &self.score, &other.score);
+        push_diff_with(
+            &mut diffs,
+            "gameplay",
+            "last_buttons",
+            &self.last_buttons,
+            &other.last_buttons,
+            |v| format!("0x{v:08x}"),
+        );
         diffs
     }
 }
@@ -323,19 +324,22 @@ impl<I: Copy> IndexedTape<I> {
             return Ok(());
         }
         let mut tick = from_tick + 1;
-        // Find the first run whose cumulative end tick is >= `tick`.
         let mut run_idx = self.cumulative_ticks.partition_point(|&end| end < tick);
-        while tick <= to_tick {
+        loop {
             let run_end = self.cumulative_ticks[run_idx];
             let input = self.inputs[run_idx];
             ref_driver.set_input(input);
             cand_driver.set_input(input);
             let segment_end = run_end.min(to_tick);
-            while tick <= segment_end {
+            let count = segment_end - tick;
+            for _ in 0..=count {
                 ref_driver.try_tick()?;
                 cand_driver.try_tick_with_hook(|t, w| candidate_post_step(t, w))?;
-                tick += 1;
             }
+            if segment_end == to_tick {
+                break;
+            }
+            tick = segment_end + 1;
             run_idx += 1;
         }
         Ok(())
@@ -345,9 +349,11 @@ impl<I: Copy> IndexedTape<I> {
 /// Run `O(log N)` checkpointed replay bisection on `tape`, comparing the reference `World::step`
 /// against a candidate execution with `candidate_post_step(tick, &mut world)` applied each tick.
 ///
-/// Because `SimDriver::chain_hash` is cryptographically chained across every tick, even transient
-/// or self-healing perturbations produce a strictly monotonic divergence predicate, guaranteeing
-/// convergence on the earliest divergent tick without looping.
+/// `candidate_post_step` must be deterministic for a given `(tick, world)` and preserve
+/// `SimHeader::tick_count` monotonicity (`tick_count < u64::MAX`). Because `SimDriver::chain_hash`
+/// is cryptographically chained across every tick, even transient or self-healing perturbations
+/// produce a strictly monotonic divergence predicate, guaranteeing convergence on the earliest
+/// divergent tick without looping.
 pub fn replay_bisect<W, Init, Dec, Fault>(
     tape: &Tape,
     init_world: Init,
@@ -379,14 +385,13 @@ where
 
     // Maintain the highest verified-matching checkpoint so total replayed ticks stay O(N).
     let mut good_tick = 0u64;
-    let mut good_ref = ref_driver.snapshot();
-    let mut good_cand = cand_driver.snapshot();
+    let mut good_snap = ref_driver.snapshot();
 
     let search = bisect_earliest_divergence::<DivergenceDetail, BisectError, _>(
         total_ticks,
         |target_tick| {
-            ref_driver.restore(&good_ref)?;
-            cand_driver.restore(&good_cand)?;
+            ref_driver.restore(&good_snap)?;
+            cand_driver.restore(&good_snap)?;
 
             indexed.advance_pair(
                 good_tick,
@@ -403,8 +408,7 @@ where
 
             if ref_chain == cand_chain && ref_state == cand_state {
                 good_tick = target_tick;
-                good_ref = ref_driver.snapshot();
-                good_cand = cand_driver.snapshot();
+                good_snap = ref_driver.snapshot();
                 Ok(None)
             } else {
                 let diffs = ref_driver.world().diff_fields(cand_driver.world());
