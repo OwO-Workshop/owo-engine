@@ -1,0 +1,9 @@
+disallowed-types = [
+  { path = "i128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+  { path = "u128", reason = "128-bit integers banned engine-wide (no native wasm32 ops; compiler-builtins drift)" },
+  { path = "std::collections::HashMap", reason = "RandomState breaks determinism; use BTreeMap" },
+  { path = "std::collections::HashSet", reason = "RandomState breaks determinism; use BTreeSet" },
+  { path = "std::collections::hash_map::RandomState", reason = "OS-seeded hash state breaks determinism" },
+  { path = "std::time::SystemTime", reason = "Wall-clock forbidden in deterministic IR/bake" },
+  { path = "std::time::Instant", reason = "Monotonic host clock forbidden in deterministic IR/bake" },
+]
