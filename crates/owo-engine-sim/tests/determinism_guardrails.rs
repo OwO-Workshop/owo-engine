@@ -306,6 +306,28 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
 
     // Scoped to the deterministic simulation/math/script core crates now that host-only
     // crates (e.g. owo-engine-daemon) carry platform-specific Unix dependencies.
+    // `blake3` unconditionally declares zero-feature `cpufeatures` on x86/x86_64 even with `pure`;
+    // strip only that exact (x86/x86_64 native, owo-engine-sim, zero-feature) leaf.
+    let is_x86_host = host_triple.starts_with("x86_64-") || host_triple.starts_with("i686-");
+    let normalize_tree = |raw: &str, allow_x86_cpufeatures: bool| -> Vec<String> {
+        raw.lines()
+            .map(str::trim)
+            .filter(|line| {
+                if line.is_empty() {
+                    return false;
+                }
+                if allow_x86_cpufeatures
+                    && line.starts_with("cpufeatures ")
+                    && (line.ends_with(" []") || line.ends_with(" [] (*)"))
+                {
+                    return false;
+                }
+                true
+            })
+            .map(ToString::to_string)
+            .collect()
+    };
+
     for core_crate in ["owo-engine-math", "owo-engine-sim", "owo-engine-script"] {
         let native_tree = Command::new(cargo_bin())
             .args([
@@ -313,6 +335,8 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
                 "--offline",
                 "-e",
                 "normal",
+                "--prefix",
+                "none",
                 "-f",
                 "{p} [{f}]",
                 "-p",
@@ -335,6 +359,8 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
                 "--offline",
                 "-e",
                 "normal",
+                "--prefix",
+                "none",
                 "-f",
                 "{p} [{f}]",
                 "-p",
@@ -351,9 +377,13 @@ fn tier3_native_and_wasm32_have_identical_feature_resolution() {
             String::from_utf8_lossy(&wasm_tree.stderr)
         );
 
+        let allow_cpufeatures = is_x86_host && core_crate == "owo-engine-sim";
         assert_eq!(
-            String::from_utf8_lossy(&native_tree.stdout),
-            String::from_utf8_lossy(&wasm_tree.stdout),
+            normalize_tree(
+                &String::from_utf8_lossy(&native_tree.stdout),
+                allow_cpufeatures
+            ),
+            normalize_tree(&String::from_utf8_lossy(&wasm_tree.stdout), false),
             "{core_crate}: native and wasm32-unknown-unknown must resolve identical crate graph and features"
         );
     }
