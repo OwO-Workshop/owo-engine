@@ -9,7 +9,7 @@ use std::process::Command;
 
 use owo_engine_math::{Angle, Fixed, UnitFixed, WorldCoord};
 
-const GOLDEN_CORPUS_HASH: u64 = 0xc882_5b3c_486a_f86e;
+const GOLDEN_CORPUS_HASH: u64 = 0xefef_eabb_e3f6_2c8e;
 
 include!("common/corpus.rs");
 
@@ -65,6 +65,14 @@ fn native_corpus_matches_golden_hash() {
     assert_eq!(run_scalar_corpus(), GOLDEN_CORPUS_HASH);
 }
 
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn native_and_wasm32_corpus_bit_identical() {
     let native_hash = run_scalar_corpus();
@@ -74,6 +82,7 @@ fn native_and_wasm32_corpus_bit_identical() {
     // `owo-engine-math` directly and exports `corpus_hash() -> u64`.
     let pid = std::process::id();
     let probe_root = scratch_dir(&format!("wasm_probe_{pid}"));
+    let _guard = DirGuard(probe_root.clone());
     let probe_src = probe_root.join("src");
     fs::create_dir_all(&probe_src).expect("create wasm probe dir");
 
@@ -177,6 +186,4 @@ console.log(hash.toString(16).padStart(16, '0'));
         native_hex, wasm_hex,
         "native ({native_hex}) and wasm32 ({wasm_hex}) corpus hashes diverged"
     );
-
-    let _ = fs::remove_dir_all(&probe_root);
 }

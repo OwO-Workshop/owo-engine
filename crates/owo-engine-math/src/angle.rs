@@ -67,12 +67,18 @@ impl Angle {
         Self(truncate_u64_to_u32(raw))
     }
 
-    /// Convert BAM `[0, 2^32)` to [`Fixed`] (`I16F16`) degrees in `[0°, 360°)`.
+    /// Convert BAM `[0, 2^32)` to [`Fixed`] (`I16F16`) degrees in `[0°, 360°)`,
+    /// rounded to the nearest `I16F16` tick (wrapping `360°` back to `0°`).
     #[inline]
     pub const fn to_degrees_fixed(self) -> Fixed {
-        let bits = ((self.0 as u64) * 360) >> 16;
-        // Max value is (u32::MAX * 360) >> 16 = 23_592_959 < i32::MAX.
-        Fixed::from_bits(i32::from_le_bytes(truncate_u64_to_u32(bits).to_le_bytes()))
+        const FULL_TURN_FIXED: u64 = 360 * (Fixed::SCALE as u64);
+        let rounded = (((self.0 as u64) * 360) + (1 << 15)) >> 16;
+        let bits = if rounded >= FULL_TURN_FIXED {
+            0
+        } else {
+            rounded
+        };
+        Fixed::from_bits(truncate_u64_to_u32(bits).cast_signed())
     }
 
     #[inline]
@@ -93,23 +99,13 @@ impl Angle {
     /// Modular integer multiple of this angle (exact mod 1 turn).
     #[inline]
     pub const fn wrapping_mul_int(self, k: i32) -> Self {
-        Self(self.0.wrapping_mul(u32::from_ne_bytes(k.to_ne_bytes())))
-    }
-
-    #[inline]
-    pub const fn saturating_add(self, rhs: Self) -> Self {
-        Self(self.0.saturating_add(rhs.0))
-    }
-
-    #[inline]
-    pub const fn saturating_sub(self, rhs: Self) -> Self {
-        Self(self.0.saturating_sub(rhs.0))
+        Self(self.0.wrapping_mul(k.cast_unsigned()))
     }
 
     /// Shortest signed angular delta `self - other` in BAM ticks (`[-180°, +180°)`).
     #[inline]
     pub const fn signed_diff(self, other: Self) -> i32 {
-        i32::from_ne_bytes(self.0.wrapping_sub(other.0).to_ne_bytes())
+        self.0.wrapping_sub(other.0).cast_signed()
     }
 
     /// Shortest unsigned angular distance between `self` and `other` (`[0°, 180°]`).

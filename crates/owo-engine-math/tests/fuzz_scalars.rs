@@ -18,7 +18,6 @@ impl SplitMix64 {
 
     fn pick_i32_adversarial(&mut self) -> i32 {
         let r = self.next_u64();
-        // 50% extreme boundary values, 50% uniform full-range i32.
         match r & 0xF {
             0 => i32::MIN,
             1 => i32::MIN + 1,
@@ -93,19 +92,20 @@ fn fuzz_one_million_extreme_operands_zero_panics() {
             .wrapping_mul(fa)
             .wrapping_neg()
             .clamp(fb, fc);
-        let _ = fa.checked_add(fb);
-        let _ = fa.checked_sub(fb);
-        let _ = fa.checked_mul(fb);
-        let _ = fa.checked_div(fb);
-        let _ = fa.checked_neg();
-        let _ = Fixed::from_ratio(fa_bits, fb_bits);
-        let _ = Fixed::saturating_from_ratio(fa_bits, fb_bits);
-        let _ = Fixed::saturating_from_int(fa_bits);
-        let _ = fa.to_int_floor();
-        let _ = fa.to_int_trunc();
-        let _ = fa.to_int_round();
-        let _ = fa.fract();
-        let _ = fa.lerp(fb, UnitFixed::from_bits(fc_bits));
+        let f_aux = fa.checked_add(fb).map_or(0, Fixed::to_bits)
+            ^ fa.checked_sub(fb).map_or(0, Fixed::to_bits)
+            ^ fa.checked_mul(fb).map_or(0, Fixed::to_bits)
+            ^ fa.checked_div(fb).map_or(0, Fixed::to_bits)
+            ^ fa.checked_neg().map_or(0, Fixed::to_bits)
+            ^ Fixed::from_ratio(fa_bits, fb_bits).map_or(0, Fixed::to_bits)
+            ^ Fixed::saturating_from_ratio(fa_bits, fb_bits).to_bits()
+            ^ Fixed::saturating_from_int(fa_bits).to_bits()
+            ^ fa.to_int_floor()
+            ^ fa.to_int_trunc()
+            ^ fa.to_int_round()
+            ^ fa.fract().to_bits()
+            ^ fa.signum().to_bits()
+            ^ fa.lerp(fb, UnitFixed::from_bits(fc_bits)).to_bits();
 
         // WorldCoord (I48F16, add/sub/rebase only)
         let wa_bits = rng.pick_i64_adversarial();
@@ -123,14 +123,16 @@ fn fuzz_one_million_extreme_operands_zero_panics() {
             .wrapping_sub(wa)
             .wrapping_neg()
             .clamp(wa, wb);
-        let _ = wa.checked_add(wb);
-        let _ = wa.checked_sub(wb);
-        let _ = wa.checked_neg();
-        let _ = wa.rebase_to_fixed(wb);
-        let _ = wa.checked_rebase_to_fixed(wb);
-        let _ = wa.to_fixed_saturating();
-        let _ = wa.checked_to_fixed();
-        let _ = WorldCoord::saturating_from_int(wa_bits);
+        let w_aux = wa.checked_add(wb).map_or(0, WorldCoord::to_bits)
+            ^ wa.checked_sub(wb).map_or(0, WorldCoord::to_bits)
+            ^ wa.checked_neg().map_or(0, WorldCoord::to_bits)
+            ^ wa.to_int_floor()
+            ^ wa.to_int_trunc()
+            ^ WorldCoord::saturating_from_int(wa_bits).to_bits()
+            ^ i64::from(wa.rebase_to_fixed(wb).to_bits())
+            ^ i64::from(wa.checked_rebase_to_fixed(wb).map_or(0, Fixed::to_bits))
+            ^ i64::from(wa.to_fixed_saturating().to_bits())
+            ^ i64::from(wa.checked_to_fixed().map_or(0, Fixed::to_bits));
 
         // UnitFixed (I2F30)
         let ua = UnitFixed::from_bits(fa_bits);
@@ -149,42 +151,39 @@ fn fuzz_one_million_extreme_operands_zero_panics() {
             .wrapping_neg()
             .clamp(ub, uc)
             .clamp_unit();
-        debug_assert!(u_res >= UnitFixed::NEG_ONE && u_res <= UnitFixed::ONE);
-        let _ = ua.checked_add(ub);
-        let _ = ua.checked_sub(ub);
-        let _ = ua.checked_mul(ub);
-        let _ = ua.checked_div(ub);
-        let _ = ua.checked_neg();
-        let _ = UnitFixed::from_ratio(fa_bits, fb_bits);
-        let _ = UnitFixed::saturating_from_ratio(fa_bits, fb_bits);
-        let _ = ua.saturating_mul_fixed(fb);
-        let _ = ua.to_fixed();
-        let _ = UnitFixed::from_fixed_saturating(fa);
+        assert!(u_res >= UnitFixed::NEG_ONE && u_res <= UnitFixed::ONE);
+        let u_aux = ua.checked_add(ub).map_or(0, UnitFixed::to_bits)
+            ^ ua.checked_sub(ub).map_or(0, UnitFixed::to_bits)
+            ^ ua.checked_mul(ub).map_or(0, UnitFixed::to_bits)
+            ^ ua.checked_div(ub).map_or(0, UnitFixed::to_bits)
+            ^ ua.checked_neg().map_or(0, UnitFixed::to_bits)
+            ^ UnitFixed::from_ratio(fa_bits, fb_bits).map_or(0, UnitFixed::to_bits)
+            ^ UnitFixed::saturating_from_ratio(fa_bits, fb_bits).to_bits()
+            ^ ua.saturating_mul_fixed(fb).to_bits()
+            ^ ua.to_fixed().to_bits()
+            ^ UnitFixed::from_fixed_saturating(fa).to_bits();
 
         // Angle (u32 BAM)
         let aa = Angle::from_bits(rng.pick_u32_adversarial());
         let ab = Angle::from_bits(rng.pick_u32_adversarial());
-        debug_assert!(aa.octant() < 8);
-        debug_assert!(aa.quadrant() < 4);
+        assert!(aa.octant() < 8);
+        assert!(aa.quadrant() < 4);
         let a_res = (aa + ab - aa)
             .wrapping_neg()
             .wrapping_mul_int(fa_bits)
-            .saturating_add(ab)
-            .saturating_sub(aa)
             .lerp_shortest(ab, ua);
-        let _ = aa.signed_diff(ab);
-        let _ = aa.abs_diff(ab);
-        let _ = Angle::from_degrees_int(fa_bits);
-        let _ = Angle::from_degrees_fixed(fa);
-        let _ = aa.to_degrees_fixed();
+        let a_aux = aa.signed_diff(ab).cast_unsigned()
+            ^ aa.abs_diff(ab)
+            ^ Angle::from_degrees_int(fa_bits).to_bits()
+            ^ Angle::from_degrees_fixed(fa).to_bits()
+            ^ aa.to_degrees_fixed().to_bits().cast_unsigned();
 
         sink = sink
-            .wrapping_add(f_res.to_bits() as u64)
-            .wrapping_add(w_res.to_bits() as u64)
-            .wrapping_add(u_res.to_bits() as u64)
-            .wrapping_add(u64::from(a_res.to_bits()));
+            .wrapping_add((f_res.to_bits() ^ f_aux) as u64)
+            .wrapping_add((w_res.to_bits() ^ w_aux) as u64)
+            .wrapping_add((u_res.to_bits() ^ u_aux) as u64)
+            .wrapping_add(u64::from(a_res.to_bits() ^ a_aux));
     }
 
-    // Prevent dead-code elimination of the entire fuzz loop.
-    assert_ne!(sink, 0);
+    assert_ne!(core::hint::black_box(sink), 0);
 }

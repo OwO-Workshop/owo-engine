@@ -1,7 +1,5 @@
 //! `I48F16` large-world coordinate scalar (`WorldCoord`) — add/sub and rebasing only.
 
-use core::ops::{Add, AddAssign, Neg, Sub, SubAssign};
-
 use crate::{Fixed, saturate_i64_to_i32, truncate_i64_to_i32};
 
 /// Signed `I48F16` world-space coordinate backed by `i64`.
@@ -24,9 +22,16 @@ use crate::{Fixed, saturate_i64_to_i32, truncate_i64_to_i32};
 /// let b = WorldCoord::from_int(2);
 /// let _ = a / b;
 /// ```
+///
+/// ```compile_fail
+/// use owo_engine_math::WorldCoord;
+/// let _ = WorldCoord::from(1_i128);
+/// ```
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorldCoord(i64);
+
+impl_signed_additive_ops!(WorldCoord, i64);
 
 impl WorldCoord {
     /// Number of fractional bits.
@@ -51,16 +56,6 @@ impl WorldCoord {
     pub const MIN: Self = Self(i64::MIN);
     /// Maximum representable coordinate (`2^47 - 2^-16`).
     pub const MAX: Self = Self(i64::MAX);
-
-    #[inline]
-    pub const fn from_bits(bits: i64) -> Self {
-        Self(bits)
-    }
-
-    #[inline]
-    pub const fn to_bits(self) -> i64 {
-        self.0
-    }
 
     /// Lossless conversion from `i32`.
     #[inline]
@@ -96,65 +91,6 @@ impl WorldCoord {
     #[inline]
     pub const fn to_int_trunc(self) -> i64 {
         self.0 / Self::SCALE
-    }
-
-    #[inline]
-    pub const fn saturating_add(self, rhs: Self) -> Self {
-        Self(self.0.saturating_add(rhs.0))
-    }
-
-    #[inline]
-    pub const fn saturating_sub(self, rhs: Self) -> Self {
-        Self(self.0.saturating_sub(rhs.0))
-    }
-
-    #[inline]
-    pub const fn saturating_neg(self) -> Self {
-        Self(self.0.saturating_neg())
-    }
-
-    #[inline]
-    pub const fn saturating_abs(self) -> Self {
-        Self(self.0.saturating_abs())
-    }
-
-    #[inline]
-    pub const fn wrapping_add(self, rhs: Self) -> Self {
-        Self(self.0.wrapping_add(rhs.0))
-    }
-
-    #[inline]
-    pub const fn wrapping_sub(self, rhs: Self) -> Self {
-        Self(self.0.wrapping_sub(rhs.0))
-    }
-
-    #[inline]
-    pub const fn wrapping_neg(self) -> Self {
-        Self(self.0.wrapping_neg())
-    }
-
-    #[inline]
-    pub const fn checked_add(self, rhs: Self) -> Option<Self> {
-        match self.0.checked_add(rhs.0) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
-        match self.0.checked_sub(rhs.0) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn checked_neg(self) -> Option<Self> {
-        match self.0.checked_neg() {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
     }
 
     /// Offset this world coordinate by a local [`Fixed`] displacement (saturating).
@@ -204,33 +140,6 @@ impl WorldCoord {
             Some(Fixed::from_bits(truncate_i64_to_i32(self.0)))
         }
     }
-
-    #[inline]
-    pub const fn min(self, other: Self) -> Self {
-        if self.0 <= other.0 { self } else { other }
-    }
-
-    #[inline]
-    pub const fn max(self, other: Self) -> Self {
-        if self.0 >= other.0 { self } else { other }
-    }
-
-    /// Total clamp that normalizes inverted `(min, max)` bounds instead of panicking.
-    #[inline]
-    pub const fn clamp(self, min: Self, max: Self) -> Self {
-        let (lo, hi) = if min.0 <= max.0 {
-            (min, max)
-        } else {
-            (max, min)
-        };
-        if self.0 < lo.0 {
-            lo
-        } else if self.0 > hi.0 {
-            hi
-        } else {
-            self
-        }
-    }
 }
 
 impl From<Fixed> for WorldCoord {
@@ -244,43 +153,5 @@ impl From<i32> for WorldCoord {
     #[inline]
     fn from(v: i32) -> Self {
         Self::from_int(v)
-    }
-}
-
-impl Add for WorldCoord {
-    type Output = Self;
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        self.saturating_add(rhs)
-    }
-}
-
-impl AddAssign for WorldCoord {
-    #[inline]
-    fn add_assign(&mut self, rhs: Self) {
-        *self = self.saturating_add(rhs);
-    }
-}
-
-impl Sub for WorldCoord {
-    type Output = Self;
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        self.saturating_sub(rhs)
-    }
-}
-
-impl SubAssign for WorldCoord {
-    #[inline]
-    fn sub_assign(&mut self, rhs: Self) {
-        *self = self.saturating_sub(rhs);
-    }
-}
-
-impl Neg for WorldCoord {
-    type Output = Self;
-    #[inline]
-    fn neg(self) -> Self {
-        self.saturating_neg()
     }
 }

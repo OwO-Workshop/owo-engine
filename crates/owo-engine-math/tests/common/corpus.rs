@@ -44,6 +44,7 @@ fn run_scalar_corpus() -> u64 {
             h = fnv_mix_u64(h, a.wrapping_sub(b).to_bits() as u64);
             h = fnv_mix_u64(h, a.wrapping_mul(b).to_bits() as u64);
             h = fnv_mix_u64(h, a.saturating_mul_add(b, Fixed::HALF).to_bits() as u64);
+            h = fnv_mix_u64(h, a.lerp(b, UnitFixed::HALF).to_bits() as u64);
             h = fnv_mix_u64(
                 h,
                 Fixed::saturating_from_ratio(a_bits, b_bits).to_bits() as u64,
@@ -66,6 +67,7 @@ fn run_scalar_corpus() -> u64 {
         h = fnv_mix_u64(h, a.saturating_neg().to_bits() as u64);
         h = fnv_mix_u64(h, a.saturating_abs().to_bits() as u64);
         h = fnv_mix_u64(h, a.to_int_floor() as u64);
+        h = fnv_mix_u64(h, a.to_int_trunc() as u64);
         h = fnv_mix_u64(h, a.to_fixed_saturating().to_bits() as u64);
         for &b_bits in &w_vals {
             let b = WorldCoord::from_bits(b_bits);

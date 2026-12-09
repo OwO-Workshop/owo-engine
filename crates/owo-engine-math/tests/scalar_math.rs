@@ -117,6 +117,28 @@ fn fixed_saturating_wrapping_checked_ops() {
         Fixed::from_int(20).clamp(Fixed::from_int(10), Fixed::from_int(0)),
         Fixed::from_int(10)
     );
+
+    // Int scaling, fract, signum, lerp
+    assert_eq!(Fixed::from_int(100).saturating_mul_int(1000), Fixed::MAX);
+    assert_eq!(
+        Fixed::from_int(10).saturating_div_int(2),
+        Fixed::from_int(5)
+    );
+    assert_eq!(Fixed::ONE.saturating_div_int(0), Fixed::MAX);
+    assert_eq!(Fixed::NEG_ONE.saturating_div_int(0), Fixed::MIN);
+    assert_eq!(Fixed::ZERO.saturating_div_int(0), Fixed::ZERO);
+    assert_eq!(Fixed::from_bits(-(1 << 15)).fract(), Fixed::HALF);
+    assert_eq!(Fixed::ONE.signum(), Fixed::ONE);
+    assert_eq!(Fixed::NEG_ONE.signum(), Fixed::NEG_ONE);
+    assert_eq!(Fixed::ZERO.signum(), Fixed::ZERO);
+    assert_eq!(
+        Fixed::from_int(10).lerp(Fixed::from_int(20), UnitFixed::HALF),
+        Fixed::from_int(15)
+    );
+    assert_eq!(
+        Fixed::MIN.lerp(Fixed::MAX, UnitFixed::HALF),
+        Fixed::from_bits(-1)
+    );
 }
 
 #[test]
@@ -157,10 +179,14 @@ fn world_coord_add_sub_and_rebasing() {
     let back = moved.saturating_sub_fixed(Fixed::HALF);
     assert_eq!(back, big);
 
-    // Saturating from_int
+    // Saturating from_int & trunc/floor
     assert_eq!(WorldCoord::saturating_from_int(i64::MAX), WorldCoord::MAX);
     assert_eq!(WorldCoord::saturating_from_int(i64::MIN), WorldCoord::MIN);
     assert_eq!(WorldCoord::saturating_from_int(42).to_int_floor(), 42);
+    let neg_half = WorldCoord::from_bits(-(1 << 15));
+    assert_eq!(neg_half.to_int_floor(), -1);
+    assert_eq!(neg_half.to_int_trunc(), 0);
+    assert_eq!(WorldCoord::MIN.to_int_trunc(), -(1i64 << 47));
 }
 
 #[test]
@@ -215,10 +241,16 @@ fn unit_fixed_i2f30_arithmetic_and_conversions() {
     );
     assert_eq!(UnitFixed::MIN.saturating_mul_fixed(Fixed::MIN), Fixed::MAX);
 
-    // clamp_unit
+    // clamp_unit & ratio constructors
     assert_eq!(UnitFixed::MAX.clamp_unit(), UnitFixed::ONE);
     assert_eq!(UnitFixed::MIN.clamp_unit(), UnitFixed::NEG_ONE);
     assert_eq!(UnitFixed::HALF.clamp_unit(), UnitFixed::HALF);
+    assert_eq!(UnitFixed::from_ratio(1, 2), Some(UnitFixed::HALF));
+    assert_eq!(UnitFixed::from_ratio(1, 0), None);
+    assert_eq!(UnitFixed::from_ratio(5, 1), None);
+    assert_eq!(UnitFixed::saturating_from_ratio(1, 0), UnitFixed::MAX);
+    assert_eq!(UnitFixed::saturating_from_ratio(-1, 0), UnitFixed::MIN);
+    assert_eq!(UnitFixed::saturating_from_ratio(0, 0), UnitFixed::ZERO);
 }
 
 #[test]
@@ -288,10 +320,15 @@ fn angle_bam_wrapping_octants_and_degrees() {
     // Midpoint between 350° and 10° is 0° (within 1 BAM tick)
     assert!(mid.abs_diff(Angle::ZERO) <= 2);
 
-    // Explicit saturating ops
+    // Modular integer scaling & exact 0..360 degree round-trips
+    assert_eq!(Angle::QUARTER_TURN.wrapping_mul_int(4), Angle::ZERO);
     assert_eq!(
-        Angle::from_bits(u32::MAX).saturating_add(Angle::from_bits(1)),
-        Angle::from_bits(u32::MAX)
+        Angle::QUARTER_TURN.wrapping_mul_int(-1),
+        Angle::THREE_QUARTER_TURN
     );
-    assert_eq!(Angle::ZERO.saturating_sub(Angle::from_bits(1)), Angle::ZERO);
+    for deg in 0..360_i16 {
+        let bam = Angle::from_degrees_int(i32::from(deg));
+        assert_eq!(bam.to_degrees_fixed(), Fixed::from_int(deg));
+    }
+    assert_eq!(Angle::from_bits(u32::MAX).to_degrees_fixed(), Fixed::ZERO);
 }
