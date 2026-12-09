@@ -112,6 +112,8 @@ fn subprocess_argv_rejects_shell_metacharacters_traversal_control_and_secrets() 
         "../etc/passwd",
         "scenes/../../secret.ron",
         "--manifest-path=../Cargo.toml",
+        "-o../out.wasm",
+        "-P../evil.py",
         "bad\0nul",
         "bad\nnewline",
         "bad\rcr",
@@ -125,11 +127,17 @@ fn subprocess_argv_rejects_shell_metacharacters_traversal_control_and_secrets() 
         );
     }
 
-    let synthetic_secret = format!("{}0123456789abcdef", concat!("gh", "p_"));
-    assert!(matches!(
-        validate_argv(&[synthetic_secret]),
-        Err(DaemonError::SecretRejected(_))
-    ));
+    // Secrets containing newlines or metacharacters must hit SecretRejected first and never echo.
+    let synthetic_secret = format!("{}0123456789abcdef;id", concat!("gh", "p_"));
+    let secret_err =
+        validate_argv(std::slice::from_ref(&synthetic_secret)).expect_err("must reject secret");
+    assert!(matches!(secret_err, DaemonError::SecretRejected(_)));
+    assert!(!secret_err.to_string().contains(&synthetic_secret));
+
+    let synthetic_pem = format!("{}\nBODY", concat!("-----BEGIN ", "PRIVATE KEY-----"));
+    let pem_err = validate_argv(std::slice::from_ref(&synthetic_pem)).expect_err("must reject PEM");
+    assert!(matches!(pem_err, DaemonError::SecretRejected(_)));
+    assert!(!pem_err.to_string().contains("BODY"));
 
     let too_many: Vec<String> = (0..=MAX_SUBPROCESS_ARGS)
         .map(|i| format!("arg{i}"))
@@ -333,6 +341,31 @@ fn job_pool_enforces_concurrency_queue_caps_and_bounded_history() {
     for ev in pool.recent_events() {
         assert!(ev.to_validated_json().is_ok());
     }
+
+    // A panicking closure must mark the job Failed without losing a worker slot.
+    let panic_id = pool
+        .submit(JobKind::Soak, "panic-isolation", |_ctx| {
+            panic!("simulated worker panic");
+        })
+        .expect("submit panicking job");
+    let panic_rec = pool
+        .wait_for_job(&panic_id, Duration::from_secs(2))
+        .expect("wait panicking job");
+    assert_eq!(panic_rec.status, JobStatus::Failed);
+    assert_eq!(pool.stats().active, 0);
+
+    let after_id = pool
+        .submit(JobKind::Soak, "after-panic", |_ctx| {
+            Ok(JobOutcome {
+                exit_code: Some(0),
+                summary: "recovered".into(),
+            })
+        })
+        .expect("submit follow-up job");
+    let after_rec = pool
+        .wait_for_job(&after_id, Duration::from_secs(2))
+        .expect("wait follow-up job");
+    assert_eq!(after_rec.status, JobStatus::Succeeded);
 }
 
 #[test]

@@ -192,3 +192,29 @@ pub fn resolve_direct_socket_path(
 pub fn default_config_path(home: Option<&Path>) -> Result<PathBuf, DaemonError> {
     resolve_tilde_path("~/.config/owo/engine.toml", home)
 }
+
+/// Validates and canonicalizes a non-symlink workspace root directory.
+pub(crate) fn validate_workspace_root(workspace_root: &Path) -> Result<PathBuf, DaemonError> {
+    reject_traversal_or_control(workspace_root)?;
+    let meta = fs::symlink_metadata(workspace_root).map_err(|err| {
+        DaemonError::io(
+            format!("lstat workspace_root {}", workspace_root.display()),
+            err,
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(DaemonError::SymlinkRefused(workspace_root.to_path_buf()));
+    }
+    if !meta.is_dir() {
+        return Err(DaemonError::InvalidPath {
+            path: workspace_root.display().to_string(),
+            reason: "workspace_root is not a directory".into(),
+        });
+    }
+    fs::canonicalize(workspace_root).map_err(|err| {
+        DaemonError::io(
+            format!("canonicalize workspace_root {}", workspace_root.display()),
+            err,
+        )
+    })
+}

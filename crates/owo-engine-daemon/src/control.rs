@@ -135,12 +135,6 @@ impl DaemonServer {
         Arc::clone(&self.state.shutdown)
     }
 
-    /// Returns a handle to the daemon's bounded background [`JobPool`].
-    #[must_use]
-    pub fn job_pool(&self) -> Arc<JobPool> {
-        Arc::clone(&self.state.job_pool)
-    }
-
     /// Runs the standalone `control.sock` accept loop (and optional `owod.sock` bridge thread)
     /// until `shutdown` is signalled via `shutdown_handle()` or `update.drain`.
     pub fn run(&self) -> Result<(), DaemonError> {

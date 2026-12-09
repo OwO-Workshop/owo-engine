@@ -17,17 +17,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::DaemonError;
-use crate::limits::{MAX_EVENT_PAYLOAD_BYTES, contains_secret_pattern, validate_event_payload};
-use crate::paths::{reject_traversal_or_control, validate_contained_path};
+use crate::limits::{
+    MAX_EVENT_PAYLOAD_BYTES, contains_secret_pattern, duration_to_ms, lock_unpoisoned,
+    sanitize_text, validate_event_payload,
+};
+use crate::paths::{validate_contained_path, validate_workspace_root};
 
 /// Canonical `owo-ctl/v1` event topic for debounced workspace/editor broadcasts.
 pub const EDITOR_EVENT_TOPIC: &str = "engine.editor.event";
 
 /// Minimum debounce window (`10 ms`).
 pub const MIN_DEBOUNCE_MS: u64 = 10;
-
-/// Default debounce window (`100 ms`).
-pub const DEFAULT_DEBOUNCE_MS: u64 = 100;
 
 /// Maximum debounce window (`5_000 ms`).
 pub const MAX_DEBOUNCE_MS: u64 = 5_000;
@@ -67,6 +67,7 @@ pub struct CoalescedBatch {
     pub flush_at_ms: u64,
     pub events: BTreeMap<String, WatchEventKind>,
     pub coalesced_raw_count: u64,
+    pub overflow_omitted: u64,
 }
 
 /// Pure, wall-clock-free deterministic event coalescer for workspace file bursts.
@@ -79,6 +80,7 @@ pub struct DebounceCoalescer {
     pending: BTreeMap<String, WatchEventKind>,
     last_event_ms: Option<u64>,
     raw_count: u64,
+    overflow_omitted: u64,
 }
 
 impl DebounceCoalescer {
@@ -97,13 +99,8 @@ impl DebounceCoalescer {
             pending: BTreeMap::new(),
             last_event_ms: None,
             raw_count: 0,
+            overflow_omitted: 0,
         })
-    }
-
-    /// Configured debounce window in milliseconds.
-    #[must_use]
-    pub const fn debounce_ms(&self) -> u64 {
-        self.debounce_ms
     }
 
     /// Number of distinct paths waiting in the current debounce window.
@@ -112,8 +109,8 @@ impl DebounceCoalescer {
         self.pending.len()
     }
 
-    /// Records a raw event into the pending window, coalescing per path while preserving
-    /// the final state of every path.
+    /// Records a raw event into the pending window, coalescing per path with latest-wins
+    /// semantics (strictly associative across window boundaries).
     pub fn push(&mut self, event: RawWatchEvent) {
         self.raw_count = self.raw_count.saturating_add(1);
         self.last_event_ms = Some(match self.last_event_ms {
@@ -122,9 +119,11 @@ impl DebounceCoalescer {
         });
 
         if let Some(existing) = self.pending.get_mut(&event.rel_path) {
-            *existing = merge_kind(*existing, event.kind);
+            *existing = event.kind;
         } else if self.pending.len() < MAX_PENDING_COALESCED_PATHS {
             self.pending.insert(event.rel_path, event.kind);
+        } else {
+            self.overflow_omitted = self.overflow_omitted.saturating_add(1);
         }
     }
 
@@ -144,20 +143,17 @@ impl DebounceCoalescer {
         }
         let events = std::mem::take(&mut self.pending);
         let coalesced_raw_count = self.raw_count;
+        let overflow_omitted = self.overflow_omitted;
         self.raw_count = 0;
+        self.overflow_omitted = 0;
         self.last_event_ms = None;
         Some(CoalescedBatch {
             flush_at_ms: now_ms,
             events,
             coalesced_raw_count,
+            overflow_omitted,
         })
     }
-}
-
-fn merge_kind(_prev: WatchEventKind, next: WatchEventKind) -> WatchEventKind {
-    // Latest-wins is strictly associative across debounce window boundaries so
-    // coalescing never alters final file state regardless of window partitioning.
-    next
 }
 
 /// Bounded `<= 4 KiB` workspace reload and [`EditorEvent`] broadcast payload.
@@ -199,13 +195,7 @@ pub fn build_bounded_broadcast(
     mut editor_events: Vec<EditorEvent>,
     reload_error: Option<String>,
 ) -> Result<EditorBroadcastEvent, DaemonError> {
-    let safe_error = reload_error.map(|msg| {
-        if contains_secret_pattern(&msg) {
-            "[redacted: RULE-036 secret pattern]".to_owned()
-        } else {
-            truncate_utf8(&msg, MAX_RELOAD_ERROR_BYTES)
-        }
-    });
+    let safe_error = reload_error.map(|msg| sanitize_text(&msg, MAX_RELOAD_ERROR_BYTES));
 
     // Drop any editor_events containing secret patterns before packing.
     editor_events
@@ -261,6 +251,7 @@ pub struct WorkspaceWatcherConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceWatcherStats {
     pub raw_events_seen: u64,
+    pub dropped_overflow_events: u64,
     pub batches_emitted: u64,
     pub reloads_succeeded: u64,
     pub reloads_failed: u64,
@@ -277,7 +268,6 @@ struct WatcherShared {
 /// Live `notify`-backed workspace watcher with debounced atomic [`EditorBus`] reload
 /// and `<= 4 KiB` [`EditorBroadcastEvent`] distribution.
 pub struct WorkspaceWatcher {
-    canonical_root: PathBuf,
     shutdown: Arc<AtomicBool>,
     shared: Arc<Mutex<WatcherShared>>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
@@ -291,43 +281,27 @@ impl WorkspaceWatcher {
         config: WorkspaceWatcherConfig,
         editor_bus: Arc<Mutex<EditorBus>>,
     ) -> Result<Self, DaemonError> {
-        reject_traversal_or_control(&config.workspace_root)?;
-        let root_meta = fs::symlink_metadata(&config.workspace_root).map_err(|err| {
-            DaemonError::io(
-                format!("lstat workspace_root {}", config.workspace_root.display()),
-                err,
-            )
-        })?;
-        if root_meta.file_type().is_symlink() {
-            return Err(DaemonError::SymlinkRefused(config.workspace_root));
-        }
-        if !root_meta.is_dir() {
-            return Err(DaemonError::InvalidPath {
-                path: config.workspace_root.display().to_string(),
-                reason: "workspace_root is not a directory".into(),
-            });
-        }
+        let canonical_root = validate_workspace_root(&config.workspace_root)?;
 
-        let canonical_root = fs::canonicalize(&config.workspace_root).map_err(|err| {
-            DaemonError::io(
-                format!(
-                    "canonicalize workspace_root {}",
-                    config.workspace_root.display()
-                ),
-                err,
-            )
-        })?;
-
+        // Derive normalized relative path from the validated canonical path so inputs like
+        // `./scene.ron` or `scenes//level.ron` match OS event paths cleanly.
         let watched_scene_rel = match config.watched_scene_rel {
             Some(rel) => {
-                let _ = validate_contained_path(&canonical_root, &rel)?;
-                Some(normalize_rel_string(&rel)?)
+                let resolved = validate_contained_path(&canonical_root, &rel)?;
+                let norm = resolved.strip_prefix(&canonical_root).map_err(|_| {
+                    DaemonError::InvalidPath {
+                        path: rel.display().to_string(),
+                        reason: "watched scene path escapes workspace_root".into(),
+                    }
+                })?;
+                Some(normalize_rel_string(norm)?)
             }
             None => None,
         };
 
         let coalescer = DebounceCoalescer::new(config.debounce_ms)?;
         let shutdown = Arc::new(AtomicBool::new(false));
+        let raw_overflow = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(WatcherShared {
             stats: WorkspaceWatcherStats::default(),
             recent_events: VecDeque::new(),
@@ -335,8 +309,14 @@ impl WorkspaceWatcher {
         }));
 
         let (raw_tx, raw_rx) = mpsc::sync_channel::<notify::Result<Event>>(1_024);
+        let cb_overflow = Arc::clone(&raw_overflow);
+        let cb_shared = Arc::clone(&shared);
         let mut watcher = notify::recommended_watcher(move |res| {
-            let _ = raw_tx.try_send(res);
+            if raw_tx.try_send(res).is_err() {
+                cb_overflow.store(true, Ordering::SeqCst);
+                let mut s = lock_unpoisoned(&cb_shared);
+                s.stats.dropped_overflow_events = s.stats.dropped_overflow_events.saturating_add(1);
+            }
         })
         .map_err(|err| DaemonError::WatcherError(format!("create notify watcher: {err}")))?;
 
@@ -346,7 +326,7 @@ impl WorkspaceWatcher {
                 DaemonError::WatcherError(format!("watch `{}`: {err}", canonical_root.display()))
             })?;
 
-        let worker_root = canonical_root.clone();
+        let worker_root = canonical_root;
         let worker_raw_root = config.workspace_root;
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_shared = Arc::clone(&shared);
@@ -361,24 +341,18 @@ impl WorkspaceWatcher {
                     &raw_rx,
                     &editor_bus,
                     &worker_shared,
+                    &raw_overflow,
                     &worker_shutdown,
                 );
             })
             .map_err(|err| DaemonError::io("spawn workspace watcher thread", err))?;
 
         Ok(Self {
-            canonical_root,
             shutdown,
             shared,
             _watcher: Mutex::new(Some(watcher)),
             worker: Mutex::new(Some(worker)),
         })
-    }
-
-    /// Canonicalized workspace root being watched.
-    #[must_use]
-    pub fn canonical_root(&self) -> &Path {
-        &self.canonical_root
     }
 
     /// Subscribes to `<= 4 KiB` [`EditorBroadcastEvent`] notifications on a bounded channel.
@@ -431,6 +405,7 @@ fn watcher_loop(
     raw_rx: &mpsc::Receiver<notify::Result<Event>>,
     editor_bus: &Arc<Mutex<EditorBus>>,
     shared: &Arc<Mutex<WatcherShared>>,
+    raw_overflow: &Arc<AtomicBool>,
     shutdown: &Arc<AtomicBool>,
 ) {
     let origin = Instant::now();
@@ -440,7 +415,7 @@ fn watcher_loop(
         match raw_rx.recv_timeout(poll_interval) {
             Ok(Ok(event)) => {
                 if let Some(kind) = map_notify_kind(&event.kind) {
-                    let now_ms = elapsed_ms(&origin);
+                    let now_ms = duration_to_ms(origin.elapsed());
                     for path in event.paths {
                         ingest_os_path(
                             canonical_root,
@@ -454,14 +429,24 @@ fn watcher_loop(
                     }
                 }
             }
-            Ok(Err(_)) => {
-                // Backend error; stay resilient and continue watching.
-            }
+            Ok(Err(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        let now_ms = elapsed_ms(&origin);
+        // If the raw notify channel overflowed under extreme churn, mark the watched scene dirty
+        // so its final state is never missed.
+        if raw_overflow.swap(false, Ordering::SeqCst)
+            && let Some(scene_rel) = watched_scene_rel
+        {
+            coalescer.push(RawWatchEvent {
+                timestamp_ms: duration_to_ms(origin.elapsed()),
+                rel_path: scene_rel.to_owned(),
+                kind: WatchEventKind::Modified,
+            });
+        }
+
+        let now_ms = duration_to_ms(origin.elapsed());
         if let Some(batch) = coalescer.poll_ready(now_ms) {
             process_coalesced_batch(canonical_root, watched_scene_rel, batch, editor_bus, shared);
         }
@@ -552,13 +537,16 @@ fn process_coalesced_batch(
     }
 
     let revision = lock_unpoisoned(editor_bus).revision();
-    if let Ok(broadcast) = build_bounded_broadcast(
+    if let Ok(mut broadcast) = build_bounded_broadcast(
         revision,
         batch.coalesced_raw_count,
         &batch.events,
         editor_events,
         reload_error,
     ) {
+        broadcast.omitted_paths = broadcast
+            .omitted_paths
+            .saturating_add(batch.overflow_omitted);
         let mut s = lock_unpoisoned(shared);
         s.stats.batches_emitted = s.stats.batches_emitted.saturating_add(1);
         if reload_succeeded {
@@ -661,29 +649,4 @@ fn normalize_rel_string(rel: &Path) -> Result<String, DaemonError> {
             path: rel.display().to_string(),
             reason: "relative path is not valid UTF-8".into(),
         })
-}
-
-fn elapsed_ms(origin: &Instant) -> u64 {
-    let d = origin.elapsed();
-    d.as_secs()
-        .saturating_mul(1_000)
-        .saturating_add(u64::from(d.subsec_millis()))
-}
-
-fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_owned()
-}
-
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    }
 }

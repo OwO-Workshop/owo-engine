@@ -4,9 +4,11 @@
 //! - Hard caps on worker concurrency (`1..=16`), queued depth (`1..=256`), and completed history
 //! - Fail-closed rejection (`DaemonError::JobQueueFull`) when the queue is saturated
 //! - Cooperative and hard cancellation with zero orphaned subprocesses
+//! - Panic isolation so a panicking job closure marks itself `Failed` without losing a worker slot
 //! - `<= 4 KiB` `engine.job.state` event broadcasts validated against `RULE-036` secrets.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -16,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::DaemonError;
-use crate::limits::{contains_secret_pattern, validate_event_payload};
+use crate::limits::{
+    contains_secret_pattern, duration_to_ms, lock_unpoisoned, sanitize_text, truncate_utf8,
+    validate_event_payload,
+};
 use crate::subprocess::{SubprocessSpec, run_subprocess};
 
 /// Default worker concurrency for [`JobPool`].
@@ -275,11 +280,24 @@ impl JobPool {
         let mut workers = Vec::with_capacity(config.max_workers);
         for idx in 0..config.max_workers {
             let worker_inner = Arc::clone(&inner);
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("owo-engined-job-{idx}"))
                 .spawn(move || worker_loop(&worker_inner))
-                .map_err(|err| DaemonError::io("spawn job pool worker", err))?;
-            workers.push(handle);
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    // Cleanly shut down and join any workers already spawned.
+                    {
+                        let mut guard = lock_unpoisoned(&inner.state);
+                        guard.shutdown = true;
+                        inner.work_cv.notify_all();
+                    }
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    return Err(DaemonError::io("spawn job pool worker", err));
+                }
+            }
         }
 
         Ok(Self {
@@ -416,16 +434,10 @@ impl JobPool {
             if let Some(pos) = guard.queue.iter().position(|j| j.job_id == job_id) {
                 let _ = guard.queue.remove(pos);
             }
-            let kind = guard
-                .records
-                .get(job_id)
-                .map(|r| r.kind)
-                .unwrap_or(JobKind::Build);
             record_terminal(
                 &mut guard,
                 self.inner.config.max_history,
                 job_id,
-                kind,
                 JobStatus::Cancelled,
                 None,
                 None,
@@ -438,23 +450,13 @@ impl JobPool {
         Ok(JobStatus::Running)
     }
 
-    /// Returns a snapshot of `job_id`'s current record, if retained.
+    /// Returns a snapshot of `job_id`'s current record, if still retained in bounded history.
     #[must_use]
     pub fn get(&self, job_id: &str) -> Option<JobRecord> {
         lock_unpoisoned(&self.inner.state)
             .records
             .get(job_id)
             .cloned()
-    }
-
-    /// Lists all currently retained job records in deterministic `job_id` order.
-    #[must_use]
-    pub fn list(&self) -> Vec<JobRecord> {
-        lock_unpoisoned(&self.inner.state)
-            .records
-            .values()
-            .cloned()
-            .collect()
     }
 
     /// Returns current bounded resource and throughput statistics.
@@ -496,6 +498,9 @@ impl JobPool {
     }
 
     /// Blocks until `job_id` reaches a terminal state or `timeout` elapses.
+    ///
+    /// Note: if `max_history` is smaller than concurrent completions, an already-completed
+    /// record may be evicted and return [`DaemonError::JobNotFound`].
     pub fn wait_for_job(&self, job_id: &str, timeout: Duration) -> Result<JobRecord, DaemonError> {
         let deadline = Instant::now() + timeout;
         let mut guard = lock_unpoisoned(&self.inner.state);
@@ -509,10 +514,7 @@ impl JobPool {
             if now >= deadline {
                 return Err(DaemonError::SubprocessTimeout {
                     binary: job_id.to_owned(),
-                    timeout_ms: timeout
-                        .as_secs()
-                        .saturating_mul(1_000)
-                        .saturating_add(u64::from(timeout.subsec_millis())),
+                    timeout_ms: duration_to_ms(timeout),
                 });
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -538,7 +540,6 @@ impl JobPool {
                     &mut guard,
                     self.inner.config.max_history,
                     &job.job_id,
-                    job.kind,
                     JobStatus::Cancelled,
                     None,
                     None,
@@ -618,7 +619,12 @@ fn worker_loop(inner: &JobPoolInner) {
         let outcome = if ctx.is_cancelled() {
             Err(DaemonError::JobCancelled(job.job_id.clone()))
         } else {
-            (job.task)(&ctx)
+            match catch_unwind(AssertUnwindSafe(|| (job.task)(&ctx))) {
+                Ok(res) => res,
+                Err(_) => Err(DaemonError::WatcherError(
+                    "job closure panicked unexpectedly".into(),
+                )),
+            }
         };
 
         let mut guard = lock_unpoisoned(&inner.state);
@@ -626,12 +632,11 @@ fn worker_loop(inner: &JobPoolInner) {
 
         match outcome {
             Ok(ok) if !ctx.is_cancelled() => {
-                let summary = sanitize_text(&ok.summary);
+                let summary = sanitize_text(&ok.summary, MAX_JOB_TEXT_BYTES);
                 record_terminal(
                     &mut guard,
                     inner.config.max_history,
                     &job.job_id,
-                    job.kind,
                     JobStatus::Succeeded,
                     ok.exit_code,
                     Some(summary),
@@ -643,7 +648,6 @@ fn worker_loop(inner: &JobPoolInner) {
                     &mut guard,
                     inner.config.max_history,
                     &job.job_id,
-                    job.kind,
                     JobStatus::Cancelled,
                     None,
                     None,
@@ -655,12 +659,11 @@ fn worker_loop(inner: &JobPoolInner) {
                     DaemonError::SubprocessFailed { exit_code, .. } => Some(*exit_code),
                     _ => None,
                 };
-                let err_msg = sanitize_text(&err.to_string());
+                let err_msg = sanitize_text(&err.to_string(), MAX_JOB_TEXT_BYTES);
                 record_terminal(
                     &mut guard,
                     inner.config.max_history,
                     &job.job_id,
-                    job.kind,
                     JobStatus::Failed,
                     exit_code,
                     None,
@@ -672,24 +675,25 @@ fn worker_loop(inner: &JobPoolInner) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_terminal(
     state: &mut PoolState,
     max_history: usize,
     job_id: &str,
-    kind: JobKind,
     status: JobStatus,
     exit_code: Option<i32>,
     summary: Option<String>,
     error: Option<String>,
 ) {
     state.cancel_flags.remove(job_id);
-    if let Some(rec) = state.records.get_mut(job_id) {
+    let kind = if let Some(rec) = state.records.get_mut(job_id) {
         rec.status = status;
         rec.exit_code = exit_code;
         rec.summary = summary.clone();
         rec.error = error.clone();
-    }
+        rec.kind
+    } else {
+        JobKind::Build
+    };
     state.completed_total = state.completed_total.saturating_add(1);
     if status == JobStatus::Cancelled {
         state.cancelled_total = state.cancelled_total.saturating_add(1);
@@ -740,30 +744,4 @@ fn emit_job_event(state: &mut PoolState, event: JobStateEvent) {
             Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
             Err(mpsc::TrySendError::Disconnected(_)) => false,
         });
-}
-
-fn sanitize_text(raw: &str) -> String {
-    if contains_secret_pattern(raw) {
-        "[redacted: RULE-036 secret pattern]".into()
-    } else {
-        truncate_utf8(raw, MAX_JOB_TEXT_BYTES)
-    }
-}
-
-fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_owned()
-}
-
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    }
 }

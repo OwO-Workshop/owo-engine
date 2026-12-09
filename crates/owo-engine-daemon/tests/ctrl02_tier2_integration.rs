@@ -58,7 +58,8 @@ fn notify_watcher_triggers_debounced_atomic_reload_and_bounded_editor_events() {
     let watcher = WorkspaceWatcher::start(
         WorkspaceWatcherConfig {
             workspace_root: tmp.path().to_path_buf(),
-            watched_scene_rel: Some(PathBuf::from("scene.ron")),
+            // Use `./scene.ron` to verify watched_scene_rel normalization against OS event paths.
+            watched_scene_rel: Some(PathBuf::from("./scene.ron")),
             debounce_ms: 80,
         },
         Arc::clone(&bus),
@@ -239,5 +240,33 @@ fn subprocess_bridge_enforces_timeout_and_reaps_child() {
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "timed-out subprocess must be killed and reaped promptly"
+    );
+
+    // Subprocess emitting > 64 KiB must succeed cleanly (draining pipe, zero SIGPIPE).
+    let noisy_stub = tmp.path().join("wasm-opt");
+    fs::write(
+        &noisy_stub,
+        "#!/usr/bin/env python3\nimport sys\nsys.stdout.write('A' * 98304)\nsys.stdout.flush()\n",
+    )
+    .expect("write noisy wasm-opt stub");
+    fs::set_permissions(&noisy_stub, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let noisy_out = run_subprocess(
+        &SubprocessSpec {
+            binary: AllowedBinary::WasmOpt,
+            binary_override: Some(noisy_stub),
+            args: vec!["-O3".into()],
+            workspace_root: tmp.path().to_path_buf(),
+            working_dir: tmp.path().to_path_buf(),
+            timeout_ms: 5_000,
+        },
+        None,
+    )
+    .expect("noisy subprocess must not fail with SIGPIPE");
+    assert_eq!(noisy_out.exit_code, 0);
+    assert!(noisy_out.stdout_truncated);
+    assert_eq!(
+        noisy_out.stdout.len(),
+        owo_engine_daemon::subprocess::MAX_SUBPROCESS_OUTPUT_BYTES
     );
 }

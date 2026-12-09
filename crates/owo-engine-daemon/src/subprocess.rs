@@ -2,17 +2,19 @@
 //!
 //! Enforces:
 //! - Strict binary allowlist (`AllowedBinary::{Blender, Cargo, WasmOpt}`)
-//! - Rejection of shell metacharacters, NUL/control bytes, `..` traversal, and `RULE-036` secrets
+//! - Rejection of `RULE-036` secrets (checked first so secrets never leak in error strings),
+//!   shell metacharacters, NUL/control bytes, and `..` traversal
 //! - Workspace-contained working directory with symlink-escape rejection
-//! - Minimal allowlisted environment (secret-filtered)
-//! - Bounded execution timeout, cooperative cancellation, bounded stdout/stderr capture,
-//!   and RAII `kill()` + `wait()` reaping for zero orphaned subprocesses.
+//! - Minimal allowlisted environment (secret-filtered) and `process_group(0)` isolation
+//! - Bounded execution timeout, cooperative cancellation, bounded stdout/stderr capture
+//!   (draining overflow to `io::sink()` to avoid `SIGPIPE`), and RAII `kill()` + `wait()` reaping.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,14 +22,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::limits::contains_secret_pattern;
-use crate::paths::{reject_traversal_or_control, validate_contained_path};
+use crate::limits::{contains_secret_pattern, duration_to_ms};
+use crate::paths::{reject_traversal_or_control, validate_contained_path, validate_workspace_root};
 
 /// Minimum subprocess execution timeout (`100 ms`).
 pub const MIN_SUBPROCESS_TIMEOUT_MS: u64 = 100;
-
-/// Default subprocess execution timeout (`30 s`).
-pub const DEFAULT_SUBPROCESS_TIMEOUT_MS: u64 = 30_000;
 
 /// Maximum subprocess execution timeout (`600 s`, aligned with `blender.timeout_secs`).
 pub const MAX_SUBPROCESS_TIMEOUT_MS: u64 = 600_000;
@@ -123,13 +122,8 @@ pub struct SubprocessOutput {
 
 /// Validates a subprocess argv slice fail-closed.
 ///
-/// Rejects:
-/// - more than [`MAX_SUBPROCESS_ARGS`] arguments
-/// - empty or oversized (`> MAX_SUBPROCESS_ARG_BYTES`) arguments
-/// - NUL or ASCII control bytes (`0x00..=0x1f`, `0x7f`)
-/// - shell metacharacters (`; | & $ \` < > ( ) { } \ * ? ! ' "`)
-/// - `..` path traversal segments (including inside `--flag=path` values)
-/// - `RULE-036` secret patterns
+/// Checks `RULE-036` secret patterns first so secret content is never echoed in diagnostics,
+/// then rejects empty/oversized args, NUL/control bytes, shell metacharacters, and `..` traversal.
 pub fn validate_argv(args: &[String]) -> Result<(), DaemonError> {
     if args.len() > MAX_SUBPROCESS_ARGS {
         return Err(DaemonError::LimitExceeded {
@@ -140,6 +134,9 @@ pub fn validate_argv(args: &[String]) -> Result<(), DaemonError> {
     }
 
     for arg in args {
+        if contains_secret_pattern(arg) {
+            return Err(DaemonError::SecretRejected("subprocess.args".into()));
+        }
         if arg.is_empty() {
             return Err(DaemonError::UnsafeArgument {
                 arg: String::new(),
@@ -165,23 +162,15 @@ pub fn validate_argv(args: &[String]) -> Result<(), DaemonError> {
                 reason: format!("argument contains disallowed shell metacharacter `{ch}`"),
             });
         }
-        if contains_parent_traversal(arg) {
+        if arg.contains("..") {
             return Err(DaemonError::UnsafeArgument {
                 arg: arg.clone(),
                 reason: "argument contains disallowed '..' path traversal".into(),
             });
         }
-        if contains_secret_pattern(arg) {
-            return Err(DaemonError::SecretRejected("subprocess.args".into()));
-        }
     }
 
     Ok(())
-}
-
-fn contains_parent_traversal(arg: &str) -> bool {
-    arg.split('=')
-        .any(|part| part.split('/').any(|seg| seg == ".."))
 }
 
 /// Validates an optional explicit binary path override (e.g. `blender.binary_path`).
@@ -239,31 +228,8 @@ pub fn validate_working_dir(
     workspace_root: &Path,
     working_dir: &Path,
 ) -> Result<PathBuf, DaemonError> {
-    reject_traversal_or_control(workspace_root)?;
+    let canonical_root = validate_workspace_root(workspace_root)?;
     reject_traversal_or_control(working_dir)?;
-
-    let root_meta = fs::symlink_metadata(workspace_root).map_err(|err| {
-        DaemonError::io(
-            format!("lstat workspace_root {}", workspace_root.display()),
-            err,
-        )
-    })?;
-    if root_meta.file_type().is_symlink() {
-        return Err(DaemonError::SymlinkRefused(workspace_root.to_path_buf()));
-    }
-    if !root_meta.is_dir() {
-        return Err(DaemonError::InvalidPath {
-            path: workspace_root.display().to_string(),
-            reason: "workspace_root is not a directory".into(),
-        });
-    }
-
-    let canonical_root = fs::canonicalize(workspace_root).map_err(|err| {
-        DaemonError::io(
-            format!("canonicalize workspace_root {}", workspace_root.display()),
-            err,
-        )
-    })?;
 
     let resolved = if !working_dir.is_absolute() {
         validate_contained_path(&canonical_root, working_dir)?
@@ -348,18 +314,58 @@ impl ChildReaperGuard {
         Self { child: Some(child) }
     }
 
-    fn as_mut(&mut self) -> Option<&mut Child> {
-        self.child.as_mut()
-    }
-
-    fn mark_reaped(&mut self) {
-        self.child = None;
-    }
-
     fn kill_and_reap(&mut self) {
+        // shortcut: kills direct child PID under workspace `unsafe_code = deny` (child is isolated
+        // via `process_group(0)`); add a safe `killpg` helper in `owo-ctl` if multi-process
+        // Blender/Cargo children ever require group-wide SIGKILL on cancel.
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    fn wait_until(
+        &mut self,
+        binary_name: &str,
+        timeout: Duration,
+        timeout_ms: u64,
+        started: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ExitStatus, DaemonError> {
+        let poll_step = Duration::from_millis(5);
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                self.kill_and_reap();
+                return Err(DaemonError::JobCancelled(binary_name.to_owned()));
+            }
+
+            let Some(child) = self.child.as_mut() else {
+                return Err(DaemonError::JobCancelled(binary_name.to_owned()));
+            };
+
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    return Ok(status);
+                }
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        self.kill_and_reap();
+                        return Err(DaemonError::SubprocessTimeout {
+                            binary: binary_name.to_owned(),
+                            timeout_ms,
+                        });
+                    }
+                    thread::sleep(poll_step);
+                }
+                Err(err) => {
+                    self.kill_and_reap();
+                    return Err(DaemonError::io(
+                        format!("wait subprocess `{binary_name}`"),
+                        err,
+                    ));
+                }
+            }
         }
     }
 }
@@ -381,6 +387,8 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
         let truncated = buf.len() > MAX_SUBPROCESS_OUTPUT_BYTES;
         if truncated {
             buf.truncate(MAX_SUBPROCESS_OUTPUT_BYTES);
+            // Drain remaining pipe output so noisy subprocesses do not receive SIGPIPE/EPIPE.
+            let _ = io::copy(&mut reader, &mut io::sink());
         }
         (String::from_utf8_lossy(&buf).into_owned(), truncated)
     })
@@ -402,6 +410,7 @@ pub fn run_subprocess(
     cmd.args(&validated.args)
         .current_dir(&validated.working_dir)
         .env_clear()
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -426,48 +435,15 @@ pub fn run_subprocess(
     let stderr_handle = child.stderr.take().map(spawn_bounded_reader);
     let mut reaper = ChildReaperGuard::new(child);
 
-    let poll_step = Duration::from_millis(5);
-    let status = loop {
-        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            reaper.kill_and_reap();
-            join_reader(stdout_handle);
-            join_reader(stderr_handle);
-            return Err(DaemonError::JobCancelled(spec.binary.as_str().to_owned()));
-        }
-
-        let try_res = match reaper.as_mut() {
-            Some(c) => c.try_wait(),
-            None => break None,
-        };
-
-        match try_res {
-            Ok(Some(exit_status)) => {
-                reaper.mark_reaped();
-                break Some(exit_status);
-            }
-            Ok(None) => {
-                if started.elapsed() >= validated.timeout {
-                    reaper.kill_and_reap();
-                    join_reader(stdout_handle);
-                    join_reader(stderr_handle);
-                    return Err(DaemonError::SubprocessTimeout {
-                        binary: spec.binary.as_str().to_owned(),
-                        timeout_ms: spec.timeout_ms,
-                    });
-                }
-                thread::sleep(poll_step);
-            }
-            Err(err) => {
-                reaper.kill_and_reap();
-                join_reader(stdout_handle);
-                join_reader(stderr_handle);
-                return Err(DaemonError::io(
-                    format!("wait subprocess `{}`", spec.binary.as_str()),
-                    err,
-                ));
-            }
-        }
-    };
+    // On timeout/cancel/error, `wait_until` kills and reaps the child and we return
+    // without blocking on reader handles (avoiding hangs if any grandchild kept FDs open).
+    let status = reaper.wait_until(
+        spec.binary.as_str(),
+        validated.timeout,
+        spec.timeout_ms,
+        started,
+        cancel,
+    )?;
 
     let (stdout, stdout_truncated) = join_reader(stdout_handle);
     let (stderr, stderr_truncated) = join_reader(stderr_handle);
@@ -476,20 +452,13 @@ pub fn run_subprocess(
         return Err(DaemonError::SecretRejected("subprocess.output".into()));
     }
 
-    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
-    let elapsed = started.elapsed();
-    let elapsed_ms = elapsed
-        .as_secs()
-        .saturating_mul(1_000)
-        .saturating_add(u64::from(elapsed.subsec_millis()));
-
     Ok(SubprocessOutput {
-        exit_code,
+        exit_code: status.code().unwrap_or(-1),
         stdout,
         stderr,
         stdout_truncated,
         stderr_truncated,
-        elapsed_ms,
+        elapsed_ms: duration_to_ms(started.elapsed()),
     })
 }
 
