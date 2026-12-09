@@ -28,7 +28,7 @@ It pairs a zero-float, zero-`i128` fixed-point simulation core, bake-time enforc
 ./scripts/sync-spec.sh --check
 
 # Run BOOT-01 4-tier governance, manifest, spec-sync, and fuzz verification
-python3 scripts/verify-boot-01.py --all
+python3 scripts/verify-boot-01.py --tier all
 ```
 
 ## License, Contributing, Security & Trademarks

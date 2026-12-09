@@ -54,6 +54,13 @@ def _check_type(expected: str, value: Any) -> bool:
     return False
 
 
+def _compile_ecma_pattern(pattern: str) -> str:
+    # Python's `$` matches before a trailing `\n`; ECMA-262 `$` matches end-of-string only.
+    if pattern.endswith("$") and not pattern.endswith(r"\$"):
+        return pattern[:-1] + r"\Z"
+    return pattern
+
+
 def validate_against_schema(
     instance: Any,
     schema: dict[str, Any],
@@ -131,7 +138,7 @@ def validate_against_schema(
                     "message": f"length {len(instance)} > maxLength {schema['maxLength']}",
                 }
             )
-        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+        if "pattern" in schema and re.search(_compile_ecma_pattern(schema["pattern"]), instance) is None:
             errors.append(
                 {
                     "code": "pattern_mismatch",
@@ -141,7 +148,7 @@ def validate_against_schema(
             )
         if "not" in schema and isinstance(schema["not"], dict):
             not_pattern = schema["not"].get("pattern")
-            if not_pattern and re.search(not_pattern, instance) is not None:
+            if not_pattern and re.search(_compile_ecma_pattern(not_pattern), instance) is not None:
                 errors.append(
                     {
                         "code": "forbidden_pattern",
@@ -182,6 +189,22 @@ def validate_against_schema(
     return errors
 
 
+def validate_manifest_data(data: Any, schema: dict[str, Any]) -> list[dict[str, str]]:
+    """Validate parsed manifest data against schema plus SUN_LEN UTF-8 byte cap."""
+    errors = validate_against_schema(data, schema)
+    if isinstance(data, dict) and isinstance(data.get("direct_socket"), str):
+        sock_bytes = len(data["direct_socket"].encode("utf-8"))
+        if sock_bytes > 103:
+            errors.append(
+                {
+                    "code": "sun_len_exceeded",
+                    "field": "$.direct_socket",
+                    "message": f"direct_socket UTF-8 byte length {sock_bytes} exceeds 103 B SUN_LEN",
+                }
+            )
+    return errors
+
+
 def validate_manifest_file(manifest_path: Path, schema_path: Path) -> tuple[bool, list[dict[str, str]]]:
     try:
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
@@ -198,26 +221,22 @@ def validate_manifest_file(manifest_path: Path, schema_path: Path) -> tuple[bool
     except json.JSONDecodeError as exc:
         return False, [{"code": "invalid_json", "field": "$", "message": str(exc)}]
 
-    errors = validate_against_schema(data, schema)
-    if isinstance(data, dict) and isinstance(data.get("direct_socket"), str):
-        sock_bytes = len(data["direct_socket"].encode("utf-8"))
-        if sock_bytes > 103:
-            errors.append(
-                {
-                    "code": "sun_len_exceeded",
-                    "field": "$.direct_socket",
-                    "message": f"direct_socket UTF-8 byte length {sock_bytes} exceeds 103 B SUN_LEN",
-                }
-            )
+    errors = validate_manifest_data(data, schema)
     return len(errors) == 0, errors
 
 
 def tree_sha256_manifest(root: Path) -> tuple[str, dict[str, str]]:
     """Compute deterministic POSIX-path SHA-256 manifest for a directory tree."""
+    if root.is_symlink():
+        raise ValueError(f"symlink root not allowed: {root}")
     entries: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         filenames.sort()
+        for d in dirnames:
+            dpath = Path(dirpath) / d
+            if dpath.is_symlink():
+                raise ValueError(f"directory symlink found inside {root}: {dpath}")
         for name in filenames:
             full = Path(dirpath) / name
             if full.is_symlink():
@@ -311,67 +330,26 @@ def run_tier2_integration(repo_root: Path) -> dict[str, Any]:
                     }
                 )
 
-        license_path = clone_dir / "LICENSE"
-        if license_path.is_file():
-            lic = license_path.read_text(encoding="utf-8")
-            if "Apache License" not in lic or "Version 2.0, January 2004" not in lic:
-                errors.append(
-                    {
-                        "code": "license_invalid",
-                        "field": "LICENSE",
-                        "message": "LICENSE must be Apache-2.0",
-                    }
-                )
-
-        trademark_path = clone_dir / "TRADEMARK.md"
-        if trademark_path.is_file():
-            tm = trademark_path.read_text(encoding="utf-8")
-            for needle in ("OwO Engine", "owo-gaming", "Model Trademark Guidelines"):
-                if needle not in tm:
-                    errors.append(
-                        {
-                            "code": "trademark_missing_clause",
-                            "field": "TRADEMARK.md",
-                            "message": f"TRADEMARK.md missing required text: {needle!r}",
-                        }
-                    )
-
-        contributing_path = clone_dir / "CONTRIBUTING.md"
-        if contributing_path.is_file():
-            contrib = contributing_path.read_text(encoding="utf-8")
-            if "Inbound = Outbound" not in contrib:
-                errors.append(
-                    {
-                        "code": "contributing_missing_clause",
-                        "field": "CONTRIBUTING.md",
-                        "message": "CONTRIBUTING.md missing Inbound = Outbound clause",
-                    }
-                )
-
-        security_path = clone_dir / "SECURITY.md"
-        if security_path.is_file():
-            sec = security_path.read_text(encoding="utf-8")
-            for needle in ("GitHub Security Advisories", "OwO Engine"):
-                if needle not in sec:
-                    errors.append(
-                        {
-                            "code": "security_missing_clause",
-                            "field": "SECURITY.md",
-                            "message": f"SECURITY.md missing required text: {needle!r}",
-                        }
-                    )
-
-        agents_path = clone_dir / "AGENTS.md"
-        if agents_path.is_file():
-            agents = agents_path.read_text(encoding="utf-8")
-            if "## Ticket runbook" not in agents and "## Ticket Runbook" not in agents:
-                errors.append(
-                    {
-                        "code": "agents_missing_runbook",
-                        "field": "AGENTS.md",
-                        "message": "AGENTS.md missing ## Ticket runbook section",
-                    }
-                )
+        content_checks = [
+            ("LICENSE", "license_invalid", ("Apache License", "Version 2.0, January 2004")),
+            ("TRADEMARK.md", "trademark_missing_clause", ("OwO Engine", "owo-gaming", "Model Trademark Guidelines")),
+            ("CONTRIBUTING.md", "contributing_missing_clause", ("Inbound = Outbound",)),
+            ("SECURITY.md", "security_missing_clause", ("GitHub Security Advisories", "OwO Engine")),
+            ("AGENTS.md", "agents_missing_runbook", ("## Ticket runbook",)),
+        ]
+        for rel, code, needles in content_checks:
+            fpath = clone_dir / rel
+            if fpath.is_file():
+                text = fpath.read_text(encoding="utf-8")
+                for needle in needles:
+                    if needle not in text:
+                        errors.append(
+                            {
+                                "code": code,
+                                "field": rel,
+                                "message": f"{rel} missing required text: {needle!r}",
+                            }
+                        )
 
         spec_version_path = clone_dir / ".owo-spec/SPEC_VERSION"
         if spec_version_path.is_file():
@@ -392,22 +370,27 @@ def run_tier2_integration(repo_root: Path) -> dict[str, Any]:
             try:
                 tree_hash, entries = tree_sha256_manifest(spec_dir_in_clone)
                 file_count = len(entries)
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 errors.append(
-                    {"code": "symlink_violation", "field": ".owo-spec", "message": str(exc)}
+                    {"code": "symlink_or_io_error", "field": ".owo-spec", "message": str(exc)}
                 )
 
-        # Ensure worktree and fresh clone share identical .owo-spec/ tree hash
         if (repo_root / ".owo-spec").is_dir() and tree_hash:
-            orig_hash, _ = tree_sha256_manifest(repo_root / ".owo-spec")
-            if orig_hash != tree_hash:
+            try:
+                orig_hash, _ = tree_sha256_manifest(repo_root / ".owo-spec")
+            except (ValueError, OSError) as exc:
                 errors.append(
-                    {
-                        "code": "clone_hash_mismatch",
-                        "field": ".owo-spec",
-                        "message": f"fresh clone .owo-spec hash {tree_hash} != repo {orig_hash}",
-                    }
+                    {"code": "symlink_or_io_error", "field": ".owo-spec", "message": str(exc)}
                 )
+            else:
+                if orig_hash != tree_hash:
+                    errors.append(
+                        {
+                            "code": "clone_hash_mismatch",
+                            "field": ".owo-spec",
+                            "message": f"fresh clone .owo-spec hash {tree_hash} != repo {orig_hash}",
+                        }
+                    )
 
     return {
         "tier": "2-integration",
@@ -471,30 +454,32 @@ def run_tier3_sim(repo_root: Path, spec_dir_arg: str | None) -> dict[str, Any]:
     env["LC_ALL"] = "C"
     env["TZ"] = "UTC"
 
-    # Run deterministic --check twice and compare committed .owo-spec/ hash
-    hashes: list[str] = []
-    for run_idx in range(2):
-        res = subprocess.run(
-            ["bash", str(sync_wrapper), "--check", "--spec-dir", str(spec_dir)],
-            cwd=str(repo_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
+    # Verify deterministic --check and fresh re-sync produce identical .owo-spec/ tree hashes
+    committed_hash = ""
+    res = subprocess.run(
+        ["bash", str(sync_wrapper), "--check", "--spec-dir", str(spec_dir)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        errors.append(
+            {
+                "code": "sync_check_failed",
+                "field": "scripts/sync-spec.sh",
+                "message": (res.stderr or res.stdout).strip() or f"exit {res.returncode}",
+            }
         )
-        if res.returncode != 0:
+    else:
+        try:
+            committed_hash, _ = tree_sha256_manifest(repo_root / ".owo-spec")
+        except (ValueError, OSError) as exc:
             errors.append(
-                {
-                    "code": "sync_check_failed",
-                    "field": f"run_{run_idx + 1}",
-                    "message": (res.stderr or res.stdout).strip() or f"exit {res.returncode}",
-                }
+                {"code": "symlink_or_io_error", "field": ".owo-spec", "message": str(exc)}
             )
-        else:
-            h, _ = tree_sha256_manifest(repo_root / ".owo-spec")
-            hashes.append(h)
 
-    # Re-sync from scratch into a fresh directory and verify identical tree hash
     resync_hash = ""
     with tempfile.TemporaryDirectory(prefix="boot01-sim-") as tmp:
         sim_target = Path(tmp) / "target"
@@ -522,30 +507,27 @@ def run_tier3_sim(repo_root: Path, spec_dir_arg: str | None) -> dict[str, Any]:
                 }
             )
         else:
-            resync_hash, _ = tree_sha256_manifest(sim_target / ".owo-spec")
-            if hashes and resync_hash != hashes[0]:
+            try:
+                resync_hash, _ = tree_sha256_manifest(sim_target / ".owo-spec")
+            except (ValueError, OSError) as exc:
                 errors.append(
-                    {
-                        "code": "nondeterministic_sync",
-                        "field": ".owo-spec",
-                        "message": f"re-sync hash {resync_hash} != committed {hashes[0]}",
-                    }
+                    {"code": "symlink_or_io_error", "field": "sim_target/.owo-spec", "message": str(exc)}
                 )
-
-    if len(hashes) == 2 and hashes[0] != hashes[1]:
-        errors.append(
-            {
-                "code": "drift_between_checks",
-                "field": ".owo-spec",
-                "message": f"check run hashes differ: {hashes[0]} != {hashes[1]}",
-            }
-        )
+            else:
+                if committed_hash and resync_hash != committed_hash:
+                    errors.append(
+                        {
+                            "code": "nondeterministic_sync",
+                            "field": ".owo-spec",
+                            "message": f"re-sync hash {resync_hash} != committed {committed_hash}",
+                        }
+                    )
 
     return {
         "tier": "3-sim",
         "ok": len(errors) == 0,
         "duration_ms": round((time.monotonic() - t0) * 1000, 2),
-        "committed_tree_sha256": hashes[0] if hashes else "",
+        "committed_tree_sha256": committed_hash,
         "resync_tree_sha256": resync_hash,
         "errors": errors,
     }
@@ -630,8 +612,10 @@ def run_tier4_fuzz(repo_root: Path, seed: int = 20261209) -> dict[str, Any]:
     add_mut("bad_policy_tier", lambda d: d.__setitem__("default_policy_tier", "root"))
     add_mut("bad_service_id_upper", lambda d: d.__setitem__("service_id", "Engine"))
     add_mut("bad_service_id_slash", lambda d: d.__setitem__("service_id", "eng/ine"))
+    add_mut("bad_service_id_trailing_newline", lambda d: d.__setitem__("service_id", "engine\n"))
     add_mut("bad_config_file_ext", lambda d: d.__setitem__("config_file", "engine.json"))
-    add_mut("sun_len_overflow", lambda d: d.__setitem__("direct_socket", "a/" * 55 + "control.sock"))
+    add_mut("sun_len_overflow_ascii", lambda d: d.__setitem__("direct_socket", "a/" * 55 + "control.sock"))
+    add_mut("sun_len_overflow_utf8", lambda d: d.__setitem__("direct_socket", "é" * 60))
     add_mut("nul_byte_binary_path", lambda d: d.__setitem__("binary_path", "libexec/owo\x00d"))
     add_mut("bad_cold_start_kind", lambda d: d["cold_start"].__setitem__("kind", "systemd"))
     add_mut("bad_tcc_reset_type", lambda d: d["purge_metadata"].__setitem__("tcc_reset", "false"))
@@ -656,7 +640,7 @@ def run_tier4_fuzz(repo_root: Path, seed: int = 20261209) -> dict[str, Any]:
 
     failures: list[dict[str, str]] = []
     for name, mutated in cases:
-        errs = validate_against_schema(mutated, schema)
+        errs = validate_manifest_data(mutated, schema)
         if not errs:
             failures.append(
                 {

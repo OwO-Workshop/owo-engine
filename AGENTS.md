@@ -17,7 +17,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 ## Verification Commands
 
 - `./scripts/sync-spec.sh --check`
-- `python3 scripts/verify-boot-01.py --all`
+- `python3 scripts/verify-boot-01.py --tier all`
 
 ## Ticket runbook
 

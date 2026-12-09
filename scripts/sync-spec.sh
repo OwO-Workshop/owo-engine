@@ -11,12 +11,13 @@ FORWARD_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --spec-dir)
-      [ $# -ge 2 ] || { printf 'sync-spec.sh: error: --spec-dir requires a value\n' >&2; exit 2; }
+      [ $# -ge 2 ] && [ -n "$2" ] || { printf 'sync-spec.sh: error: --spec-dir requires a non-empty value\n' >&2; exit 2; }
       SPEC_DIR="$2"
       shift 2
       ;;
     --spec-dir=*)
       SPEC_DIR="${1#*=}"
+      [ -n "$SPEC_DIR" ] || { printf 'sync-spec.sh: error: --spec-dir requires a non-empty value\n' >&2; exit 2; }
       shift
       ;;
     *)
