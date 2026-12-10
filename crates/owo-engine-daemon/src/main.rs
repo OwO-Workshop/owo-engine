@@ -17,7 +17,12 @@ fn main() -> std::process::ExitCode {
         default_config_path, reject_traversal_or_control, resolve_direct_socket_path,
     };
 
-    let mut args = std::env::args().skip(1);
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("cli") {
+        return owo_engine_daemon::cli::run_cli_main(&raw_args[1..]);
+    }
+
+    let mut args = raw_args.into_iter();
     let mut config_path: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
     let mut owod_override: Option<PathBuf> = None;

@@ -1545,6 +1545,8 @@ dependencies = [
  "owo-ctl",
  "owo-engine-asset",
  "owo-engine-editor-ir",
+ "owo-engine-math",
+ "owo-engine-render",
  "owo-engine-sim",
  "serde",
  "serde_json",

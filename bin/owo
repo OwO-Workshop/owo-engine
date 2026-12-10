@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Unified `bin/owo` local dispatcher for OwO Engine (`owo engine <action>`).
+# Pure argv passthrough (zero eval / sh -c); routes to `owo-engined cli`.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+
+if [[ -n "${OWO_ENGINED_BIN:-}" ]]; then
+  if [[ -f "${OWO_ENGINED_BIN}" && -x "${OWO_ENGINED_BIN}" ]]; then
+    exec "${OWO_ENGINED_BIN}" cli "$@"
+  fi
+  printf '{"code":"UNAVAILABLE","message":"OWO_ENGINED_BIN is not an executable regular file"}\n' >&2
+  exit 127
+fi
+
+CANDIDATES=()
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  CANDIDATES+=(
+    "${CARGO_TARGET_DIR}/debug/owo-engined"
+    "${CARGO_TARGET_DIR}/release/owo-engined"
+    "${CARGO_TARGET_DIR}/root/debug/owo-engined"
+    "${CARGO_TARGET_DIR}/root/release/owo-engined"
+  )
+fi
+CANDIDATES+=(
+  "${REPO_ROOT}/target/debug/owo-engined"
+  "${REPO_ROOT}/target/release/owo-engined"
+)
+
+for bin in "${CANDIDATES[@]}"; do
+  if [[ -f "${bin}" && -x "${bin}" ]]; then
+    exec "${bin}" cli "$@"
+  fi
+done
+
+printf '{"code":"UNAVAILABLE","message":"owo-engined binary not found; build with `cargo build -p owo-engine-daemon` or set OWO_ENGINED_BIN"}\n' >&2
+exit 127
