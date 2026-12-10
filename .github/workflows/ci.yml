@@ -40,6 +40,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/verify-boot-05.py --tier all
+      - name: Run ADR-0003 override ratchet self-test & baseline check
+        run: |
+          set -euo pipefail
+          python3 scripts/check-override-ratchet.py --self-test
+          python3 scripts/check-override-ratchet.py
 
   ci-matrix:
     name: CI (${{ matrix.target }})
