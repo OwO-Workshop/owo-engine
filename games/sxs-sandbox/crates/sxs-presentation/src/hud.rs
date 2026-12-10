@@ -47,9 +47,13 @@ impl SxsHudBridge {
         );
 
         let raw = telemetry.as_slice();
-        for i in 0..SXS_HUD_USER_SLOT_COUNT {
+        for (i, &val) in raw
+            [SXS_HUD_USER_SLOT_OFFSET..SXS_HUD_USER_SLOT_OFFSET + SXS_HUD_USER_SLOT_COUNT]
+            .iter()
+            .enumerate()
+        {
             self.inner
-                .set_user_slot(i, raw[SXS_HUD_USER_SLOT_OFFSET + i])
+                .set_user_slot(i, val)
                 .expect("user slot index verified against HUD_USER_SLOT_COUNT");
         }
     }

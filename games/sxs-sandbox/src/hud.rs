@@ -148,9 +148,9 @@ impl SxsHudTelemetry {
             saturating_u32_to_i32(script_fault_count);
 
         // Script-owned custom telemetry slots (User12..User15).
-        for offset in 0..4 {
+        for (offset, &val) in world.hud_script_slots.iter().enumerate() {
             let user_idx = SXS_HUD_SCRIPT_USER_SLOT_START + offset;
-            slots[SXS_HUD_USER_SLOT_OFFSET + user_idx] = world.hud_script_slots[offset];
+            slots[SXS_HUD_USER_SLOT_OFFSET + user_idx] = val;
         }
 
         Self { slots }
@@ -213,10 +213,12 @@ impl SxsHudTelemetry {
     /// Reconstruct the committed 32-byte `chain_hash` from slots `16..24`.
     pub fn chain_hash(&self) -> [u8; 32] {
         let mut out = [0_u8; 32];
-        for i in 0..8 {
-            let bytes = self.slots[SXS_HUD_CHAIN_HASH_OFFSET + i].to_le_bytes();
-            let base = i * 4;
-            out[base..base + 4].copy_from_slice(&bytes);
+        let (chunks, _) = out.as_chunks_mut::<4>();
+        for (dst, &word) in chunks
+            .iter_mut()
+            .zip(&self.slots[SXS_HUD_CHAIN_HASH_OFFSET..SXS_HUD_CHAIN_HASH_OFFSET + 8])
+        {
+            *dst = word.to_le_bytes();
         }
         out
     }
