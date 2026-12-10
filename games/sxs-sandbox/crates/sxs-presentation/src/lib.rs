@@ -8,6 +8,7 @@
 pub mod audio;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod biome_baker;
+pub mod hud;
 pub mod render;
 pub mod streaming;
 
@@ -17,6 +18,7 @@ pub use biome_baker::{
     BIOME_TEXTURE_DIM, SandboxBakeBundle, bake_four_biome_sandbox, build_hero_sxs_glb_inputs,
     build_modular_kit_glb,
 };
+pub use hud::SxsHudBridge;
 pub use render::{
     SXS_DRAW_INSTANCE_COUNT, SxsMeshSet, build_sxs_draw_instances, upload_sxs_meshes,
 };

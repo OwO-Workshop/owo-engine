@@ -12,6 +12,9 @@ pub mod articulation;
 pub mod audio_events;
 pub mod biomes;
 pub mod budget;
+pub mod hud;
+pub mod sandbox;
+pub mod script_api;
 pub mod sim;
 
 pub use articulation::{ArmKind, CornerArticulation, PartTransform, SxsArticulation};
@@ -30,6 +33,21 @@ pub use biomes::{
 };
 pub use budget::{
     ArtBudgets, BudgetError, GameConfig, GameMetadata, MemoryBudgets, parse_and_validate_game_toml,
+};
+pub use hud::{
+    SXS_HUD_CHAIN_HASH_OFFSET, SXS_HUD_FLAG_AIRBORNE, SXS_HUD_FLAG_SCRIPT_FAULT,
+    SXS_HUD_SCHEMA_VERSION, SXS_HUD_SCRIPT_USER_SLOT_START, SXS_HUD_SLOT_COUNT,
+    SXS_HUD_USER_SLOT_COUNT, SXS_HUD_USER_SLOT_OFFSET, SxsHudTelemetry, SxsHudUserSlot,
+};
+pub use sandbox::{
+    DUNE_RUNNER_RHAI, ROCK_CRAWLER_RHAI, SandboxCheckpoint, SandboxMode, SandboxModeState,
+    SxsPreset, SxsSandboxError, SxsSandboxSession, SxsSandboxStepInput, SxsSandboxTickReport,
+    SxsSandboxWorld, default_sandbox_checkpoints,
+};
+pub use script_api::{
+    CMD_BONUS_SCORE, CMD_HUD_USER, CMD_SET_DRIVETRAIN, CMD_SET_MODE, CMD_SET_TUNING,
+    MAX_SCRIPT_BONUS_DELTA, SXS_PRESET_SCRIPT_ID, apply_sxs_tuning_payload,
+    populate_sxs_query_view, register_sxs_rhai_api,
 };
 pub use sim::{
     DEFAULT_SPAWN_Y, SxsChassis, SxsCourseInput, SxsCourseWorld, SxsInput, SxsWorld,

@@ -23,6 +23,7 @@ blake3 = { version = "1", default-features = false, features = ["pure"] }
 bytemuck = { version = "1", default-features = false, features = ["derive"] }
 owo-engine-asset = { path = "../../crates/owo-engine-asset" }
 owo-engine-math = { path = "../../crates/owo-engine-math" }
+owo-engine-script = { path = "../../crates/owo-engine-script" }
 owo-engine-sim = { path = "../../crates/owo-engine-sim" }
 
 [lints]
