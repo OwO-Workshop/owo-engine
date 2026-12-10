@@ -58,10 +58,10 @@ pub use pool::{Pool, PoolError, PoolHandle, PoolPod};
 pub use snapshot::{Snapshot, SnapshotRing};
 pub use substep::{
     FIXED_DT, FIXED_DT_60HZ, FIXED_DT_120HZ, FIXED_DT_HZ, LOCKED_SUBSTEP_RATE,
-    MAX_SUBSTEPS_PER_FRAME, PHYS06_SOAK_DEFAULT_TICKS, PHYS06_SOAK_MAP_HASH, PHYS06_SOAK_SEED,
-    Phys06SoakReport, Phys06SoakStepCtx, Phys06SoakWorld, SubstepRate, SubstepStabilityMetrics,
-    TimestepConfig, TimestepError, audit_sxs_state, build_phys06_mixed_terrain_bvh,
-    run_phys06_soak, run_substep_stability_bench, step_sxs_frame, sxs_config_for_rate,
+    MAX_SUBSTEPS_PER_FRAME, PHYS06_SOAK_DEFAULT_TICKS, PHYS06_SOAK_SEED, Phys06SoakReport,
+    SubstepRate, SubstepStabilityMetrics, TimestepConfig, TimestepError,
+    build_phys06_mixed_terrain_bvh, run_phys06_soak, run_substep_stability_bench, step_sxs_frame,
+    sxs_config_for_rate,
 };
 pub use sxs::{
     DrivetrainMode, SxsConfig, SxsInput, SxsState, SxsStepReport, SxsVisualReadout,

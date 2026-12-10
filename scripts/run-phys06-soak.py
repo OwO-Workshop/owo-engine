@@ -100,18 +100,19 @@ def _parse_i64_output(out: str, fn_name: str) -> int:
     return int(lines[-1])
 
 
-def _select_runtime(requested: str) -> str:
+def _select_runtime(requested: str, env: dict[str, str]) -> str:
+    search_path = env.get("PATH")
     if requested == "wasmtime":
-        if shutil.which("wasmtime") is None:
+        if shutil.which("wasmtime", path=search_path) is None:
             raise RuntimeError("wasmtime not found in PATH (--runtime wasmtime requires wasmtime)")
         return "wasmtime"
     if requested == "node":
-        if shutil.which("node") is None:
+        if shutil.which("node", path=search_path) is None:
             raise RuntimeError("node not found in PATH (--runtime node requires node)")
         return "node"
-    if shutil.which("wasmtime") is not None:
+    if shutil.which("wasmtime", path=search_path) is not None:
         return "wasmtime"
-    if shutil.which("node") is not None:
+    if shutil.which("node", path=search_path) is not None:
         return "node"
     raise RuntimeError("neither wasmtime nor node found in PATH")
 
@@ -435,7 +436,7 @@ console.log(JSON.stringify({
         else:
             st = _parse_i64_output(
                 _run(
-                    ["wasmtime", "run", "--invoke", "phys06_bench_stability_ok", str(wasm_path), str(hz)],
+                    ["wasmtime", "run", "--invoke", "phys06_bench_stability_ok", "--", str(wasm_path), str(hz)],
                     cwd=repo_root,
                     env=env,
                     label=f"wasmtime stability ({hz} Hz)",
@@ -452,6 +453,7 @@ console.log(JSON.stringify({
                         "run",
                         "--invoke",
                         "phys06_frame_budget_run",
+                        "--",
                         str(wasm_path),
                         str(hz),
                         str(frames),
@@ -549,6 +551,7 @@ def _run_wasm_soak_wasmtime(
         "run",
         "--invoke",
         "phys06_soak_verify",
+        "--",
         str(wasm_path),
         str(rate_hz),
         str(ticks),
@@ -574,14 +577,24 @@ def _run_wasm_soak_wasmtime(
     }
 
 
+REQUIRED_CI_TARGETS = ("aarch64-macos", "x86_64-linux")
+
+
 def _load_artifacts(artifacts_dir: Path) -> list[dict[str, Any]]:
     loaded: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
     for path in sorted(artifacts_dir.rglob("phys06-soak-*.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
         data["_source"] = str(path)
+        target = data.get("target")
+        if isinstance(target, str):
+            seen_targets.add(target)
         loaded.append(data)
-    if not loaded:
-        raise RuntimeError(f"no phys06-soak-*.json artifacts found under {artifacts_dir}")
+    missing = [t for t in REQUIRED_CI_TARGETS if t not in seen_targets]
+    if missing:
+        raise RuntimeError(
+            f"missing required native CI soak artifact(s) under {artifacts_dir}: {', '.join(missing)}"
+        )
     return loaded
 
 
@@ -601,11 +614,17 @@ def main() -> int:
 
     if not args.bench and not args.soak:
         return _die("specify at least one of --bench or --soak", 2)
+    if args.bench_frames <= 0:
+        return _die("--bench-frames must be > 0", 2)
+    if args.ticks <= 0:
+        return _die("--ticks must be > 0", 2)
+    if args.seed < 0 or args.seed >= (1 << 64):
+        return _die("--seed must be in 0..2^64-1", 2)
 
     repo_root = Path(__file__).resolve().parent.parent
     env = _prefer_rustup_env()
     try:
-        runtime = _select_runtime(args.runtime)
+        runtime = _select_runtime(args.runtime, env)
         build_base = Path(env["CARGO_TARGET_DIR"]) if env.get("CARGO_TARGET_DIR") else (repo_root / "target")
         build_root = build_base / "phys06-wasm-soak"
         build_root.mkdir(parents=True, exist_ok=True)
@@ -624,8 +643,12 @@ def main() -> int:
         }
 
         if args.bench:
+            bench_cmd = ["cargo", "run", "--locked", "--release", "-p", "owo-engine-sim", "--bin", "phys06_soak"]
+            if args.offline:
+                bench_cmd.append("--offline")
+            bench_cmd.extend(["--", "--bench"])
             native_out = _run(
-                ["cargo", "run", "--locked", "--release", "-p", "owo-engine-sim", "--bin", "phys06_soak", "--", "--bench"],
+                bench_cmd,
                 cwd=repo_root,
                 env=env,
                 label="native phys06_soak --bench",
@@ -641,25 +664,30 @@ def main() -> int:
                 native_records = _load_artifacts(args.compare_artifacts)
             else:
                 t0 = time.perf_counter()
+                soak_cmd = [
+                    "cargo",
+                    "run",
+                    "--locked",
+                    "--release",
+                    "-p",
+                    "owo-engine-sim",
+                    "--bin",
+                    "phys06_soak",
+                ]
+                if args.offline:
+                    soak_cmd.append("--offline")
+                soak_cmd.extend([
+                    "--",
+                    "--soak",
+                    "--rate",
+                    str(args.rate),
+                    "--ticks",
+                    str(args.ticks),
+                    "--seed",
+                    str(args.seed),
+                ])
                 native_out = _run(
-                    [
-                        "cargo",
-                        "run",
-                        "--locked",
-                        "--release",
-                        "-p",
-                        "owo-engine-sim",
-                        "--bin",
-                        "phys06_soak",
-                        "--",
-                        "--soak",
-                        "--rate",
-                        str(args.rate),
-                        "--ticks",
-                        str(args.ticks),
-                        "--seed",
-                        str(args.seed),
-                    ],
+                    soak_cmd,
                     cwd=repo_root,
                     env=env,
                     label="native phys06_soak --soak",
@@ -672,6 +700,10 @@ def main() -> int:
             for rec in native_records:
                 if rec.get("status") != "ok":
                     raise RuntimeError(f"native artifact {rec.get('target')} status != ok")
+                if rec.get("rate_hz") != args.rate:
+                    raise RuntimeError(f"native artifact {rec.get('target')} rate_hz mismatch: {rec.get('rate_hz')} != {args.rate}")
+                if rec.get("seed") != args.seed:
+                    raise RuntimeError(f"native artifact {rec.get('target')} seed mismatch: {rec.get('seed')} != {args.seed}")
                 if rec.get("ticks_executed") != args.ticks:
                     raise RuntimeError(f"native artifact {rec.get('target')} ticks mismatch: {rec.get('ticks_executed')} != {args.ticks}")
                 if rec.get("saturation_faults") != 0 or rec.get("invariant_violations") != 0:

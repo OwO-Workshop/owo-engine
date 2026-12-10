@@ -1,4 +1,6 @@
-# ADR-0002: Physics Sub-Step Rate & Locked `FIXED_DT` (`60 Hz` vs. `120 Hz`)
+# Repo ADR-0002: Physics Sub-Step Rate & Locked `FIXED_DT` (`60 Hz` vs. `120 Hz`)
+
+> Repo-local ADR (`docs/adr/0002`, distinct from `.owo-spec` Privacy Gate `ADR-0002`).
 
 - **Status:** Accepted (Locked in `PHYS-06`)
 - **Date:** 2026-12-10
@@ -24,7 +26,7 @@ Measured by `python3 scripts/run-phys06-soak.py --bench` across three matched-du
 |---|---|---|---|
 | **Drop peak compression** | `0.4686 m` (`30,708` raw bits) | `0.4411 m` (`28,906` raw bits) | `-5.9%` |
 | **Drop bump-stop frames** | `0` | `0` | Equal |
-| **Drop peak rebound height** | `1.1677 m` (`76,526` raw bits) | `1.2749 m` (`83,551` raw bits) | `+9.2%` higher rebound at 120 Hz |
+| **Drop peak rebound height** | `1.1677 m` (`76,526` raw bits) | `1.1682 m` (`76,558` raw bits) | `+0.04%` (virtually identical) |
 | **Drop settle frame** | `53` (`0.883 s`) | `54` (`0.900 s`) | `60 Hz` settles 1 frame faster |
 | **Rock-crawl `+Z` progress** | `36.64 m` (`2,401,048` raw bits) | `35.67 m` (`2,337,603` raw bits) | `-2.6%` |
 | **Rock-crawl force-clamp frames** | `0` | `0` | Equal |
@@ -38,24 +40,24 @@ Measured by `python3 scripts/run-phys06-soak.py --bench` across three matched-du
 
 | Profile | Total (`3,600` frames) | Per `60 Hz` Frame | Share of `16.67 ms` Budget |
 |---|---|---|---|
-| **`60 Hz`** (`1` sub-step/frame) | `114.58 ms` | **`0.0318 ms`** | **`0.19%`** |
-| **`120 Hz`** (`2` sub-steps/frame) | `153.60 ms` | `0.0427 ms` | `0.26%` (`+34%` CPU cost) |
+| **`60 Hz`** (`1` sub-step/frame) | `116.19 ms` | **`0.0323 ms`** | **`0.19%`** |
+| **`120 Hz`** (`2` sub-steps/frame) | `241.30 ms` | `0.0670 ms` | `0.40%` (`2.07×` CPU cost) |
 
 ### 3. 1,000,000-Tick Mixed-Terrain Cross-Target Parity Soak (`60 Hz` Locked Profile)
 
 Autonomous deterministic ChaCha8 fuzzer applying extreme steering (`±1.0`), full throttle/reverse (`±1.0`), service brake, handbrake, and `2WD / 4WD / DiffLock` switching across a 7-biome walled arena (`Ground`, `Rock`, `Wood`, `Sand`, `Snow`, `Mud`, `Ice`):
 
-- **Ticks executed:** `1,000,000` (`3,712,970` grounded wheel-ticks = `92.8%` active tire contact; `34,249` drivetrain switches)
+- **Ticks executed:** `1,000,000` (`3,746,355` grounded wheel-ticks = `93.7%` active tire contact)
 - **Saturation faults:** `0`
 - **Invariant violations:** `0`
-- **Bit-exact `state_hash`:** `669d9706622217134f7a44feb1b539130e4115828bc29bc0f79f048192253627`
-- **Bit-exact `chain_hash`:** `89401a252b7b6230c43856ded24703ab55dd4b00941c141232349cb3138c0109`
-- **Verified targets:** `aarch64-macos` (`24.95 s`), zero-import `wasm32-unknown-unknown` (`33.94 s`, `0` WASM imports, `125,934` bytes), and `x86_64-linux` + `wasmtime` gated in `.github/workflows/ci.yml`.
+- **Bit-exact `state_hash`:** `067c1df2d63e77040298bb5a5b64f1942da378b4ffb83fe91bcbd71fe79f2f38`
+- **Bit-exact `chain_hash`:** `66705ff7ce722a072a2f5b8736b7d960c803bc6f6bddf8ab09604194f3c2d88d`
+- **Verified targets:** `aarch64-macos`, zero-import `wasm32-unknown-unknown` (`0` WASM imports, `125,976` bytes), and `x86_64-linux` + `wasmtime` gated in `.github/workflows/ci.yml`.
 
 ## Decision
 
 1. **Lock `FIXED_DT` at `60 Hz` (`LOCKED_SUBSTEP_RATE = SubstepRate::Hz60`, `FIXED_DT_HZ = 60`, `FIXED_DT = Fixed::from_bits(1_092)`, `16_667 us` per tick).**
-   - `60 Hz` preserves full `I16F16` dynamic range on per-tick² force/torque/gravity terms (avoiding the `1/4` bit-precision shrink required by `120 Hz`), settles equally fast with lower drop rebound, uses `0.19%` of the `16.67 ms` WASM frame budget, and keeps 10-minute `.tape` replays at `36,000` ticks within the `15–50 KB` size budget.
+   - `60 Hz` preserves full `I16F16` dynamic range on per-tick² force/torque/gravity terms (avoiding the `1/4` bit-precision shrink required by `120 Hz`), settles equally fast with virtually identical rebound (`+0.04%`), uses half the WASM CPU (`0.19%` vs. `0.40%` of the `16.67 ms` budget), and keeps 10-minute `.tape` replays at `36,000` ticks within the `15–50 KB` size budget.
    - Native `120 Hz` Metal presentation (`ADR-0001`) renders smoothly via read-only visual interpolation over the locked `60 Hz` deterministic simulation core.
 2. **Retain `SubstepRate::Hz120` and `sxs_config_for_rate(SubstepRate::Hz120)`** as an empirically verified optional profile for future high-speed games that opt into `120 Hz` sub-stepping.
 3. **Gate the 1,000,000-tick cross-target SxS parity soak in CI** across `aarch64-macos`, `x86_64-linux`, and `wasm32` (`wasmtime`) with zero hash divergence and zero saturation/invariant faults.

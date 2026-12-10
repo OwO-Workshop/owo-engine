@@ -19,7 +19,7 @@ mod native {
 
     use owo_engine_sim::{
         FIXED_DT, FIXED_DT_HZ, LOCKED_SUBSTEP_RATE, PHYS06_SOAK_DEFAULT_TICKS, PHYS06_SOAK_SEED,
-        SubstepRate, SubstepStabilityMetrics, TimestepConfig, hex_encode_32, run_phys06_soak,
+        SubstepRate, SubstepStabilityMetrics, hex_encode_32, run_phys06_soak,
         run_substep_stability_bench,
     };
 
@@ -35,13 +35,12 @@ mod native {
             backend: String,
             out_path: Option<PathBuf>,
         },
-        ValidateRate(u16),
         Help,
     }
 
     fn usage() {
         eprintln!(
-            "Usage:\n  phys06_soak --bench [--out <file.json>]\n  phys06_soak --soak [--rate <60|120>] [--ticks <N>] [--seed <u64>] [--target <name>] [--backend <name>] [--out <file.json>]\n  phys06_soak --validate-rate <hz>"
+            "Usage:\n  phys06_soak --bench [--out <file.json>]\n  phys06_soak --soak [--rate <60|120>] [--ticks <N>] [--seed <u64>] [--target <name>] [--backend <name>] [--out <file.json>]"
         );
     }
 
@@ -65,7 +64,6 @@ mod native {
 
         let mut is_bench = false;
         let mut is_soak = false;
-        let mut validate_rate: Option<u16> = None;
         let mut rate = LOCKED_SUBSTEP_RATE;
         let mut ticks = PHYS06_SOAK_DEFAULT_TICKS;
         let mut seed = PHYS06_SOAK_SEED;
@@ -79,14 +77,6 @@ mod native {
                 "-h" | "--help" => return Ok(Mode::Help),
                 "--bench" => is_bench = true,
                 "--soak" => is_soak = true,
-                "--validate-rate" => {
-                    i += 1;
-                    let val = args.get(i).ok_or("--validate-rate requires a u16 Hz")?;
-                    validate_rate = Some(
-                        val.parse::<u16>()
-                            .map_err(|_| format!("invalid --validate-rate value: {val}"))?,
-                    );
-                }
                 "--rate" => {
                     i += 1;
                     let val = args.get(i).ok_or("--rate requires 60 or 120")?;
@@ -127,15 +117,13 @@ mod native {
             i += 1;
         }
 
-        let modes = u8::from(is_bench) + u8::from(is_soak) + u8::from(validate_rate.is_some());
+        let modes = u8::from(is_bench) + u8::from(is_soak);
         if modes != 1 {
-            return Err("specify exactly one of --bench, --soak, or --validate-rate".to_string());
+            return Err("specify exactly one of --bench or --soak".to_string());
         }
 
         if is_bench {
             Ok(Mode::Bench { out_path })
-        } else if let Some(hz) = validate_rate {
-            Ok(Mode::ValidateRate(hz))
         } else {
             Ok(Mode::Soak {
                 rate,
@@ -216,28 +204,17 @@ mod native {
                 usage();
                 ExitCode::SUCCESS
             }
-            Mode::ValidateRate(hz) => match SubstepRate::from_hz(hz) {
-                Ok(r) => {
-                    let cfg = TimestepConfig::for_rate(r);
-                    println!(
-                        "{{\"status\":\"ok\",\"rate_hz\":{},\"dt_bits\":{},\"dt_micros\":{},\"max_substeps_per_frame\":{}}}",
-                        cfg.rate().hz(),
-                        cfg.dt_fixed().to_bits(),
-                        cfg.dt_micros(),
-                        cfg.max_substeps_per_frame(),
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("phys06_soak: invalid rate: {err}");
-                    ExitCode::from(2)
-                }
-            },
             Mode::Bench { out_path } => {
                 let m60 = run_substep_stability_bench(SubstepRate::Hz60);
                 let m120 = run_substep_stability_bench(SubstepRate::Hz120);
+                let ok = m60.invariant_violations == 0
+                    && m60.saturation_faults == 0
+                    && m120.invariant_violations == 0
+                    && m120.saturation_faults == 0;
+                let status = if ok { "ok" } else { "failed" };
                 let payload = format!(
-                    "{{\n  \"status\": \"ok\",\n  \"locked_rate_hz\": {},\n  \"locked_fixed_dt_bits\": {},\n  \"profiles\": [\n{},\n{}\n  ]\n}}\n",
+                    "{{\n  \"status\": \"{}\",\n  \"locked_rate_hz\": {},\n  \"locked_fixed_dt_bits\": {},\n  \"profiles\": [\n{},\n{}\n  ]\n}}\n",
+                    status,
                     FIXED_DT_HZ,
                     FIXED_DT.to_bits(),
                     metrics_json(m60),
@@ -250,11 +227,7 @@ mod native {
                     return ExitCode::from(2);
                 }
                 print!("{payload}");
-                if m60.invariant_violations != 0
-                    || m60.saturation_faults != 0
-                    || m120.invariant_violations != 0
-                    || m120.saturation_faults != 0
-                {
+                if !ok {
                     return ExitCode::from(1);
                 }
                 ExitCode::SUCCESS

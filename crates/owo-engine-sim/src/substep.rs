@@ -40,7 +40,7 @@ pub const PHYS06_SOAK_DEFAULT_TICKS: u64 = 1_000_000;
 pub const PHYS06_SOAK_SEED: u64 = 0x5048_5953_3036_534B;
 
 /// Canonical 32-byte `map_hash` for the `PHYS-06` mixed-terrain soak arena.
-pub const PHYS06_SOAK_MAP_HASH: [u8; 32] = [
+const PHYS06_SOAK_MAP_HASH: [u8; 32] = [
     0x50, 0x48, 0x59, 0x53, 0x30, 0x36, 0x53, 0x4f, 0x41, 0x4b, 0x4d, 0x41, 0x50, 0x56, 0x31, 0x00,
     0x6f, 0x77, 0x6f, 0x5f, 0x73, 0x78, 0x73, 0x5f, 0x31, 0x6d, 0x5f, 0x73, 0x6f, 0x61, 0x6b, 0x06,
 ];
@@ -499,10 +499,11 @@ pub fn build_phys06_mixed_terrain_bvh() -> StaticBvh {
     StaticBvh::build(&tris).expect("build PHYS-06 mixed terrain BVH")
 }
 
-/// Audit one tick of `SxsState` for saturation faults and physics invariant violations.
+/// Audit one tick of `SxsState` for saturation faults and physics invariant violations
+/// inside the `PHYS-06` `±64 m` arena.
 ///
 /// Returns `(saturation_fault, invariant_violation)`.
-pub fn audit_sxs_state(sxs: &SxsState, cfg: &SxsConfig) -> (bool, bool) {
+fn audit_sxs_state(sxs: &SxsState, cfg: &SxsConfig) -> (bool, bool) {
     let mut sat = false;
     let mut inv = false;
 
@@ -589,6 +590,7 @@ pub fn run_substep_stability_bench(rate: SubstepRate) -> SubstepStabilityMetrics
     let mut drop_bump_stop_frames = 0u32;
     let mut drop_peak_rebound_y_bits = 0i32;
     let mut drop_hit_ground = false;
+    let mut drop_rebounding = false;
     let mut drop_settle_frame = 180u32;
     let mut settled_streak = 0u32;
     let settle_vel_thresh = if rate == SubstepRate::Hz120 { 64 } else { 128 };
@@ -619,14 +621,19 @@ pub fn run_substep_stability_bench(rate: SubstepRate) -> SubstepStabilityMetrics
             drop_hit_ground = true;
         }
         if drop_hit_ground {
-            let y_bits = drop_sxs
-                .chassis
-                .position()
-                .y
-                .to_fixed_saturating()
-                .to_bits();
-            if y_bits > drop_peak_rebound_y_bits {
-                drop_peak_rebound_y_bits = y_bits;
+            if drop_sxs.chassis.velocity().y >= Fixed::ZERO {
+                drop_rebounding = true;
+            }
+            if drop_rebounding {
+                let y_bits = drop_sxs
+                    .chassis
+                    .position()
+                    .y
+                    .to_fixed_saturating()
+                    .to_bits();
+                if y_bits > drop_peak_rebound_y_bits {
+                    drop_peak_rebound_y_bits = y_bits;
+                }
             }
             if report.grounded_wheels == 4
                 && drop_sxs.chassis.velocity().y.to_bits().abs() <= settle_vel_thresh
@@ -782,7 +789,7 @@ pub fn run_substep_stability_bench(rate: SubstepRate) -> SubstepStabilityMetrics
 /// POD `World` for the `PHYS-06` 1,000,000-tick autonomous extreme-input SxS parity soak.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
-pub struct Phys06SoakWorld {
+struct Phys06SoakWorld {
     pub header: SimHeader,
     pub sxs: SxsState,
     pub current_input: SxsInput,
@@ -823,9 +830,9 @@ impl Phys06SoakWorld {
 }
 
 /// Runtime context passed into [`Phys06SoakWorld::step`].
-pub struct Phys06SoakStepCtx {
-    pub bvh: StaticBvh,
-    pub config: SxsConfig,
+struct Phys06SoakStepCtx {
+    bvh: StaticBvh,
+    config: SxsConfig,
 }
 
 impl World for Phys06SoakWorld {
@@ -865,7 +872,7 @@ impl World for Phys06SoakWorld {
             let steer = match (w0 >> 11) & 3 {
                 0 => Fixed::ONE.saturating_neg(),
                 1 => Fixed::ONE,
-                2 => Fixed::from_bits(i32::from(i16::try_from(w1 & 0xFFFF).unwrap_or(0))),
+                2 => Fixed::from_bits(i32::from(u16::try_from(w1 & 0xFFFF).unwrap_or(0)) - 32_768),
                 _ => Fixed::ZERO,
             };
             let next_mode = match (w0 >> 13) % 3 {
