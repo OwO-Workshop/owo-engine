@@ -9,8 +9,7 @@
 //! - 1:1 execution parity with `bin/owo engine <action>` through `command.invoke`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -25,11 +24,10 @@ use crate::abilities::{
     ENGINE_SERVICE_ID, EngineToolSpec, engine_tool_specs, find_tool_by_mcp_name,
 };
 use crate::control::{DAEMON_VERSION, DaemonState, dispatch_request};
+use crate::engine_ops::build_approval_preview;
 use crate::error::DaemonError;
-use crate::limits::{
-    MAX_COMMAND_TIMEOUT_MS, MAX_CONFIG_BYTES, MAX_RPC_FRAME_BYTES, contains_secret_pattern,
-};
-use crate::paths::reject_traversal_or_control;
+use crate::limits::{MAX_COMMAND_TIMEOUT_MS, MAX_RPC_FRAME_BYTES, contains_secret_pattern};
+use crate::paths::{read_secure_toml_file, reject_traversal_or_control};
 
 /// Opt-in policy mode for `services.engine` (`~/.config/owo/mcp-policy.toml`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,24 +45,23 @@ pub enum McpPolicyMode {
     Deny,
 }
 
-impl McpPolicyMode {
-    /// Strictness rank used when merging overlapping overrides (`Deny > PromptUser > ReadOnly > Allow`).
-    #[must_use]
-    const fn strictness_rank(self) -> u8 {
-        match self {
-            Self::Allow => 0,
-            Self::ReadOnly => 1,
-            Self::PromptUser => 2,
-            Self::Deny => 3,
-        }
-    }
+/// Normative per-action decision (`mcp-policy.schema.json` `#/$defs/actionDecision`):
+/// excludes `read-only`, which is only valid at the service tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ActionDecision {
+    Allow,
+    PromptUser,
+    #[serde(alias = "off")]
+    Deny,
+}
 
-    #[must_use]
-    const fn stricter(self, other: Self) -> Self {
-        if self.strictness_rank() >= other.strictness_rank() {
-            self
-        } else {
-            other
+impl From<ActionDecision> for McpPolicyMode {
+    fn from(value: ActionDecision) -> Self {
+        match value {
+            ActionDecision::Allow => Self::Allow,
+            ActionDecision::PromptUser => Self::PromptUser,
+            ActionDecision::Deny => Self::Deny,
         }
     }
 }
@@ -78,6 +75,17 @@ pub enum PolicyDecision {
     PromptUser,
     /// Block execution fail-closed with `POLICY_DENIED` and the given reason.
     Deny(String),
+}
+
+impl PolicyDecision {
+    #[must_use]
+    const fn strictness_rank(&self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::PromptUser => 1,
+            Self::Deny(_) => 2,
+        }
+    }
 }
 
 /// Active MCP policy for `services.engine`, loaded from `~/.config/owo/mcp-policy.toml`
@@ -106,7 +114,7 @@ struct RawMcpPolicyFile {
     #[serde(default)]
     services: BTreeMap<String, toml::Value>,
     #[serde(default)]
-    actions: BTreeMap<String, McpPolicyMode>,
+    actions: BTreeMap<String, ActionDecision>,
     #[serde(default)]
     #[allow(dead_code)]
     profiles: Option<BTreeMap<String, toml::Value>>,
@@ -121,7 +129,7 @@ struct RawServiceEnginePolicy {
     #[serde(default)]
     mode: Option<McpPolicyMode>,
     #[serde(default)]
-    actions: BTreeMap<String, McpPolicyMode>,
+    actions: BTreeMap<String, ActionDecision>,
     #[serde(default)]
     tool_overrides: BTreeMap<String, McpPolicyMode>,
     #[serde(default)]
@@ -148,7 +156,7 @@ impl McpPolicy {
     /// Parses and validates `mcp-policy.toml` content, extracting the active `services.engine` policy.
     ///
     /// Fails closed on `RULE-036` secrets, malformed TOML, unsupported `schema_version`,
-    /// `fail_closed_on_invalid = false`, or unknown fields.
+    /// `fail_closed_on_invalid = false`, invalid key patterns, or unknown fields.
     pub fn parse_toml(raw: &str) -> Result<Self, DaemonError> {
         if contains_secret_pattern(raw) {
             return Err(DaemonError::SecretRejected("mcp-policy.toml".into()));
@@ -170,6 +178,25 @@ impl McpPolicy {
             });
         }
 
+        // Validate normative key patterns per mcp-policy.schema.json.
+        for service_id in parsed.services.keys() {
+            if !is_valid_service_id(service_id) {
+                return Err(DaemonError::ConfigValidation {
+                    field: format!("services.{service_id}"),
+                    reason: "invalid service_id pattern (expected ^[a-z0-9][a-z0-9_-]{0,31}$)"
+                        .into(),
+                });
+            }
+        }
+        for action_key in parsed.actions.keys() {
+            if !is_valid_wire_action_key(action_key) {
+                return Err(DaemonError::ConfigValidation {
+                    field: format!("actions.{action_key}"),
+                    reason: "invalid wire tool name (expected ^owo_[a-z0-9]+_[a-z0-9_]+$)".into(),
+                });
+            }
+        }
+
         let engine_raw: RawServiceEnginePolicy = match parsed.services.get(ENGINE_SERVICE_ID) {
             Some(val) => val.clone().try_into().map_err(|err| {
                 DaemonError::ConfigParse(format!(
@@ -188,8 +215,14 @@ impl McpPolicy {
 
         // Merge [services.engine.actions] (keyed by action name, e.g. `baseline_update`)
         for (action, decision) in engine_raw.actions {
+            if !is_valid_action_name(&action) {
+                return Err(DaemonError::ConfigValidation {
+                    field: format!("services.engine.actions.{action}"),
+                    reason: "invalid action name (expected ^[a-z][a-z0-9_]{0,63}$)".into(),
+                });
+            }
             let key = normalize_engine_tool_key(&action);
-            merge_override(&mut tool_overrides, key, decision);
+            merge_override(&mut tool_overrides, key, decision.into());
         }
 
         // Merge [services.engine.tool_overrides] (accepts mcp_name, command, or action suffix)
@@ -201,7 +234,7 @@ impl McpPolicy {
         // Merge top-level [actions] entries targeting `owo_engine_*` (stricter wins)
         for (tool, decision) in parsed.actions {
             if tool.starts_with("owo_engine_") {
-                merge_override(&mut tool_overrides, tool, decision);
+                merge_override(&mut tool_overrides, tool, decision.into());
             }
         }
 
@@ -222,61 +255,7 @@ impl McpPolicy {
     /// symlinks, non-regular files, TOCTOU inode swaps, non-`0600` permissions, oversized files
     /// (`> 256 KiB`), and `RULE-036` secret literals.
     pub fn load_from_file(path: &Path) -> Result<Self, DaemonError> {
-        reject_traversal_or_control(path)?;
-        let lstat = fs::symlink_metadata(path)
-            .map_err(|err| DaemonError::io(format!("lstat {}", path.display()), err))?;
-        if lstat.file_type().is_symlink() {
-            return Err(DaemonError::SymlinkRefused(path.to_path_buf()));
-        }
-        if !lstat.is_file() {
-            return Err(DaemonError::InvalidPath {
-                path: path.display().to_string(),
-                reason: "mcp-policy.toml path is not a regular file".into(),
-            });
-        }
-
-        let file = File::open(path)
-            .map_err(|err| DaemonError::io(format!("open {}", path.display()), err))?;
-        let fstat = file
-            .metadata()
-            .map_err(|err| DaemonError::io(format!("fstat {}", path.display()), err))?;
-        if !fstat.is_file() {
-            return Err(DaemonError::InvalidPath {
-                path: path.display().to_string(),
-                reason: "opened mcp-policy.toml target is not a regular file".into(),
-            });
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
-                return Err(DaemonError::SymlinkRefused(path.to_path_buf()));
-            }
-            let mode = fstat.mode() & 0o7777;
-            if mode & 0o077 != 0 {
-                return Err(DaemonError::InsecurePermissions {
-                    path: path.to_path_buf(),
-                    mode,
-                    reason: "mcp-policy.toml exposes group or world permission bits (must be 0600)"
-                        .into(),
-                });
-            }
-        }
-
-        let mut buf = Vec::new();
-        file.take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|err| DaemonError::io(format!("read {}", path.display()), err))?;
-        if buf.len() > MAX_CONFIG_BYTES {
-            return Err(DaemonError::LimitExceeded {
-                limit: "mcp_policy_toml_bytes",
-                actual: buf.len(),
-                max: MAX_CONFIG_BYTES,
-            });
-        }
-        let raw = String::from_utf8(buf).map_err(|err| {
-            DaemonError::ConfigParse(format!("mcp-policy.toml is not valid UTF-8: {err}"))
-        })?;
+        let raw = read_secure_toml_file(path, "mcp-policy.toml", "mcp_policy_toml_bytes")?;
         Self::parse_toml(&raw)
     }
 
@@ -294,6 +273,9 @@ impl McpPolicy {
 
     /// Evaluates `spec` against this policy with precedence:
     /// `tool_denylist` > `tool_overrides` > `self.mode`.
+    ///
+    /// When multiple override keys match the same tool, the strictest effective
+    /// [`PolicyDecision`] wins (`Deny > PromptUser > Allow`).
     #[must_use]
     pub fn evaluate(&self, spec: &EngineToolSpec) -> PolicyDecision {
         let action_suffix = spec.command.strip_prefix("engine.").unwrap_or(spec.command);
@@ -308,19 +290,58 @@ impl McpPolicy {
             ));
         }
 
-        let mut matched_override: Option<McpPolicyMode> = None;
+        let mut strictest_override: Option<PolicyDecision> = None;
         for key in [spec.mcp_name, spec.command, action_suffix] {
             if let Some(&override_mode) = self.tool_overrides.get(key) {
-                matched_override = Some(match matched_override {
-                    Some(prev) => prev.stricter(override_mode),
-                    None => override_mode,
+                let candidate = evaluate_mode_for_spec(override_mode, spec);
+                strictest_override = Some(match strictest_override {
+                    Some(prev) if prev.strictness_rank() >= candidate.strictness_rank() => prev,
+                    _ => candidate,
                 });
             }
         }
 
-        let effective_mode = matched_override.unwrap_or(self.mode);
-        evaluate_mode_for_spec(effective_mode, spec)
+        strictest_override.unwrap_or_else(|| evaluate_mode_for_spec(self.mode, spec))
     }
+}
+
+fn is_valid_service_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn is_valid_action_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_valid_wire_action_key(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("owo_") else {
+        return false;
+    };
+    let Some((svc, act)) = rest.split_once('_') else {
+        return false;
+    };
+    !svc.is_empty()
+        && svc
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !act.is_empty()
+        && act
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn normalize_engine_tool_key(raw: &str) -> String {
@@ -336,12 +357,33 @@ fn normalize_engine_tool_key(raw: &str) -> String {
 fn merge_override(
     overrides: &mut BTreeMap<String, McpPolicyMode>,
     key: String,
-    decision: McpPolicyMode,
+    incoming: McpPolicyMode,
 ) {
+    let spec_opt = find_tool_by_mcp_name(&key);
     overrides
         .entry(key)
-        .and_modify(|existing| *existing = existing.stricter(decision))
-        .or_insert(decision);
+        .and_modify(|existing| {
+            let keep_incoming = match spec_opt {
+                Some(spec) => {
+                    evaluate_mode_for_spec(incoming, spec).strictness_rank()
+                        > evaluate_mode_for_spec(*existing, spec).strictness_rank()
+                }
+                None => fallback_mode_rank(incoming) > fallback_mode_rank(*existing),
+            };
+            if keep_incoming {
+                *existing = incoming;
+            }
+        })
+        .or_insert(incoming);
+}
+
+const fn fallback_mode_rank(mode: McpPolicyMode) -> u8 {
+    match mode {
+        McpPolicyMode::Allow => 0,
+        McpPolicyMode::ReadOnly => 1,
+        McpPolicyMode::PromptUser => 2,
+        McpPolicyMode::Deny => 3,
+    }
 }
 
 fn evaluate_mode_for_spec(mode: McpPolicyMode, spec: &EngineToolSpec) -> PolicyDecision {
@@ -421,8 +463,42 @@ pub fn invoke_mcp_tool(
     approval_token: Option<String>,
 ) -> Result<Map<String, Value>, ErrorObject> {
     let (spec, decision) = evaluate_mcp_tool(policy, tool_name)?;
-    if let PolicyDecision::Deny(reason) = decision {
-        return Err(ErrorObject::new(ErrorCode::PolicyDenied, reason));
+    match decision {
+        PolicyDecision::Deny(reason) => {
+            return Err(ErrorObject::new(ErrorCode::PolicyDenied, reason));
+        }
+        PolicyDecision::PromptUser
+            if matches!(
+                state.mcp_policy_snapshot().evaluate(spec),
+                PolicyDecision::Allow
+            ) =>
+        {
+            match approval_token.as_deref() {
+                None => {
+                    let preview = build_approval_preview(spec.command, &arguments);
+                    let card = state.approvals.stage(spec.command, &arguments, preview);
+                    let mut data = Map::new();
+                    data.insert("command".into(), Value::String(card.command.clone()));
+                    data.insert("args_digest".into(), Value::String(card.args_digest));
+                    data.insert("preview".into(), card.preview);
+                    return Err(ErrorObject::new(
+                        ErrorCode::ApprovalRequired,
+                        format!(
+                            "command `{}` requires human confirmation via Pillar 5 Micro-Approval Card",
+                            spec.command
+                        ),
+                    )
+                    .with_approval_id(card.approval_id)
+                    .with_data(data));
+                }
+                Some(token) => {
+                    let _ = state
+                        .approvals
+                        .verify_and_consume(token, spec.command, &arguments)?;
+                }
+            }
+        }
+        PolicyDecision::Allow | PolicyDecision::PromptUser => {}
     }
     let params = build_invoke_params(spec.command, arguments, approval_token);
     dispatch_request("command.invoke", params, state)

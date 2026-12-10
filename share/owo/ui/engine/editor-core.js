@@ -1146,6 +1146,10 @@
         danger: action === 'config_write',
         status: 'pending',
       };
+      if (byId.has(approvalId)) {
+        const existingIdx = order.indexOf(approvalId);
+        if (existingIdx !== -1) order.splice(existingIdx, 1);
+      }
       byId.set(approvalId, card);
       order.push(approvalId);
       while (order.length > MAX_APPROVAL_CARDS) {

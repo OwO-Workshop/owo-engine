@@ -52,8 +52,6 @@ pub struct EngineToolSpec {
     pub description: &'static str,
     /// Pillar 5 risk tier (`ReadOnly`, `Write`, or `Privileged`).
     pub risk_tier: RiskTier,
-    /// Whether Pillar 5 Micro-Approval Card confirmation is mandatory.
-    pub requires_approval: bool,
     /// Strict argument/flag definitions (`additionalProperties: false`).
     pub args: &'static [ArgSpec],
 }
@@ -936,7 +934,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "",
         description: "Return live OwO Engine daemon health, Zone B1 status, and subsystems.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_EMPTY,
     },
     EngineToolSpec {
@@ -946,7 +943,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "",
         description: "Return OwO Engine daemon and protocol version metadata.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_EMPTY,
     },
     EngineToolSpec {
@@ -956,7 +952,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "get",
         description: "Return validated non-secret ~/.config/owo/engine.toml configuration.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_EMPTY,
     },
     // Pillar 5 Tier 1: Read-Only (8 CTRL-03 tools)
@@ -967,7 +962,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "query",
         description: "Inspect Scene IR entities and hierarchy.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_SCENE_QUERY,
     },
     EngineToolSpec {
@@ -977,7 +971,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "inspect",
         description: "Inspect a single entity's fixed-point components.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_ENTITY_INSPECT,
     },
     EngineToolSpec {
@@ -987,7 +980,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "validate",
         description: "Validate level grounding, static colliders, and PS1/N64 budgets.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_LEVEL_VALIDATE,
     },
     EngineToolSpec {
@@ -997,7 +989,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "run",
         description: "Execute a deterministic headless fixed-point simulation run.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_SIM_RUN,
     },
     EngineToolSpec {
@@ -1007,7 +998,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "verify",
         description: "Verify a deterministic .tape replay against expected state_hash/chain_hash.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_REPLAY_VERIFY,
     },
     EngineToolSpec {
@@ -1017,7 +1007,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "bisect",
         description: "Bisect replay divergence in O(log N) steps.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_REPLAY_BISECT,
     },
     EngineToolSpec {
@@ -1027,7 +1016,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "capture",
         description: "Capture a deterministic offscreen viewport frame.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_VIEWPORT_CAPTURE,
     },
     EngineToolSpec {
@@ -1037,7 +1025,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "summary",
         description: "Summarize opt-in local JSONL performance telemetry.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_TELEMETRY_SUMMARY,
     },
     // Pillar 5 Tier 2: Workspace Write (5 CTRL-03 tools)
@@ -1048,7 +1035,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "mutate",
         description: "Apply an undoable EditorCommand batch to the active Scene IR.",
         risk_tier: RiskTier::Write,
-        requires_approval: false,
         args: ARGS_SCENE_MUTATE,
     },
     EngineToolSpec {
@@ -1058,7 +1044,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "generate",
         description: "Generate a 256-entry 1D palette LUT.",
         risk_tier: RiskTier::Write,
-        requires_approval: false,
         args: ARGS_PALETTE_GENERATE,
     },
     EngineToolSpec {
@@ -1068,7 +1053,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "generate",
         description: "Generate a low-poly procedural mesh within PS1/N64 budgets.",
         risk_tier: RiskTier::Write,
-        requires_approval: false,
         args: ARGS_MESH_GENERATE,
     },
     EngineToolSpec {
@@ -1078,7 +1062,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "generate",
         description: "Generate a procedural audio patch.",
         risk_tier: RiskTier::Write,
-        requires_approval: false,
         args: ARGS_AUDIO_GENERATE,
     },
     EngineToolSpec {
@@ -1088,7 +1071,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "record-bot",
         description: "Record a deterministic bot .tape replay.",
         risk_tier: RiskTier::Write,
-        requires_approval: false,
         args: ARGS_TAPE_RECORD_BOT,
     },
     // Pillar 5 Tier 3: Privileged / opt-in prompt-user Micro-Approval Card (3 CTRL-03 tools)
@@ -1099,7 +1081,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "update",
         description: "Update golden visual/sim baselines (opt-in Micro-Approval Card under prompt-user).",
         risk_tier: RiskTier::Privileged,
-        requires_approval: false,
         args: ARGS_BASELINE_UPDATE,
     },
     EngineToolSpec {
@@ -1109,7 +1090,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "publish-wasm",
         description: "Publish a wasm32 web bundle (opt-in Micro-Approval Card under prompt-user).",
         risk_tier: RiskTier::Privileged,
-        requires_approval: false,
         args: ARGS_BUILD_PUBLISH_WASM,
     },
     EngineToolSpec {
@@ -1119,7 +1099,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "write",
         description: "Modify ~/.config/owo/engine.toml (opt-in Micro-Approval Card under prompt-user).",
         risk_tier: RiskTier::Privileged,
-        requires_approval: false,
         args: ARGS_CONFIG_WRITE,
     },
     // Pillar 5 Tier 1: Read-Only / Session (4 CTRL-04 Agent Play tools)
@@ -1130,7 +1109,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "start",
         description: "Start a live-watchable deterministic play session.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_PLAY_SESSION_START,
     },
     EngineToolSpec {
@@ -1140,7 +1118,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "observe",
         description: "Observe current play session state, viewport, and optional ghost .tape export.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_PLAY_OBSERVE,
     },
     EngineToolSpec {
@@ -1150,7 +1127,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "act",
         description: "Submit canonical InputSnapshot actions to an active play session.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_PLAY_ACT,
     },
     EngineToolSpec {
@@ -1160,7 +1136,6 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         cli_verb: "rewind",
         description: "Rewind or branch an active play session via snapshot ring buffer.",
         risk_tier: RiskTier::ReadOnly,
-        requires_approval: false,
         args: ARGS_PLAY_REWIND,
     },
 ];

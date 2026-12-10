@@ -316,6 +316,22 @@ owo_engine_build_publish_wasm = "deny"
             "schema_version = 1\nfail_closed_on_invalid = false\n",
         ),
         ("unknown_key", "schema_version = 1\nunknown_field = true\n"),
+        (
+            "action_read_only",
+            "schema_version = 1\n[services.engine.actions]\nconfig_write = \"read-only\"\n",
+        ),
+        (
+            "bad_service_id",
+            "schema_version = 1\n[services.INVALID_ID]\nmode = \"allow\"\n",
+        ),
+        (
+            "bad_action_key",
+            "schema_version = 1\n[actions]\nnot_owo_prefix = \"deny\"\n",
+        ),
+        (
+            "bad_engine_action",
+            "schema_version = 1\n[services.engine.actions]\nBAD_ACTION = \"deny\"\n",
+        ),
         ("secret", secret_payload.as_str()),
     ] {
         let p: PathBuf = base.join(format!("bad-{name}.toml"));
@@ -326,6 +342,23 @@ owo_engine_build_publish_wasm = "deny"
             "bad policy `{name}` must fail closed"
         );
     }
+
+    // 6. Overlapping overrides on a Write/Privileged tool: ReadOnly (= Deny) beats PromptUser.
+    let mut mixed_overrides = BTreeMap::new();
+    mixed_overrides.insert(
+        "owo_engine_config_write".to_owned(),
+        McpPolicyMode::ReadOnly,
+    );
+    mixed_overrides.insert("engine.config_write".to_owned(), McpPolicyMode::PromptUser);
+    let mixed = McpPolicy {
+        mode: McpPolicyMode::Allow,
+        tool_overrides: mixed_overrides,
+        tool_denylist: BTreeSet::new(),
+    };
+    assert!(matches!(
+        mixed.evaluate(find_tool_by_command("engine.config_write").expect("spec")),
+        PolicyDecision::Deny(_)
+    ));
 
     let _ = fs::remove_dir_all(&base);
 }

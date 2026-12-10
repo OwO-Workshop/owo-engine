@@ -409,8 +409,7 @@
               try {
                 if (rpcCall) {
                   await rpcCall(`/api/svc/engine/owo_engine_${card.action}`, {
-                    approved: true,
-                    approval_id: card.approval_id,
+                    approval_token: card.approval_id,
                   });
                 }
                 session.approvals.approve(card.approval_id);

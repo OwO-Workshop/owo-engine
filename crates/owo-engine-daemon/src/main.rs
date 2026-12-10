@@ -166,28 +166,32 @@ fn main() -> std::process::ExitCode {
         resolve_socket_path().ok()
     };
 
-    let policy_path = match mcp_policy_path {
+    let mcp_policy = match mcp_policy_path {
         Some(p) => {
-            if let Err(err) = reject_traversal_or_control(&p) {
-                eprintln!("error [{}]: {err}", err.code());
-                return ExitCode::FAILURE;
+            // Explicit --mcp-policy <path> fails closed if missing, malformed, or insecure.
+            match McpPolicy::load_from_file(&p) {
+                Ok(pol) => pol,
+                Err(err) => {
+                    eprintln!("error [{}]: {err}", err.code());
+                    return ExitCode::FAILURE;
+                }
             }
-            p
         }
-        None => match default_mcp_policy_path(None) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
+        None => {
+            let default_path = match default_mcp_policy_path(None) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match McpPolicy::load_or_default(&default_path) {
+                Ok(pol) => pol,
+                Err(err) => {
+                    eprintln!("error [{}]: {err}", err.code());
+                    return ExitCode::FAILURE;
+                }
             }
-        },
-    };
-
-    let mcp_policy = match McpPolicy::load_or_default(&policy_path) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("error [{}]: {err}", err.code());
-            return ExitCode::FAILURE;
         }
     };
 
