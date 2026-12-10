@@ -1541,12 +1541,15 @@ dependencies = [
 name = "owo-engine-daemon"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "notify",
  "owo-ctl",
  "owo-engine-asset",
+ "owo-engine-audio",
  "owo-engine-editor-ir",
  "owo-engine-math",
  "owo-engine-render",
+ "owo-engine-script",
  "owo-engine-sim",
  "serde",
  "serde_json",

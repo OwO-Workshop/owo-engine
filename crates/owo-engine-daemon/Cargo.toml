@@ -12,10 +12,13 @@ name = "owo-engined"
 path = "src/main.rs"
 
 [dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
 owo-engine-asset = { path = "../owo-engine-asset" }
+owo-engine-audio = { path = "../owo-engine-audio" }
 owo-engine-editor-ir = { path = "../owo-engine-editor-ir" }
 owo-engine-math = { path = "../owo-engine-math" }
 owo-engine-render = { path = "../owo-engine-render" }
+owo-engine-script = { path = "../owo-engine-script" }
 owo-engine-sim = { path = "../owo-engine-sim" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

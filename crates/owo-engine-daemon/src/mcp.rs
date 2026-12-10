@@ -530,7 +530,7 @@ pub fn confirm_approval_over_socket(
     call_socket_method(socket_path, "approval.confirm", params)
 }
 
-pub(crate) fn build_invoke_params(
+pub fn build_invoke_params(
     command: &str,
     arguments: Map<String, Value>,
     approval_token: Option<String>,
@@ -544,7 +544,7 @@ pub(crate) fn build_invoke_params(
     params
 }
 
-pub(crate) fn call_socket_method(
+pub fn call_socket_method(
     socket_path: &Path,
     method: &str,
     params: Map<String, Value>,

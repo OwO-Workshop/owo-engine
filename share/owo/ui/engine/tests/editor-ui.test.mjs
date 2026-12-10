@@ -392,21 +392,28 @@ test('tier1 (CTRL-06): editor UI invokes actions directly by default and opens a
   assert.equal(rpcHistory.length, 1);
   assert.equal(rpcHistory[0].endpoint, '/api/svc/engine/owo_engine_config_write');
 
-  // Opt-in prompt-user: daemon returns APPROVAL_REQUIRED -> opens modal -> retries with approval_token.
-  let attempt = 0;
+  // Opt-in prompt-user: daemon returns APPROVAL_REQUIRED -> opens modal -> calls approval.confirm then command.invoke with approval_token.
+  const promptCalls = [];
   const prompted = await core.invokeEngineActionWithApproval(
     'baseline_update',
     { target: 'sxs_01' },
     {
       approvals: session.approvals,
-      rpcCall: async (_endpoint, body) => {
-        attempt += 1;
-        if (attempt === 1) {
+      rpcCall: async (endpoint, body) => {
+        promptCalls.push({ endpoint, body });
+        if (promptCalls.length === 1) {
           const err = new Error('APPROVAL_REQUIRED');
           err.code = 'APPROVAL_REQUIRED';
           err.approval_id = 'apr_daemon_0001';
           throw err;
         }
+        if (endpoint === '/api/svc/engine/approval.confirm') {
+          assert.deepEqual(body, { approval_id: 'apr_daemon_0001' });
+          return { approval_id: 'apr_daemon_0001', confirmed: true };
+        }
+        assert.equal(endpoint, '/api/svc/engine/command.invoke');
+        assert.equal(body.command, 'engine.baseline_update');
+        assert.deepEqual(body.arguments, { target: 'sxs_01' });
         assert.equal(body.approval_token, 'apr_daemon_0001');
         return { updated: true };
       },
@@ -418,8 +425,38 @@ test('tier1 (CTRL-06): editor UI invokes actions directly by default and opens a
   );
   assert.equal(prompted.status, 'approved');
   assert.equal(modalCalls, 1);
+  assert.equal(promptCalls.length, 3);
+  assert.equal(promptCalls[1].endpoint, '/api/svc/engine/approval.confirm');
+  assert.equal(promptCalls[2].endpoint, '/api/svc/engine/command.invoke');
   assert.equal(prompted.card.approval_id, 'apr_daemon_0001');
   assert.equal(session.approvals.get('apr_daemon_0001').status, 'consumed');
+
+  // Opt-in prompt-user denied: calls approval.deny with { approval_id }.
+  const denyCalls = [];
+  const denied = await core.invokeEngineActionWithApproval(
+    'config_write',
+    { toml: 'schema_version = 1\n' },
+    {
+      approvals: session.approvals,
+      rpcCall: async (endpoint, body) => {
+        denyCalls.push({ endpoint, body });
+        if (denyCalls.length === 1) {
+          const err = new Error('APPROVAL_REQUIRED');
+          err.code = 'APPROVAL_REQUIRED';
+          err.approval_id = 'apr_daemon_0002';
+          throw err;
+        }
+        assert.equal(endpoint, '/api/svc/engine/approval.deny');
+        assert.deepEqual(body, { approval_id: 'apr_daemon_0002' });
+        return { approval_id: 'apr_daemon_0002', denied: true };
+      },
+      confirmApproval: async () => false,
+    }
+  );
+  assert.equal(denied.status, 'denied');
+  assert.equal(denyCalls.length, 2);
+  assert.equal(denyCalls[1].endpoint, '/api/svc/engine/approval.deny');
+  assert.equal(session.approvals.get('apr_daemon_0002').status, 'denied');
 
   // Opt-in deny: POLICY_DENIED propagates without opening modal.
   await assert.rejects(

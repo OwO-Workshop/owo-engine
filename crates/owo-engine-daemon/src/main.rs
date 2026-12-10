@@ -214,6 +214,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    server.state().set_config_path(cfg_path);
 
     if let Err(err) = server.run() {
         eprintln!("error [{}]: {err}", err.code());
