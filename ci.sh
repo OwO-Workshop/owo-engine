@@ -32,7 +32,7 @@ Options:
   --list-workspaces           Print discovered workspaces (one per line) and exit 0
   --workspace <selector>      Target workspace: all (default), root, or games/<name>
   --only <stage>              Run a single stage: all (default), fmt, clippy, test,
-                              wasm, parity, visual
+                              wasm, parity, visual, ratchet
   --repo-root <dir>           Override repository root (default: directory of ci.sh)
   --dry-run-hooks             Run parity and visual hooks in dry-run fixture mode
   --strict-hooks              Fail closed if live wasmtime or visual runner is absent
@@ -109,8 +109,8 @@ if [[ "$DRY_RUN_HOOKS" -eq 1 && "$STRICT_HOOKS" -eq 1 ]]; then
 fi
 
 case "$ONLY_STAGE" in
-  all|fmt|clippy|test|wasm|parity|visual) ;;
-  *) die "invalid --only stage: $ONLY_STAGE (expected all|fmt|clippy|test|wasm|parity|visual)" 2 ;;
+  all|fmt|clippy|test|wasm|parity|visual|ratchet) ;;
+  *) die "invalid --only stage: $ONLY_STAGE (expected all|fmt|clippy|test|wasm|parity|visual|ratchet)" 2 ;;
 esac
 
 if [[ "$WORKSPACE_FILTER" != "all" && "$WORKSPACE_FILTER" != "root" ]]; then
@@ -383,8 +383,25 @@ run_workspace() {
   fi
 }
 
+run_ratchet_check() {
+  local checker="${SCRIPT_DIR}/scripts/check-override-ratchet.py"
+  [[ -f "$checker" ]] || die "missing override ratchet checker: ${checker}" 1
+  python3 "$checker" --repo-root "$REPO_ROOT"
+  printf 'ci.sh: [ratchet] PASS\n'
+}
+
+if [[ "$ONLY_STAGE" == "ratchet" ]]; then
+  run_ratchet_check
+  printf 'ci.sh: ALL CHECKS PASS (repo-wide ratchet)\n'
+  exit 0
+fi
+
 for ws in "${SELECTED_WORKSPACES[@]}"; do
   run_workspace "$ws"
 done
+
+if should_run "ratchet" && [[ "$REPO_ROOT" == "$SCRIPT_DIR" || -f "${REPO_ROOT}/scripts/override-ceiling.json" ]]; then
+  run_ratchet_check
+fi
 
 printf 'ci.sh: ALL CHECKS PASS (%d workspace(s))\n' "${#SELECTED_WORKSPACES[@]}"
