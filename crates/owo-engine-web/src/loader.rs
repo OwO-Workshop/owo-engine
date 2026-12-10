@@ -7,6 +7,12 @@
 /// Thin ES module browser host shim for dual-WASM WebGPU/WebGL2 dispatch.
 pub const BOOT_LOADER_JS: &str = include_str!("../web/loader.js");
 
+/// Minimal strict-CSP external module entry (`boot.js`) that invokes `loader.js`.
+pub const BOOT_JS: &str = include_str!("../web/boot.js");
+
+/// Minimal strict-CSP dark full-viewport stylesheet (`shell.css`).
+pub const SHELL_CSS: &str = include_str!("../web/shell.css");
+
 /// Minimal static HTML shell for shipped `dist/index.html`.
 pub const INDEX_HTML: &str = include_str!("../web/index.html");
 

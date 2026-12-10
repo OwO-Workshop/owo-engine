@@ -21,8 +21,8 @@ pub use hud::{
     HUD_USER_SLOT_OFFSET, HudBridge, HudError, HudSlot,
 };
 pub use loader::{
-    BOOT_LOADER_JS, INDEX_HTML, MAX_WEBGPU_BROTLI_BYTES, WEBGL_WASM_FILENAME, WEBGPU_WASM_FILENAME,
-    WasmBackendKind, current_build_backend, select_backend,
+    BOOT_JS, BOOT_LOADER_JS, INDEX_HTML, MAX_WEBGPU_BROTLI_BYTES, SHELL_CSS, WEBGL_WASM_FILENAME,
+    WEBGPU_WASM_FILENAME, WasmBackendKind, current_build_backend, select_backend,
 };
 pub use shell::{ShellReplayState, WebShell};
 #[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]

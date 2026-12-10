@@ -17,17 +17,24 @@
 <body class="owo-editor-body">
   <header class="owo-editor-topbar" role="banner">
     <div class="owo-topbar-group">
-      <span class="owo-brand-mark" aria-hidden="true">OwO</span>
-      <h1 class="owo-editor-title">OwO Engine</h1>
-      <span id="viewport-path-badge" class="owo-pill owo-pill-ok" title="ADR-0001 locked viewport path">
-        Path B · 120 Hz Metal Stage · Strict CSP
+      <span
+        id="viewport-path-badge"
+        class="owo-pill owo-pill--happy"
+        title="ADR-0001 locked viewport path: Path B · 120 Hz Metal Stage · Strict CSP"
+      >
+        Path B · 120 Hz
+      </span>
+      <span id="parity-status-badge" class="owo-pill owo-pill--idle" title="1:1 CLI / MCP / UI EditorCommand parity">
+        Rev 0 · Parity Synced
       </span>
     </div>
 
     <div class="owo-topbar-group" role="toolbar" aria-label="3D Gizmo Controls">
-      <button type="button" class="owo-btn owo-tool-btn is-active" data-gizmo-mode="translate">Translate (W)</button>
-      <button type="button" class="owo-btn owo-tool-btn" data-gizmo-mode="rotate">Rotate (E)</button>
-      <button type="button" class="owo-btn owo-tool-btn" data-gizmo-mode="scale">Scale (R)</button>
+      <div class="owo-segmented" role="group" aria-label="Gizmo Mode">
+        <button type="button" class="owo-segment owo-tool-btn is-active" aria-pressed="true" data-gizmo-mode="translate">Translate (W)</button>
+        <button type="button" class="owo-segment owo-tool-btn" aria-pressed="false" data-gizmo-mode="rotate">Rotate (E)</button>
+        <button type="button" class="owo-segment owo-tool-btn" aria-pressed="false" data-gizmo-mode="scale">Scale (R)</button>
+      </div>
       <label class="owo-inline-label" for="gizmo-axis-select">Axis</label>
       <select id="gizmo-axis-select" class="owo-select" aria-label="Gizmo axis constraint">
         <option value="xz" selected>XZ</option>
@@ -38,15 +45,12 @@
         <option value="yz">YZ</option>
         <option value="all">All</option>
       </select>
-      <button type="button" id="btn-undo" class="owo-btn" title="Undo (Cmd/Ctrl+Z)">Undo</button>
-      <button type="button" id="btn-redo" class="owo-btn" title="Redo (Cmd/Ctrl+Shift+Z)">Redo</button>
+      <button type="button" id="btn-undo" class="owo-btn owo-btn-sm" title="Undo (Cmd/Ctrl+Z)">Undo</button>
+      <button type="button" id="btn-redo" class="owo-btn owo-btn-sm" title="Redo (Cmd/Ctrl+Shift+Z)">Redo</button>
     </div>
 
-    <div class="owo-topbar-group">
-      <span id="parity-status-badge" class="owo-pill" title="1:1 CLI / MCP / UI EditorCommand parity">
-        Rev 0 · Parity Synced
-      </span>
-      <button type="button" id="btn-sync-daemon" class="owo-btn">Sync Daemon</button>
+    <div class="owo-topbar-group owo-topbar-actions">
+      <button type="button" id="btn-sync-daemon" class="owo-btn owo-btn-sm">Sync Daemon</button>
       <label class="owo-inline-label" for="theme-select">Theme</label>
       <select id="theme-select" class="owo-select" aria-label="OwO Theme Preset">
         <option value="owo_brass" selected>OwO Brass</option>
@@ -59,6 +63,17 @@
         <option value="slate_light">Slate Light</option>
         <option value="monochrome_light">Monochrome Light</option>
       </select>
+      <div class="owo-product-badge">
+        <img
+          class="owo-product-badge-icon"
+          src="./assets/product-icons/svg/owo-engine.svg"
+          alt=""
+          width="24"
+          height="24"
+          decoding="async"
+        >
+        <h1 class="owo-product-badge-title">OwO Engine</h1>
+      </div>
     </div>
   </header>
 
@@ -71,7 +86,7 @@
         </div>
         <div class="owo-panel-controls">
           <input id="hierarchy-filter" class="owo-input" type="search" placeholder="Filter entities..." aria-label="Filter scene entities">
-          <button type="button" id="btn-validate-scene" class="owo-btn">Validate</button>
+          <button type="button" id="btn-validate-scene" class="owo-btn owo-btn-sm">Validate</button>
         </div>
         <ul id="hierarchy-list" class="owo-hierarchy-list" role="listbox" aria-label="Scene Entities"></ul>
       </section>
@@ -106,7 +121,7 @@
             height="256"
             role="img"
             tabindex="0"
-            aria-label="256-entry Palette LUT grid (click to pick palette index)"
+            aria-label="256-entry Palette LUT grid (click or use arrow keys to pick palette index)"
           ></canvas>
         </div>
       </section>
@@ -128,20 +143,20 @@
           <span id="gizmo-readout" class="owo-mono-chip">Gizmo: translate (XZ) snap 0.25</span>
         </div>
 
-        <div class="owo-stage-center-hint">
+        <div class="owo-stage-overlay-bottom">
           <p class="owo-stage-label">OwO Mux Docked 120 Hz Metal Stage (ADR-0001 Path B)</p>
           <p class="owo-stage-sub">Click stage to integer-raycast pick · Nudge buttons apply fixed-point-snapped gizmo drags</p>
           <div class="owo-stage-nudge-bar">
-            <button type="button" class="owo-btn" data-gizmo-nudge="-1">-Step</button>
-            <button type="button" class="owo-btn" data-gizmo-nudge="1">+Step</button>
-            <button type="button" id="btn-pick-center" class="owo-btn">Raycast Pick Center</button>
+            <button type="button" class="owo-btn owo-btn-sm" data-gizmo-nudge="-1">-Step</button>
+            <button type="button" class="owo-btn owo-btn-sm" data-gizmo-nudge="1">+Step</button>
+            <button type="button" id="btn-pick-center" class="owo-btn owo-btn-sm">Raycast Pick Center</button>
           </div>
           <div class="owo-stage-nudge-bar" role="toolbar" aria-label="PIE Determinism Controls">
-            <button type="button" id="btn-pie-play" class="owo-btn">Play (PIE)</button>
-            <button type="button" id="btn-pie-pause" class="owo-btn">Pause</button>
-            <button type="button" id="btn-pie-step-back" class="owo-btn">-1 Tick</button>
-            <button type="button" id="btn-pie-step-fwd" class="owo-btn">+1 Tick</button>
-            <button type="button" id="btn-pie-stop" class="owo-btn">Stop &amp; Restore</button>
+            <button type="button" id="btn-pie-play" class="owo-btn owo-btn-sm">Play (PIE)</button>
+            <button type="button" id="btn-pie-pause" class="owo-btn owo-btn-sm">Pause</button>
+            <button type="button" id="btn-pie-step-back" class="owo-btn owo-btn-sm">-1 Tick</button>
+            <button type="button" id="btn-pie-step-fwd" class="owo-btn owo-btn-sm">+1 Tick</button>
+            <button type="button" id="btn-pie-stop" class="owo-btn owo-btn-sm">Stop &amp; Restore</button>
             <span id="pie-status-chip" class="owo-mono-chip">PIE: stopped · tick 0</span>
           </div>
         </div>
@@ -156,8 +171,8 @@
           <label class="owo-inline-label" for="replay-scrubber-range">Tick</label>
           <input id="replay-scrubber-range" class="owo-scrubber-range" type="range" min="0" max="64" value="64" aria-label="Replay timeline scrubber">
           <span id="scrubber-tick-readout" class="owo-mono-chip">64 / 64</span>
-          <button type="button" id="btn-edit-resim" class="owo-btn">Edit &amp; Re-sim</button>
-          <button type="button" id="btn-run-bisect" class="owo-btn">Run Bisect</button>
+          <button type="button" id="btn-edit-resim" class="owo-btn owo-btn-sm">Edit &amp; Re-sim</button>
+          <button type="button" id="btn-run-bisect" class="owo-btn owo-btn-sm">Run Bisect</button>
         </div>
         <div id="bisect-diff-view" class="owo-bisect-view" aria-live="polite"></div>
       </section>
@@ -187,8 +202,8 @@
         </div>
         <div class="owo-panel-controls">
           <span id="mirror-camera-chip" class="owo-mono-chip">Agent Sel: none</span>
-          <button type="button" id="btn-human-takeover" class="owo-btn">Take Over</button>
-          <button type="button" id="btn-release-agent" class="owo-btn">Watch Agent</button>
+          <button type="button" id="btn-human-takeover" class="owo-btn owo-btn-sm">Take Over</button>
+          <button type="button" id="btn-release-agent" class="owo-btn owo-btn-sm">Watch Agent</button>
         </div>
         <ul id="mirror-activity-feed" class="owo-activity-feed" aria-label="Live Agent Activity Feed"></ul>
       </section>
@@ -198,10 +213,10 @@
           <h2 id="approvals-heading" class="owo-panel-title">Engine Actions</h2>
           <span class="owo-badge">opt-in prompt-user</span>
         </div>
-        <div class="owo-approval-actions">
-          <button type="button" class="owo-btn" data-approval-action="baseline_update">Update Baseline</button>
-          <button type="button" class="owo-btn" data-approval-action="build_publish_wasm">Publish WASM</button>
-          <button type="button" class="owo-btn" data-approval-action="config_write">Write Config</button>
+        <div class="owo-gate-triggers">
+          <button type="button" class="owo-btn owo-btn-sm" data-approval-action="baseline_update">Update Baseline</button>
+          <button type="button" class="owo-btn owo-btn-sm" data-approval-action="build_publish_wasm">Publish WASM</button>
+          <button type="button" class="owo-btn owo-btn-sm" data-approval-action="config_write">Write Config</button>
         </div>
         <div id="approval-modal-host" class="owo-approval-host"></div>
         <div id="approval-card-host" class="owo-approval-host"></div>

@@ -11,10 +11,10 @@ use owo_engine_render::MegaBuffer;
 use owo_engine_sim::SurfaceTag;
 use owo_engine_web::{WEBGL_WASM_FILENAME, WEBGPU_WASM_FILENAME, WasmBackendKind};
 use sxs_presentation::{
-    BUNDLE_MANIFEST_FILENAME, CORE_LPAK_FILENAME, INDEX_HTML_FILENAME, LOADER_JS_FILENAME,
-    MAX_LOADER_JS_BYTES, PALETTE_GHOST, SXS_DRAW_INSTANCE_COUNT, SxsHudBridge, WASM_MAGIC,
-    WebBundleError, assemble_static_web_dist, build_sxs_ghost_draw_instances, upload_sxs_meshes,
-    validate_static_web_dist,
+    BOOT_JS_FILENAME, BUNDLE_MANIFEST_FILENAME, CORE_LPAK_FILENAME, INDEX_HTML_FILENAME,
+    LOADER_JS_FILENAME, MAX_LOADER_JS_BYTES, PALETTE_GHOST, SHELL_CSS_FILENAME,
+    SXS_DRAW_INSTANCE_COUNT, SxsHudBridge, WASM_MAGIC, WebBundleError, assemble_static_web_dist,
+    build_sxs_ghost_draw_instances, upload_sxs_meshes, validate_static_web_dist,
 };
 use sxs_sandbox::{
     BIOME_COUNT, SXS_HUD_FLAG_GHOST_ACTIVE, SxsArticulation, SxsInput, SxsPreset,
@@ -74,6 +74,8 @@ fn tier1_and_tier2_static_web_dist_bundle_assembly_and_fail_closed_gates() {
     assert!(json.contains(WEBGL_WASM_FILENAME));
     assert!(json.contains(CORE_LPAK_FILENAME));
     assert!(dist.join(INDEX_HTML_FILENAME).is_file());
+    assert!(dist.join(SHELL_CSS_FILENAME).is_file());
+    assert!(dist.join(BOOT_JS_FILENAME).is_file());
     assert!(dist.join(LOADER_JS_FILENAME).is_file());
     assert!(dist.join(BUNDLE_MANIFEST_FILENAME).is_file());
 
@@ -126,6 +128,31 @@ fn tier1_and_tier2_static_web_dist_bundle_assembly_and_fail_closed_gates() {
         Err(WebBundleError::ProhibitedArtifact(_))
     ));
     fs::write(dist.join(INDEX_HTML_FILENAME), orig_index).expect("restore index");
+
+    // Fail-closed 4b: tampering with boot.js or shell.css is rejected.
+    let orig_boot = fs::read_to_string(dist.join(BOOT_JS_FILENAME)).expect("read boot.js");
+    fs::write(
+        dist.join(BOOT_JS_FILENAME),
+        format!("{orig_boot}\n// tamper\n"),
+    )
+    .expect("tamper boot.js");
+    assert!(matches!(
+        validate_static_web_dist(&dist),
+        Err(WebBundleError::InvalidLoaderShim(_))
+    ));
+    fs::write(dist.join(BOOT_JS_FILENAME), orig_boot).expect("restore boot.js");
+
+    let orig_shell_css = fs::read_to_string(dist.join(SHELL_CSS_FILENAME)).expect("read shell.css");
+    fs::write(
+        dist.join(SHELL_CSS_FILENAME),
+        format!("{orig_shell_css}\n/* tamper */\n"),
+    )
+    .expect("tamper shell.css");
+    assert!(matches!(
+        validate_static_web_dist(&dist),
+        Err(WebBundleError::ProhibitedArtifact(_))
+    ));
+    fs::write(dist.join(SHELL_CSS_FILENAME), orig_shell_css).expect("restore shell.css");
 
     let orig_manifest =
         fs::read_to_string(dist.join(BUNDLE_MANIFEST_FILENAME)).expect("read manifest");

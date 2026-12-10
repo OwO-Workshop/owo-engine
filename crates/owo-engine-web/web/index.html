@@ -3,98 +3,16 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
   <title>OwO Engine — SxS 4-Biome Sandbox</title>
-  <style>
-    :root { color-scheme: dark; }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: #0d1016;
-      color: #e6ecf5;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      min-height: 100vh;
-      padding: 12px;
-      gap: 10px;
-    }
-    .stage-wrap {
-      width: min(960px, 100%);
-      position: relative;
-      border: 2px solid #2a3342;
-      border-radius: 6px;
-      overflow: hidden;
-      background: #000;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-    }
-    #owo-canvas {
-      display: block;
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      image-rendering: pixelated;
-      image-rendering: crisp-edges;
-    }
-    .hud-bar {
-      width: min(960px, 100%);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 14px;
-      padding: 8px 12px;
-      background: #151a24;
-      border: 1px solid #2a3342;
-      border-radius: 6px;
-      font-size: 13px;
-    }
-    .hud-item strong { color: #ff8c42; }
-    .controls-bar {
-      width: min(960px, 100%);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      align-items: center;
-      font-size: 12px;
-    }
-    button {
-      background: #202838;
-      color: #e6ecf5;
-      border: 1px solid #3a465c;
-      border-radius: 4px;
-      padding: 5px 10px;
-      font: inherit;
-      cursor: pointer;
-    }
-    button:hover { background: #2c374d; border-color: #ff8c42; }
-    details.rhai-panel {
-      width: min(960px, 100%);
-      background: #151a24;
-      border: 1px solid #2a3342;
-      border-radius: 6px;
-      padding: 8px 12px;
-      font-size: 12px;
-    }
-    details.rhai-panel summary { cursor: pointer; font-weight: bold; color: #7cc7ff; }
-    #owo-rhai-src {
-      width: 100%;
-      min-height: 150px;
-      margin-top: 8px;
-      background: #0b0e14;
-      color: #d7e2f2;
-      border: 1px solid #2f3b52;
-      border-radius: 4px;
-      padding: 8px;
-      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      resize: vertical;
-    }
-    .rhai-actions { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
-    #owo-status { color: #9ecbff; font-size: 12px; }
-    .hint { color: #8c9ab0; font-size: 11px; margin-left: auto; }
-  </style>
+  <link rel="stylesheet" href="./shell.css" />
+  <script type="module" src="./boot.js"></script>
 </head>
 <body>
   <div class="stage-wrap">
-    <canvas id="owo-canvas" width="320" height="180"></canvas>
+    <canvas id="owo-canvas" width="320" height="180" aria-label="OwO Engine Viewport"></canvas>
   </div>
+  <div id="owo-boot-status" class="owo-boot-status" role="status" aria-live="polite" hidden></div>
   <div class="hud-bar" id="owo-hud">
     <span class="hud-item">SPD <strong id="hud-speed">0.0</strong> km/h</span>
     <span class="hud-item">BIOME <strong id="hud-biome">Red-Rock</strong></span>
@@ -126,9 +44,5 @@
       <span id="owo-status">Ready</span>
     </div>
   </details>
-  <script type="module">
-    import { bootOwoEngine } from "./loader.js";
-    bootOwoEngine();
-  </script>
 </body>
 </html>

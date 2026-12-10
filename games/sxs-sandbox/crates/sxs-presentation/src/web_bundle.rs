@@ -14,7 +14,9 @@ use std::fs;
 use std::path::{Component, Path};
 
 use owo_engine_asset::BakeBudgets;
-use owo_engine_web::{BOOT_LOADER_JS, INDEX_HTML, WEBGL_WASM_FILENAME, WEBGPU_WASM_FILENAME};
+use owo_engine_web::{
+    BOOT_JS, BOOT_LOADER_JS, INDEX_HTML, SHELL_CSS, WEBGL_WASM_FILENAME, WEBGPU_WASM_FILENAME,
+};
 use sxs_sandbox::BIOME_COUNT;
 
 use crate::biome_baker::bake_four_biome_sandbox;
@@ -30,6 +32,12 @@ pub const BUNDLE_MANIFEST_FILENAME: &str = "bundle-manifest.json";
 
 /// Static HTML shell filename written into `dist/`.
 pub const INDEX_HTML_FILENAME: &str = "index.html";
+
+/// Strict-CSP stylesheet filename written into `dist/`.
+pub const SHELL_CSS_FILENAME: &str = "shell.css";
+
+/// Strict-CSP external boot entry filename written into `dist/`.
+pub const BOOT_JS_FILENAME: &str = "boot.js";
 
 /// Minimal JS boot shim filename written into `dist/`.
 pub const LOADER_JS_FILENAME: &str = "loader.js";
@@ -167,6 +175,8 @@ pub fn assemble_static_web_dist(
     guard_safe_dist_dir(out_dir)?;
 
     write_file(out_dir, INDEX_HTML_FILENAME, INDEX_HTML.as_bytes())?;
+    write_file(out_dir, SHELL_CSS_FILENAME, SHELL_CSS.as_bytes())?;
+    write_file(out_dir, BOOT_JS_FILENAME, BOOT_JS.as_bytes())?;
     write_file(out_dir, LOADER_JS_FILENAME, BOOT_LOADER_JS.as_bytes())?;
     write_file(out_dir, WEBGPU_WASM_FILENAME, webgpu_wasm_bytes)?;
     write_file(out_dir, WEBGL_WASM_FILENAME, webgl_wasm_bytes)?;
@@ -245,6 +255,8 @@ pub fn validate_static_web_dist(
         let is_known_root = matches!(
             name.as_str(),
             INDEX_HTML_FILENAME
+                | SHELL_CSS_FILENAME
+                | BOOT_JS_FILENAME
                 | LOADER_JS_FILENAME
                 | WEBGPU_WASM_FILENAME
                 | WEBGL_WASM_FILENAME
@@ -267,6 +279,8 @@ pub fn validate_static_web_dist(
 
     for required in [
         INDEX_HTML_FILENAME,
+        SHELL_CSS_FILENAME,
+        BOOT_JS_FILENAME,
         LOADER_JS_FILENAME,
         WEBGPU_WASM_FILENAME,
         WEBGL_WASM_FILENAME,
@@ -291,6 +305,20 @@ pub fn validate_static_web_dist(
     if index_str != INDEX_HTML {
         return Err(WebBundleError::ProhibitedArtifact(
             "index.html must match canonical minimal INDEX_HTML shell".to_owned(),
+        ));
+    }
+    let shell_css_str = fs::read_to_string(dist_dir.join(SHELL_CSS_FILENAME))
+        .map_err(|e| WebBundleError::Io(e.to_string()))?;
+    if shell_css_str != SHELL_CSS {
+        return Err(WebBundleError::ProhibitedArtifact(
+            "shell.css must match canonical minimal SHELL_CSS stylesheet".to_owned(),
+        ));
+    }
+    let boot_js_str = fs::read_to_string(dist_dir.join(BOOT_JS_FILENAME))
+        .map_err(|e| WebBundleError::Io(e.to_string()))?;
+    if boot_js_str != BOOT_JS {
+        return Err(WebBundleError::InvalidLoaderShim(
+            "boot.js must match canonical minimal BOOT_JS entry".to_owned(),
         ));
     }
     let manifest_str = fs::read_to_string(dist_dir.join(BUNDLE_MANIFEST_FILENAME))
