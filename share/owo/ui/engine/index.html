@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en" data-owo-theme="owo_brass">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="owo-token" content="">
+  <title>OwO Engine — Scene Editor</title>
+  <link rel="stylesheet" href="./tokens/tokens.css">
+  <link rel="stylesheet" href="./themes/themes.css">
+  <link rel="stylesheet" href="./ui-kit/owo-ui.css">
+  <link rel="stylesheet" href="./editor.css">
+  <script src="./ui-kit/owo-ui.js" defer></script>
+  <script src="./editor-core.js" defer></script>
+  <script src="./editor-ui.js" defer></script>
+</head>
+<body class="owo-editor-body">
+  <header class="owo-editor-topbar" role="banner">
+    <div class="owo-topbar-group">
+      <span class="owo-brand-mark" aria-hidden="true">OwO</span>
+      <h1 class="owo-editor-title">OwO Engine</h1>
+      <span id="viewport-path-badge" class="owo-pill owo-pill-ok" title="ADR-0001 locked viewport path">
+        Path B · 120 Hz Metal Stage · Strict CSP
+      </span>
+    </div>
+
+    <div class="owo-topbar-group" role="toolbar" aria-label="3D Gizmo Controls">
+      <button type="button" class="owo-btn owo-tool-btn is-active" data-gizmo-mode="translate">Translate (W)</button>
+      <button type="button" class="owo-btn owo-tool-btn" data-gizmo-mode="rotate">Rotate (E)</button>
+      <button type="button" class="owo-btn owo-tool-btn" data-gizmo-mode="scale">Scale (R)</button>
+      <label class="owo-inline-label" for="gizmo-axis-select">Axis</label>
+      <select id="gizmo-axis-select" class="owo-select" aria-label="Gizmo axis constraint">
+        <option value="xz" selected>XZ</option>
+        <option value="x">X</option>
+        <option value="y">Y</option>
+        <option value="z">Z</option>
+        <option value="xy">XY</option>
+        <option value="yz">YZ</option>
+        <option value="all">All</option>
+      </select>
+      <button type="button" id="btn-undo" class="owo-btn" title="Undo (Cmd/Ctrl+Z)">Undo</button>
+      <button type="button" id="btn-redo" class="owo-btn" title="Redo (Cmd/Ctrl+Shift+Z)">Redo</button>
+    </div>
+
+    <div class="owo-topbar-group">
+      <span id="parity-status-badge" class="owo-pill" title="1:1 CLI / MCP / UI EditorCommand parity">
+        Rev 0 · Parity Synced
+      </span>
+      <button type="button" id="btn-sync-daemon" class="owo-btn">Sync Daemon</button>
+      <label class="owo-inline-label" for="theme-select">Theme</label>
+      <select id="theme-select" class="owo-select" aria-label="OwO Theme Preset">
+        <option value="owo_brass" selected>OwO Brass</option>
+        <option value="midnight">Midnight</option>
+        <option value="nord">Nord</option>
+        <option value="gruvbox">Gruvbox</option>
+        <option value="catppuccin">Catppuccin</option>
+        <option value="tokyo_night">Tokyo Night</option>
+        <option value="monochrome_dark">Monochrome Dark</option>
+        <option value="slate_light">Slate Light</option>
+        <option value="monochrome_light">Monochrome Light</option>
+      </select>
+    </div>
+  </header>
+
+  <main class="owo-editor-workspace" role="main">
+    <aside class="owo-dock owo-dock-left" aria-label="Scene Hierarchy and Asset Browser">
+      <section class="owo-panel owo-panel-hierarchy" aria-labelledby="hierarchy-heading">
+        <div class="owo-panel-header">
+          <h2 id="hierarchy-heading" class="owo-panel-title">Scene Hierarchy</h2>
+          <span id="entity-count-badge" class="owo-badge">0</span>
+        </div>
+        <div class="owo-panel-controls">
+          <input id="hierarchy-filter" class="owo-input" type="search" placeholder="Filter entities..." aria-label="Filter scene entities">
+          <button type="button" id="btn-validate-scene" class="owo-btn">Validate</button>
+        </div>
+        <ul id="hierarchy-list" class="owo-hierarchy-list" role="listbox" aria-label="Scene Entities"></ul>
+      </section>
+
+      <section class="owo-panel owo-panel-browser" aria-labelledby="browser-heading">
+        <div class="owo-panel-header">
+          <h2 id="browser-heading" class="owo-panel-title">Modular Kit &amp; 256 Palette</h2>
+          <div class="owo-tab-row" role="tablist">
+            <button type="button" class="owo-tab is-active" role="tab" aria-selected="true" data-browser-tab="kit">Kit</button>
+            <button type="button" class="owo-tab" role="tab" aria-selected="false" data-browser-tab="palette">256 LUT</button>
+          </div>
+        </div>
+        <div id="browser-kit-pane" class="owo-browser-pane">
+          <div id="modular-kit-grid" class="owo-kit-grid" aria-label="Modular Kit Props"></div>
+        </div>
+        <div id="browser-palette-pane" class="owo-browser-pane is-hidden">
+          <div class="owo-panel-controls">
+            <label class="owo-inline-label" for="palette-preset-select">Preset</label>
+            <select id="palette-preset-select" class="owo-select" aria-label="Palette LUT preset">
+              <option value="canyon">Canyon</option>
+              <option value="dunes">Dunes</option>
+              <option value="alpine">Alpine</option>
+              <option value="glacier">Glacier</option>
+              <option value="retro" selected>Retro</option>
+            </select>
+            <span id="palette-selected-readout" class="owo-mono-chip">Idx 24</span>
+          </div>
+          <div id="palette-lut-grid" class="owo-palette-grid" role="grid" aria-label="256-entry Palette LUT"></div>
+        </div>
+      </section>
+    </aside>
+
+    <section class="owo-stage-column" aria-label="ADR-0001 Docked Metal Stage Viewport">
+      <div
+        id="metal-stage-slot"
+        class="owo-metal-stage-slot"
+        data-adr="ADR-0001"
+        data-viewport-path="docked_metal_stage"
+        tabindex="0"
+        role="region"
+        aria-label="Docked 120 Hz Metal Stage Viewport"
+      >
+        <div class="owo-stage-overlay-top">
+          <span id="stage-rect-readout" class="owo-mono-chip">Stage 1280x720 @ 2.0x</span>
+          <span id="pick-hit-readout" class="owo-mono-chip">Pick: none</span>
+          <span id="gizmo-readout" class="owo-mono-chip">Gizmo: translate (XZ) snap 0.25</span>
+        </div>
+
+        <div class="owo-stage-center-hint">
+          <p class="owo-stage-label">OwO Mux Docked 120 Hz Metal Stage (ADR-0001 Path B)</p>
+          <p class="owo-stage-sub">Click stage to integer-raycast pick · Nudge buttons apply fixed-point-snapped gizmo drags</p>
+          <div class="owo-stage-nudge-bar">
+            <button type="button" class="owo-btn" data-gizmo-nudge="-1">-Step</button>
+            <button type="button" class="owo-btn" data-gizmo-nudge="1">+Step</button>
+            <button type="button" id="btn-pick-center" class="owo-btn">Raycast Pick Center</button>
+          </div>
+        </div>
+      </div>
+
+      <footer class="owo-hud-strip" role="status" aria-label="Zero-Copy 60 Hz HUD Telemetry">
+        <span id="hud-tick" class="owo-mono-chip">Tick 0</span>
+        <span id="hud-entities" class="owo-mono-chip">Entities 0/0</span>
+        <span id="hud-frame-pacing" class="owo-mono-chip">Frame 0 / 8333 us (120 Hz)</span>
+        <span id="hud-over-budget" class="owo-mono-chip">Drops 0</span>
+        <span id="hud-state-hash" class="owo-mono-chip">Hash 00000000</span>
+      </footer>
+    </section>
+
+    <aside class="owo-dock owo-dock-right" aria-label="Schema Inspector and Pillar 5 Controls">
+      <section class="owo-panel owo-panel-inspector" aria-labelledby="inspector-heading">
+        <div class="owo-panel-header">
+          <h2 id="inspector-heading" class="owo-panel-title">Schema Inspector</h2>
+          <span id="inspector-schema-ref" class="owo-mono-chip">EntityIr</span>
+        </div>
+        <div id="inspector-fields" class="owo-inspector-fields"></div>
+      </section>
+
+      <section class="owo-panel owo-panel-approvals" aria-labelledby="approvals-heading">
+        <div class="owo-panel-header">
+          <h2 id="approvals-heading" class="owo-panel-title">Pillar 5 Gates</h2>
+          <span class="owo-badge">prompt-user</span>
+        </div>
+        <div class="owo-approval-actions">
+          <button type="button" class="owo-btn" data-approval-action="baseline_update">Update Baseline</button>
+          <button type="button" class="owo-btn" data-approval-action="build_publish_wasm">Publish WASM</button>
+          <button type="button" class="owo-btn" data-approval-action="config_write">Write Config</button>
+        </div>
+        <div id="approval-card-host" class="owo-approval-host"></div>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

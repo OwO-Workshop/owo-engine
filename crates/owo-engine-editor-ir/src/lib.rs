@@ -13,9 +13,12 @@
 pub mod bake;
 pub mod bus;
 pub mod error;
+pub mod hud;
+pub mod inspector;
 pub mod ir;
 pub mod schema;
 pub mod validate;
+pub mod viewport;
 
 pub use bake::{
     BakedEntity, BakedInput, BakedScene, BakedWorld, ENTITY_FLAG_COLLIDER_STATIC,
@@ -27,15 +30,35 @@ pub use bus::{
     MAX_HISTORY_CAPACITY,
 };
 pub use error::{BakeError, EditorError, IrError};
+pub use hud::{
+    EDITOR_HUD_FLAG_DOCKED_METAL_STAGE, EDITOR_HUD_FLAG_PACING_OVER_BUDGET,
+    EDITOR_HUD_FLAG_STRICT_CSP_UNMODIFIED, EDITOR_HUD_FLAG_VIEWPORT_VISIBLE,
+    EDITOR_HUD_HASH_OFFSET, EDITOR_HUD_SCHEMA_VERSION, EDITOR_HUD_SLOT_COUNT,
+    EDITOR_HUD_USER_OFFSET, EditorHudSlot, EditorHudTelemetry,
+};
+pub use inspector::{
+    EntityInspectorView, InspectorField, InspectorFieldKind, InspectorPatch, MAX_MODULAR_KIT_TRIS,
+    ModularKitItem, PALETTE_LUT_LEN, Palette256, PaletteEntry, PalettePreset,
+    build_inspector_command, default_modular_kit, generate_palette_256, inspect_entity,
+};
 pub use ir::{
     ComponentIr, DEFAULT_MAX_LOCAL_COORD, EntityIr, IrFixedVec3, IrWorldVec3,
     MAX_COMPONENTS_PER_ENTITY, MAX_IR_BYTES, MAX_LOCAL_COORD_BITS, MAX_SCENE_ENTITIES,
     SCENE_IR_VERSION, SceneFormat, SceneIr, TransformIr,
 };
 pub use schema::{
-    component_ir_schema, editor_command_schema, reflect_schemas_json, scene_ir_schema,
+    component_ir_schema, editor_command_schema, reflect_editor_ui_schemas_json,
+    reflect_schemas_json, scene_ir_schema,
 };
 pub use validate::{
     ValidationCode, ValidationContext, ValidationDiagnostic, ValidationReport,
     is_safe_relative_asset_path, level_validate,
+};
+pub use viewport::{
+    DEFAULT_PICK_HALF_EXTENT_BITS, DEFAULT_ROTATE_SNAP_BAM, DEFAULT_SCALE_SNAP_BITS,
+    DEFAULT_TRANSLATE_SNAP_BITS, FRAME_BUDGET_60HZ_US, FRAME_BUDGET_120HZ_US, FramePacingStats,
+    GizmoAxis, GizmoDragInput, GizmoMode, GizmoSnapConfig, IntAabb, IntRay,
+    MAX_BACKING_SCALE_MILLI, MAX_GIZMO_SCALE_BITS, MAX_VIEWPORT_DIM_PX, MIN_BACKING_SCALE_MILLI,
+    MIN_GIZMO_SCALE_BITS, PickHit, StageRectSnapshot, ViewportPath, ViewportState,
+    quantize_gizmo_drag, raycast_pick_scene, snap_bam, snap_i32, snap_i64,
 };
