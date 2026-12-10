@@ -8,6 +8,7 @@ repository = "https://github.com/OwO-Workshop/owo-engine"
 publish = false
 
 [dependencies]
+owo-engine-asset = { path = "../../../../crates/owo-engine-asset" }
 owo-engine-audio = { path = "../../../../crates/owo-engine-audio" }
 owo-engine-math = { path = "../../../../crates/owo-engine-math" }
 owo-engine-render = { path = "../../../../crates/owo-engine-render" }
