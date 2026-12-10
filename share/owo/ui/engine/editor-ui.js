@@ -34,6 +34,7 @@
       gizmoReadout: document.getElementById('gizmo-readout'),
       inspectorFields: document.getElementById('inspector-fields'),
       inspectorSchemaRef: document.getElementById('inspector-schema-ref'),
+      approvalModalHost: document.getElementById('approval-modal-host'),
       approvalHost: document.getElementById('approval-card-host'),
       hudTick: document.getElementById('hud-tick'),
       hudEntities: document.getElementById('hud-entities'),
@@ -42,7 +43,28 @@
       hudHash: document.getElementById('hud-state-hash'),
       kitPane: document.getElementById('browser-kit-pane'),
       palettePane: document.getElementById('browser-palette-pane'),
+      pieStatusChip: document.getElementById('pie-status-chip'),
+      scrubberRange: document.getElementById('replay-scrubber-range'),
+      scrubberTickReadout: document.getElementById('scrubber-tick-readout'),
+      scrubberParityChip: document.getElementById('scrubber-parity-chip'),
+      bisectDiffView: document.getElementById('bisect-diff-view'),
+      mirrorOwnerBadge: document.getElementById('mirror-owner-badge'),
+      mirrorCameraChip: document.getElementById('mirror-camera-chip'),
+      mirrorActivityFeed: document.getElementById('mirror-activity-feed'),
     };
+
+    const defaultTimeline = [];
+    for (let i = 0; i < 64; i += 1) {
+      defaultTimeline.push({
+        move_x: ((i % 4) - 1) * 4096,
+        move_z: 8192,
+        buttons: i % 5 === 0 ? 1 : 0,
+      });
+    }
+    const scrubber = core.createReplayScrubber(session.state.scene, defaultTimeline);
+    let cachedParity = scrubber.verifyHeadlessParity();
+    let lastBisectView = null;
+    let activeModalApprovalId = null;
 
     function notify(msg, kind) {
       if (owoUI && typeof owoUI.toast === 'function') {
@@ -82,6 +104,9 @@
         li.className = 'owo-hierarchy-item';
         if (entity.id === session.state.selectedEntityId) {
           li.classList.add('is-selected');
+        }
+        if (entity.id === session.state.mirror.agentSelectedEntityId) {
+          li.classList.add('is-agent-selected');
         }
         li.setAttribute('role', 'option');
         li.setAttribute('aria-selected', String(entity.id === session.state.selectedEntityId));
@@ -275,10 +300,156 @@
       }
     }
 
+    function renderPieAndScrubber() {
+      if (el.pieStatusChip) {
+        const p = session.pie.state;
+        const hashPart = p.currentHash ? ` · ${p.currentHash.slice(0, 8)}` : '';
+        el.pieStatusChip.textContent = `PIE: ${p.mode} · tick ${p.tick}${hashPart}`;
+      }
+      if (el.scrubberRange) {
+        el.scrubberRange.max = String(scrubber.state.totalTicks);
+        el.scrubberRange.value = String(scrubber.state.cursorTick);
+      }
+      if (el.scrubberTickReadout) {
+        el.scrubberTickReadout.textContent = `${scrubber.state.cursorTick} / ${scrubber.state.totalTicks}`;
+      }
+      if (el.scrubberParityChip) {
+        el.scrubberParityChip.textContent = cachedParity.matches
+          ? `Parity: exact (${cachedParity.final_chain_hash.slice(0, 8)})`
+          : 'Parity: diverged';
+      }
+      if (el.bisectDiffView) {
+        clearNode(el.bisectDiffView);
+        if (!lastBisectView) {
+          const hint = document.createElement('span');
+          hint.textContent = 'Run Bisect to localize earliest divergent tick and field diffs.';
+          el.bisectDiffView.appendChild(hint);
+        } else {
+          const isDiverged =
+            typeof lastBisectView.diverged === 'boolean'
+              ? lastBisectView.diverged
+              : lastBisectView.outcome === 'diverged';
+          if (!isDiverged) {
+            const ok = document.createElement('span');
+            ok.textContent = `Identical across ${lastBisectView.total_ticks} ticks (${lastBisectView.probes}/${lastBisectView.max_probes} probes).`;
+            el.bisectDiffView.appendChild(ok);
+          } else {
+            const hdr = document.createElement('span');
+            hdr.textContent = `Diverged @ tick ${lastBisectView.divergent_tick} (${lastBisectView.probes}/${lastBisectView.max_probes} probes)`;
+            el.bisectDiffView.appendChild(hdr);
+            for (const d of lastBisectView.diffs || []) {
+              const row = document.createElement('div');
+              row.className = 'owo-bisect-row';
+              const left = document.createElement('span');
+              left.textContent = `${d.system}.${d.field}`;
+              const right = document.createElement('span');
+              right.textContent = `${d.expected} -> ${d.actual}`;
+              row.appendChild(left);
+              row.appendChild(right);
+              el.bisectDiffView.appendChild(row);
+            }
+          }
+        }
+      }
+    }
+
+    function renderMirrorAndApprovals() {
+      const m = session.state.mirror;
+      if (el.mirrorOwnerBadge) {
+        el.mirrorOwnerBadge.textContent =
+          m.owner.owner === 'agent' ? `Agent: ${m.owner.agent_id}` : 'Human Control';
+      }
+      if (el.mirrorCameraChip) {
+        const sel = m.agentSelectedEntityId || 'none';
+        el.mirrorCameraChip.textContent = `Agent Sel: ${sel} · T${m.playTick}`;
+      }
+      if (el.mirrorActivityFeed) {
+        clearNode(el.mirrorActivityFeed);
+        const recent = m.activityFeed.slice(-12).reverse();
+        if (recent.length === 0) {
+          const empty = document.createElement('li');
+          empty.className = 'owo-activity-item';
+          empty.textContent = 'No mirror events yet.';
+          el.mirrorActivityFeed.appendChild(empty);
+        } else {
+          for (const item of recent) {
+            const li = document.createElement('li');
+            li.className = 'owo-activity-item';
+            const left = document.createElement('span');
+            left.textContent = `#${item.seq} [${item.actor}] ${item.summary}`;
+            const right = document.createElement('span');
+            right.textContent = `R${item.revision}/T${item.tick}`;
+            li.appendChild(left);
+            li.appendChild(right);
+            el.mirrorActivityFeed.appendChild(li);
+          }
+        }
+      }
+      if (el.approvalHost) {
+        clearNode(el.approvalHost);
+        const cards = session.approvals.cards().slice(-4).reverse();
+        for (const card of cards) {
+          const box = document.createElement('div');
+          box.className = card.danger ? 'owo-approval-card is-danger' : 'owo-approval-card';
+          const title = document.createElement('span');
+          title.textContent = `${card.action} [${card.status}]`;
+          const meta = document.createElement('span');
+          meta.className = 'owo-kit-meta';
+          meta.textContent = `${card.approval_id.slice(0, 18)} · ${card.scope}`;
+          box.appendChild(title);
+          box.appendChild(meta);
+          if (card.status === 'pending' && card.approval_id !== activeModalApprovalId) {
+            const actions = document.createElement('div');
+            actions.className = 'owo-approval-card-actions';
+            const approveBtn = document.createElement('button');
+            approveBtn.type = 'button';
+            approveBtn.className = 'owo-btn';
+            approveBtn.textContent = 'Approve';
+            approveBtn.addEventListener('click', async () => {
+              try {
+                if (rpcCall) {
+                  await rpcCall(`/api/svc/engine/owo_engine_${card.action}`, {
+                    approved: true,
+                    approval_id: card.approval_id,
+                  });
+                }
+                session.approvals.approve(card.approval_id);
+                session.approvals.consume(card.approval_id, card.action);
+                notify(`Approved ${card.action}`, 'ok');
+              } catch (err) {
+                notify(err.message, 'error');
+              } finally {
+                renderMirrorAndApprovals();
+              }
+            });
+            const denyBtn = document.createElement('button');
+            denyBtn.type = 'button';
+            denyBtn.className = 'owo-btn';
+            denyBtn.textContent = 'Deny';
+            denyBtn.addEventListener('click', () => {
+              try {
+                session.approvals.deny(card.approval_id);
+                notify(`Denied ${card.action}`, 'warn');
+                renderMirrorAndApprovals();
+              } catch (err) {
+                notify(err.message, 'error');
+              }
+            });
+            actions.appendChild(approveBtn);
+            actions.appendChild(denyBtn);
+            box.appendChild(actions);
+          }
+          el.approvalHost.appendChild(box);
+        }
+      }
+    }
+
     function renderAll() {
       renderHierarchy();
       renderInspector();
       renderHudAndStage();
+      renderPieAndScrubber();
+      renderMirrorAndApprovals();
     }
 
     async function applyNudge(sign) {
@@ -471,24 +642,177 @@
     for (const approvalBtn of document.querySelectorAll('[data-approval-action]')) {
       approvalBtn.addEventListener('click', async () => {
         const action = approvalBtn.getAttribute('data-approval-action');
-        if (!owoUI || typeof owoUI.confirmApproval !== 'function') {
-          notify(`Approval UI unavailable for ${action}`, 'warn');
-          return;
-        }
         try {
-          const ok = await owoUI.confirmApproval({
-            title: `Approve owo_engine_${action}`,
-            badge: 'Pillar 5 prompt-user',
-            summary: `Confirm privileged OwO Engine action: ${action}`,
-            scope: `services.engine.${action}`,
-            diffLines: [`+ invoke owo_engine_${action} (requires human approval)`],
-            danger: action === 'config_write',
-            container: el.approvalHost,
-          });
-          if (ok && rpcCall) {
-            await rpcCall(`/api/svc/engine/owo_engine_${action}`, { approved: true });
+          const card = session.approvals.stage(
+            action,
+            `Confirm privileged OwO Engine action: ${action}`,
+            [`+ invoke owo_engine_${action} (requires human approval)`],
+            JSON.stringify({ action })
+          );
+          if (owoUI && typeof owoUI.confirmApproval === 'function') {
+            activeModalApprovalId = card.approval_id;
+            renderMirrorAndApprovals();
+            try {
+              const ok = await owoUI.confirmApproval({
+                title: `Approve owo_engine_${action}`,
+                badge: 'Pillar 5 prompt-user',
+                summary: card.summary,
+                scope: card.scope,
+                diffLines: card.diff_lines,
+                danger: card.danger,
+                container: el.approvalModalHost || el.approvalHost,
+              });
+              if (ok) {
+                if (rpcCall) {
+                  await rpcCall(`/api/svc/engine/owo_engine_${action}`, {
+                    approved: true,
+                    approval_id: card.approval_id,
+                  });
+                }
+                session.approvals.approve(card.approval_id);
+                session.approvals.consume(card.approval_id, action);
+              } else {
+                session.approvals.deny(card.approval_id);
+              }
+              notify(ok ? `Approved ${action}` : `Denied ${action}`, ok ? 'ok' : 'warn');
+            } finally {
+              activeModalApprovalId = null;
+              renderMirrorAndApprovals();
+            }
+          } else {
+            renderMirrorAndApprovals();
+            notify(`Staged Pillar 5 card for ${action}`, 'ok');
           }
-          notify(ok ? `Approved ${action}` : `Denied ${action}`, ok ? 'ok' : 'warn');
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const piePlayBtn = document.getElementById('btn-pie-play');
+    if (piePlayBtn) {
+      piePlayBtn.addEventListener('click', () => {
+        try {
+          if (session.pie.state.mode === 'paused') {
+            session.pie.resume();
+          } else {
+            session.pie.startPlay();
+          }
+          renderAll();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const piePauseBtn = document.getElementById('btn-pie-pause');
+    if (piePauseBtn) {
+      piePauseBtn.addEventListener('click', () => {
+        try {
+          session.pie.pause();
+          renderAll();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const pieStepFwdBtn = document.getElementById('btn-pie-step-fwd');
+    if (pieStepFwdBtn) {
+      pieStepFwdBtn.addEventListener('click', () => {
+        try {
+          if (session.pie.state.mode === 'stopped') session.pie.startPlay();
+          session.pie.stepForward({ move_x: 4096, move_z: 8192, buttons: 0 });
+          renderAll();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const pieStepBackBtn = document.getElementById('btn-pie-step-back');
+    if (pieStepBackBtn) {
+      pieStepBackBtn.addEventListener('click', () => {
+        try {
+          session.pie.stepBackward();
+          renderAll();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const pieStopBtn = document.getElementById('btn-pie-stop');
+    if (pieStopBtn) {
+      pieStopBtn.addEventListener('click', () => {
+        try {
+          const rep = session.pie.stopAndRestore();
+          notify(
+            rep.exact_match ? 'PIE stopped · exact pre-play hash restored' : 'PIE restore mismatch',
+            rep.exact_match ? 'ok' : 'error'
+          );
+          renderAll();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    if (el.scrubberRange) {
+      el.scrubberRange.addEventListener('input', () => {
+        try {
+          scrubber.seek(Number(el.scrubberRange.value));
+          renderPieAndScrubber();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const editResimBtn = document.getElementById('btn-edit-resim');
+    if (editResimBtn) {
+      editResimBtn.addEventListener('click', () => {
+        try {
+          const idx = Math.min(scrubber.state.totalTicks - 1, Math.max(0, scrubber.state.cursorTick));
+          scrubber.editInputAndResimulate(idx, { move_x: 16384, move_z: -8192, buttons: 1 });
+          cachedParity = scrubber.verifyHeadlessParity();
+          notify(`Edited tick ${idx} and re-simulated timeline`, 'ok');
+          renderPieAndScrubber();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const bisectBtn = document.getElementById('btn-run-bisect');
+    if (bisectBtn) {
+      bisectBtn.addEventListener('click', () => {
+        try {
+          const faultTick = Math.max(1, Math.min(scrubber.state.totalTicks, scrubber.state.cursorTick || 24));
+          lastBisectView = scrubber.runBisect(faultTick);
+          renderPieAndScrubber();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      });
+    }
+
+    const takeoverBtn = document.getElementById('btn-human-takeover');
+    if (takeoverBtn) {
+      takeoverBtn.addEventListener('click', () => {
+        const receipt = session.humanTakeover(null);
+        notify(`Human takeover @ tick ${receipt.tick}`, 'ok');
+        renderMirrorAndApprovals();
+      });
+    }
+
+    const releaseAgentBtn = document.getElementById('btn-release-agent');
+    if (releaseAgentBtn) {
+      releaseAgentBtn.addEventListener('click', () => {
+        try {
+          session.releaseToAgent('agent_copilot');
+          notify('Watching agent_copilot live', 'ok');
+          renderMirrorAndApprovals();
         } catch (err) {
           notify(err.message, 'error');
         }

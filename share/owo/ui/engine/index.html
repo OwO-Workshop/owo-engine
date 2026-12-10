@@ -136,8 +136,31 @@
             <button type="button" class="owo-btn" data-gizmo-nudge="1">+Step</button>
             <button type="button" id="btn-pick-center" class="owo-btn">Raycast Pick Center</button>
           </div>
+          <div class="owo-stage-nudge-bar" role="toolbar" aria-label="PIE Determinism Controls">
+            <button type="button" id="btn-pie-play" class="owo-btn">Play (PIE)</button>
+            <button type="button" id="btn-pie-pause" class="owo-btn">Pause</button>
+            <button type="button" id="btn-pie-step-back" class="owo-btn">-1 Tick</button>
+            <button type="button" id="btn-pie-step-fwd" class="owo-btn">+1 Tick</button>
+            <button type="button" id="btn-pie-stop" class="owo-btn">Stop &amp; Restore</button>
+            <span id="pie-status-chip" class="owo-mono-chip">PIE: stopped · tick 0</span>
+          </div>
         </div>
       </div>
+
+      <section class="owo-panel owo-panel-determinism" aria-labelledby="determinism-heading">
+        <div class="owo-panel-header">
+          <h2 id="determinism-heading" class="owo-panel-title">Replay Scrubber &amp; Bisect Diff</h2>
+          <span id="scrubber-parity-chip" class="owo-mono-chip">Parity: idle</span>
+        </div>
+        <div class="owo-panel-controls owo-scrubber-bar">
+          <label class="owo-inline-label" for="replay-scrubber-range">Tick</label>
+          <input id="replay-scrubber-range" class="owo-scrubber-range" type="range" min="0" max="64" value="64" aria-label="Replay timeline scrubber">
+          <span id="scrubber-tick-readout" class="owo-mono-chip">64 / 64</span>
+          <button type="button" id="btn-edit-resim" class="owo-btn">Edit &amp; Re-sim</button>
+          <button type="button" id="btn-run-bisect" class="owo-btn">Run Bisect</button>
+        </div>
+        <div id="bisect-diff-view" class="owo-bisect-view" aria-live="polite"></div>
+      </section>
 
       <footer class="owo-hud-strip" role="status" aria-label="Zero-Copy 60 Hz HUD Telemetry">
         <span id="hud-tick" class="owo-mono-chip">Tick 0</span>
@@ -157,6 +180,19 @@
         <div id="inspector-fields" class="owo-inspector-fields"></div>
       </section>
 
+      <section class="owo-panel owo-panel-mirror" aria-labelledby="mirror-heading">
+        <div class="owo-panel-header">
+          <h2 id="mirror-heading" class="owo-panel-title">Live Agent Mirror</h2>
+          <span id="mirror-owner-badge" class="owo-badge">Human Control</span>
+        </div>
+        <div class="owo-panel-controls">
+          <span id="mirror-camera-chip" class="owo-mono-chip">Agent Sel: none</span>
+          <button type="button" id="btn-human-takeover" class="owo-btn">Take Over</button>
+          <button type="button" id="btn-release-agent" class="owo-btn">Watch Agent</button>
+        </div>
+        <ul id="mirror-activity-feed" class="owo-activity-feed" aria-label="Live Agent Activity Feed"></ul>
+      </section>
+
       <section class="owo-panel owo-panel-approvals" aria-labelledby="approvals-heading">
         <div class="owo-panel-header">
           <h2 id="approvals-heading" class="owo-panel-title">Pillar 5 Gates</h2>
@@ -167,6 +203,7 @@
           <button type="button" class="owo-btn" data-approval-action="build_publish_wasm">Publish WASM</button>
           <button type="button" class="owo-btn" data-approval-action="config_write">Write Config</button>
         </div>
+        <div id="approval-modal-host" class="owo-approval-host"></div>
         <div id="approval-card-host" class="owo-approval-host"></div>
       </section>
     </aside>
