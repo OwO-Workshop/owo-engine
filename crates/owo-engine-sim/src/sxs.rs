@@ -259,8 +259,6 @@ pub struct SxsConfig {
     pub max_drive_torque: Fixed,
     /// Maximum per-wheel service brake torque (`I16F16`).
     pub max_brake_torque: Fixed,
-    /// Per-wheel rear handbrake torque (`I16F16`).
-    pub handbrake_torque: Fixed,
     /// Inverse rotational inertia of a single wheel (`I16F16`).
     pub inv_wheel_inertia: Fixed,
     /// Hard cap on wheel spin angular velocity (`I16F16` rad/tick).
@@ -323,7 +321,6 @@ impl Default for SxsConfig {
             min_support_cos: UnitFixed::saturating_from_ratio(1, 4),
             max_drive_torque: Fixed::from_bits(393), // ~0.006
             max_brake_torque: Fixed::from_bits(524), // ~0.008
-            handbrake_torque: Fixed::from_bits(655), // ~0.010
             inv_wheel_inertia: Fixed::from_int(2),
             max_wheel_omega: Fixed::from_int(4),
             slip_speed_floor: Fixed::from_bits(2_048), // 0.03125
@@ -335,7 +332,7 @@ impl Default for SxsConfig {
 
 /// 16-byte zero-padding POD control input for one SxS simulation tick.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Pod, Zeroable)]
 pub struct SxsInput {
     /// Throttle command in `[-1.0, 1.0]` (`I16F16`; negative = reverse).
     pub throttle: i32,
@@ -351,6 +348,13 @@ pub struct SxsInput {
 }
 
 const _: () = assert!(core::mem::size_of::<SxsInput>() == 16);
+
+impl Default for SxsInput {
+    #[inline]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
 
 impl SxsInput {
     /// Neutral zero input (4WD, zero throttle/brake/steer, handbrake released).
@@ -702,13 +706,11 @@ pub fn step_sxs_with_origin(
 ) -> SxsStepReport {
     let mode = input.drivetrain_mode();
     state.drivetrain_mode = mode.to_u8();
+    state._pad = [0; 3];
 
     // 1. Advance steering angle smoothly toward target within [-max_steer_angle_bam, +max_steer_angle_bam].
-    let max_steer = config
-        .max_steer_angle_bam
-        .unsigned_abs()
-        .min(i32::MAX as u32) as i64;
-    let rate = config.steer_rate_bam.unsigned_abs().min(i32::MAX as u32) as i64;
+    let max_steer = config.max_steer_angle_bam.max(0) as i64;
+    let rate = config.steer_rate_bam.max(0) as i64;
     let steer_cmd = clamp_i64(
         input.steer as i64,
         -(Fixed::SCALE as i64),
@@ -752,7 +754,7 @@ pub fn step_sxs_with_origin(
 
             if let Some(hit) = broadphase.sweep(Sphere::new(mount_local, wheel_radius), sweep_delta)
             {
-                let support_cos = dot_unit_unit(hit.normal, chassis_up);
+                let support_cos = hit.normal.dot(chassis_up);
                 if support_cos.to_bits() >= config.min_support_cos.to_bits() {
                     let (travel, raw_comp) = if hit.penetration > Fixed::ZERO {
                         (Fixed::ZERO, rest_len.saturating_add(hit.penetration))
@@ -833,6 +835,7 @@ pub fn step_sxs_with_origin(
     let inv_wheel_i = config.inv_wheel_inertia.max(Fixed::ZERO);
     let max_omega = config.max_wheel_omega.max(Fixed::ZERO);
     let speed_floor = config.slip_speed_floor.max(Fixed::from_bits(64));
+    let service_brake_t = brake_clamped.saturating_mul(config.max_brake_torque.max(Fixed::ZERO));
 
     let mut wi = 0;
     while wi < WHEEL_COUNT {
@@ -845,30 +848,19 @@ pub fn step_sxs_with_origin(
         let steer_angle = Angle::from_bits(steer_yaw_u32);
         let mut omega = Fixed::from_bits(state.wheels[wi].angular_velocity);
 
-        let is_rear = wi >= WHEEL_RL;
-        let handbrake_on = is_rear && input.handbrake != 0;
-        let brake_t = brake_clamped
-            .saturating_mul(config.max_brake_torque.max(Fixed::ZERO))
-            .saturating_add(if handbrake_on {
-                config.handbrake_torque.max(Fixed::ZERO)
-            } else {
-                Fixed::ZERO
-            });
+        let handbrake_on = wi >= WHEEL_RL && input.handbrake != 0;
 
         let mut tau_ground = Fixed::ZERO;
 
         if s.grounded {
             grounded_count = grounded_count.saturating_add(1);
 
-            // Suspension normal force along contact normal (or chassis up projected).
             let f_normal = s.normal.scale(s.normal_load);
             net_force = net_force.saturating_add(f_normal);
             accum_cross_q32(&mut net_torque_q32, s.contact_arm, f_normal);
 
-            // Wheel forward & right basis vectors in contact tangent plane.
-            // Positive steer_yaw rotates +Z toward +X (right turn): rotation around -Y or +Y.
-            // Right-handed +Y rotation by -steer_angle maps +Z -> (+sin, 0, +cos).
-            let local_steer_q = FxQuat::from_rotation_y(Angle::ZERO.wrapping_sub(steer_angle));
+            // Positive steer_yaw rotates chassis +Z toward +X (right turn).
+            let local_steer_q = FxQuat::from_rotation_y(steer_angle);
             let wheel_q = rot.mul(local_steer_q).normalized();
             let raw_fwd = wheel_q.rotate_unit_vec3(UnitVec3::Z);
             let raw_right = wheel_q.rotate_unit_vec3(UnitVec3::X);
@@ -902,7 +894,7 @@ pub fn step_sxs_with_origin(
                 + (s_lat.to_bits() as i64) * (s_lat.to_bits() as i64);
             let s_mag_bits = isqrt_u64(slip_sq.cast_unsigned());
             let s_mag =
-                Fixed::from_bits(saturate_u64_to_i32(u64::from(s_mag_bits))).min(Fixed::ONE);
+                Fixed::from_bits(s_mag_bits.min(Fixed::SCALE.cast_unsigned()).cast_signed());
 
             let profile = tire_surface_profile(s.surface);
             let mu = pacejka_lite_grip(s.surface, s_mag);
@@ -951,9 +943,9 @@ pub fn step_sxs_with_origin(
         } else {
             let net_wheel_t = drive_torques[wi].saturating_sub(tau_ground);
             omega = omega.saturating_add(net_wheel_t.saturating_mul(inv_wheel_i));
-            // Apply braking toward zero without reversing spin direction.
-            if brake_t > Fixed::ZERO && omega.to_bits() != 0 {
-                let decel = brake_t.saturating_mul(inv_wheel_i);
+            // Apply service braking toward zero without reversing spin direction.
+            if service_brake_t > Fixed::ZERO && omega.to_bits() != 0 {
+                let decel = service_brake_t.saturating_mul(inv_wheel_i);
                 if omega.saturating_abs() <= decel {
                     omega = Fixed::ZERO;
                 } else if omega.to_bits() > 0 {
@@ -962,10 +954,18 @@ pub fn step_sxs_with_origin(
                     omega = omega.saturating_add(decel);
                 }
             }
-            // Mild aerodynamic/bearing spin damping when airborne.
+            // Symmetric bearing spin damping toward zero when airborne.
             if !s.grounded && omega.to_bits() != 0 {
-                let drag = Fixed::from_bits(omega.to_bits() >> 6);
-                omega = omega.saturating_sub(drag);
+                let step = Fixed::from_bits(
+                    ((omega.to_bits().unsigned_abs() >> 6).max(1))
+                        .min(i32::MAX as u32)
+                        .cast_signed(),
+                );
+                if omega.to_bits() > 0 {
+                    omega = omega.saturating_sub(step);
+                } else {
+                    omega = omega.saturating_add(step);
+                }
             }
             omega = omega.clamp(max_omega.saturating_neg(), max_omega);
         }
@@ -1052,33 +1052,19 @@ fn apply_axle_anti_roll(
 }
 
 #[inline]
-const fn dot_unit_unit(a: UnitVec3, b: UnitVec3) -> UnitFixed {
-    let ax = a.x().to_bits() as i64;
-    let ay = a.y().to_bits() as i64;
-    let az = a.z().to_bits() as i64;
-    let bx = b.x().to_bits() as i64;
-    let by = b.y().to_bits() as i64;
-    let bz = b.z().to_bits() as i64;
-    let sum = (ax * bx + ay * by + az * bz) >> UnitFixed::FRAC_BITS;
-    UnitFixed::from_bits(saturate_i64_to_i32(sum)).clamp_unit()
-}
-
-#[inline]
 const fn project_unit_onto_plane(dir: UnitVec3, normal: UnitVec3) -> Option<UnitVec3> {
-    let d = dot_unit_unit(dir, normal);
+    let d = dir.dot(normal);
     let px = (dir.x().to_bits() as i64)
         - (((d.to_bits() as i64) * (normal.x().to_bits() as i64)) >> UnitFixed::FRAC_BITS);
     let py = (dir.y().to_bits() as i64)
         - (((d.to_bits() as i64) * (normal.y().to_bits() as i64)) >> UnitFixed::FRAC_BITS);
     let pz = (dir.z().to_bits() as i64)
         - (((d.to_bits() as i64) * (normal.z().to_bits() as i64)) >> UnitFixed::FRAC_BITS);
-    // Shift down from Q30 to Q16 for UnitVec3::from_fx_vec3.
-    let v = FxVec3::new(
-        Fixed::from_bits(saturate_i64_to_i32(px >> 14)),
-        Fixed::from_bits(saturate_i64_to_i32(py >> 14)),
-        Fixed::from_bits(saturate_i64_to_i32(pz >> 14)),
-    );
-    UnitVec3::from_fx_vec3(v)
+    UnitVec3::from_unit_components(
+        UnitFixed::from_bits(saturate_i64_to_i32(px)),
+        UnitFixed::from_bits(saturate_i64_to_i32(py)),
+        UnitFixed::from_bits(saturate_i64_to_i32(pz)),
+    )
 }
 
 #[inline]
@@ -1163,17 +1149,6 @@ const fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
 #[inline]
 const fn saturate_i64_to_i32(v: i64) -> i32 {
     let clamped = clamp_i64(v, i32::MIN as i64, i32::MAX as i64);
-    let b = clamped.to_le_bytes();
-    i32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-#[inline]
-const fn saturate_u64_to_i32(v: u64) -> i32 {
-    let clamped = if v > i32::MAX as u64 {
-        i32::MAX as u64
-    } else {
-        v
-    };
     let b = clamped.to_le_bytes();
     i32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }

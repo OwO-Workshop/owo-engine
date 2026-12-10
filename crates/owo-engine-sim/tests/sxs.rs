@@ -312,16 +312,11 @@ fn tier2_sxs_integrates_with_chassis_and_exposes_readonly_visual_articulation() 
         state.chassis.position()
     );
     assert!(
-        state
-            .chassis
-            .position()
-            .x
-            .to_fixed_saturating()
-            .saturating_abs()
-            > Fixed::HALF,
-        "steering should produce lateral displacement: pos={:?}",
+        state.chassis.position().x.to_fixed_saturating() > Fixed::HALF,
+        "positive steering should produce signed +X (right) displacement: pos={:?}",
         state.chassis.position()
     );
+    assert_eq!(SxsInput::default(), SxsInput::ZERO);
 
     // Verify read-only visual articulation readout does not mutate sim state.
     let before = state;
