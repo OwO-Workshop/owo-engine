@@ -4,6 +4,7 @@
 //! - Fail-closed request dispatcher enforcing `256 KiB` / `4 KiB` / `30 s` caps, path guards,
 //!   `RULE-036` secret rejection, and Pillar 5 approval gates.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -48,7 +49,7 @@ use crate::limits::{
 use crate::mcp::{McpPolicy, PolicyDecision};
 use crate::paths::{DataPlaneDirs, default_config_path, reject_traversal_or_control};
 use crate::play::PlaySessionStore;
-use crate::watcher::WorkspaceWatcher;
+use crate::watcher::{WorkspaceWatcher, WorkspaceWatcherConfig};
 
 /// Daemon version string reported in `hello`, `register`, and `engine.version`.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -80,6 +81,7 @@ pub struct DaemonState {
     pub replay_scrubber: Mutex<Option<ReplayScrubber>>,
     pub mirror: Mutex<AgentMirrorSession>,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
+    pub script_lkg: Mutex<BTreeMap<String, String>>,
     pub approvals: ApprovalStore,
     pub play_sessions: PlaySessionStore,
     config_generation: AtomicU64,
@@ -175,6 +177,17 @@ impl DaemonServer {
         let pie_session = PieSession::new(PIE_DEFAULT_SNAPSHOT_CAPACITY)
             .map_err(|err| DaemonError::ConfigParse(format!("initialize PIE session: {err}")))?;
 
+        let editor_bus = Arc::new(Mutex::new(EditorBus::new(SceneIr::new("default", 0))));
+        let initial_watcher = WorkspaceWatcher::start(
+            WorkspaceWatcherConfig {
+                workspace_root: dirs.artifacts.clone(),
+                watched_scene_rel: None,
+                debounce_ms: 50,
+            },
+            Arc::clone(&editor_bus),
+        )
+        .ok();
+
         let state = Arc::new(DaemonState {
             config: Mutex::new(options.config),
             config_path: Mutex::new(default_config_path(None).ok()),
@@ -185,11 +198,12 @@ impl DaemonServer {
             shutdown: Arc::new(AtomicBool::new(false)),
             active_connections: Arc::new(AtomicUsize::new(0)),
             job_pool,
-            editor_bus: Arc::new(Mutex::new(EditorBus::new(SceneIr::new("default", 0)))),
+            editor_bus,
             pie_session: Mutex::new(pie_session),
             replay_scrubber: Mutex::new(None),
             mirror: Mutex::new(AgentMirrorSession::new(SceneIr::new("default", 0))),
-            watcher: Mutex::new(None),
+            watcher: Mutex::new(initial_watcher),
+            script_lkg: Mutex::new(BTreeMap::new()),
             approvals: ApprovalStore::new(),
             play_sessions: PlaySessionStore::new(),
             config_generation: AtomicU64::new(1),
@@ -527,30 +541,8 @@ pub fn dispatch_request(
             let card = state.approvals.confirm(approval_id)?;
             to_object_map(&card)
         }
-        "approval.deny" => {
-            let approval_id = params
-                .get("approval_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ErrorObject::new(
-                        ErrorCode::InvalidParams,
-                        "approval.deny requires string `approval_id`",
-                    )
-                })?;
-            let card = state.approvals.deny(approval_id)?;
-            let mut out = to_object_map(&card)?;
-            out.insert("denied".into(), Value::Bool(true));
-            Ok(out)
-        }
-        "approval.list" => {
-            let cards = state.approvals.list();
-            let cards_val = serde_json::to_value(&cards)
-                .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
-            let mut out = Map::new();
-            out.insert("count".into(), Value::from(cards.len() as u64));
-            out.insert("approvals".into(), cards_val);
-            Ok(out)
-        }
+        "approval.deny" => crate::parity_ops::op_approval_deny(&params, state),
+        "approval.list" => crate::parity_ops::op_approval_list(state),
         "event.emit" => {
             let bytes = validate_event_emit(params)?;
             let mut out = Map::new();
@@ -838,7 +830,9 @@ fn config_digest_hex(config: &EngineConfig) -> String {
     bytes_digest_hex(&bytes)
 }
 
-fn to_object_map<T: serde::Serialize>(val: &T) -> Result<Map<String, Value>, ErrorObject> {
+pub(crate) fn to_object_map<T: serde::Serialize>(
+    val: &T,
+) -> Result<Map<String, Value>, ErrorObject> {
     let json_val = serde_json::to_value(val)
         .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     match json_val {
@@ -1077,6 +1071,7 @@ mod tests {
             replay_scrubber: Mutex::new(None),
             mirror: Mutex::new(AgentMirrorSession::new(SceneIr::default())),
             watcher: Mutex::new(None),
+            script_lkg: Mutex::new(BTreeMap::new()),
             approvals: ApprovalStore::new(),
             play_sessions: PlaySessionStore::new(),
             config_generation: AtomicU64::new(1),

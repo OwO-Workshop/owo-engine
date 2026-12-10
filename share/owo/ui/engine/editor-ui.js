@@ -410,14 +410,11 @@
                 if (rpcCall) {
                   let parsedArgs = {};
                   if (typeof card.payload_json === 'string' && card.payload_json.length > 0) {
-                    try {
-                      const decoded = JSON.parse(card.payload_json);
-                      if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
-                        parsedArgs = decoded;
-                      }
-                    } catch (_parseErr) {
-                      parsedArgs = {};
+                    const decoded = JSON.parse(card.payload_json);
+                    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+                      throw new Error('Approval card payload must be a JSON object');
                     }
+                    parsedArgs = decoded;
                   }
                   await rpcCall('/api/svc/engine/approval.confirm', {
                     approval_id: card.approval_id,

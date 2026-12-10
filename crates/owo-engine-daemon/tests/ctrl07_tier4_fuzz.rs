@@ -118,6 +118,33 @@ fn ctrl07_fuzz_malformed_scenes_adversarial_rhai_and_path_traversal() {
             .is_err()
         );
     }
+
+    // 4. Pillar 5 security boundaries: user_config rejects explicit output_path (e.g. ~/.ssh/config),
+    // and job_submit subprocess rejects arbitrary build/run subcommands.
+    assert!(
+        try_invoke(
+            state,
+            "engine.config_write",
+            json!({
+                "toml": "schema_version = 1\nlocal_only = true\n",
+                "target": "user_config",
+                "output_path": "~/.ssh/config"
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        try_invoke(
+            state,
+            "engine.job_submit",
+            json!({
+                "kind": "subprocess",
+                "binary": "cargo",
+                "args": { "argv": ["run"] }
+            })
+        )
+        .is_err()
+    );
 }
 
 #[test]

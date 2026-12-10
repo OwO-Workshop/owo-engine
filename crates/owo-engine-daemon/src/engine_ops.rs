@@ -28,10 +28,10 @@ use owo_engine_sim::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::config::{EngineConfig, validate_config_path};
+use crate::config::EngineConfig;
 use crate::control::DaemonState;
 use crate::limits::{MAX_CONFIG_BYTES, bytes_digest_hex, lock_unpoisoned};
-use crate::paths::{DataPlaneDirs, resolve_tilde_path};
+use crate::paths::{DataPlaneDirs, validate_contained_path, validate_workspace_root};
 use crate::subprocess::{AllowedBinary, SubprocessSpec, run_subprocess};
 
 const DEFAULT_SIM_TICKS: u64 = 600;
@@ -119,10 +119,12 @@ pub(crate) fn build_approval_preview(command: &str, args: &Map<String, Value>) -
             "game": args.get("game").and_then(Value::as_str).unwrap_or("sxs-sandbox"),
             "path": args.get("path").and_then(Value::as_str).unwrap_or(""),
             "dry_run": args.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+            "workspace_root": args.get("workspace_root").and_then(Value::as_str).unwrap_or(""),
         }),
         "engine.config_write" => json!({
             "action": "config_write",
             "toml_bytes": args.get("toml").and_then(Value::as_str).map_or(0, str::len),
+            "target": args.get("target").and_then(Value::as_str).unwrap_or("artifact"),
             "output_path": args.get("output_path").and_then(Value::as_str).unwrap_or("engine.toml"),
         }),
         _ => json!({ "action": command }),
@@ -296,17 +298,11 @@ fn op_sim_run(
         .unwrap_or(CORE_PARITY_TICK_RATE_HZ);
 
     if target == "active_scene" {
-        let scene = lock_unpoisoned(&state.editor_bus).scene().clone();
-        let baked = bake_scene(&scene, &ValidationContext::default()).map_err(|err| {
-            ErrorObject::new(
-                ErrorCode::InvalidParams,
-                format!("active_scene bake failed: {err}"),
-            )
-        })?;
+        let (scene, baked) = bake_active_scene(state)?;
         let mut driver = SimDriver::new(baked.world, BakedInput::default()).map_err(|err| {
             ErrorObject::new(ErrorCode::InternalError, format!("sim_run driver: {err}"))
         })?;
-        let scene_seed_u64 = u64::try_from(scene.world_seed).unwrap_or(0);
+        let scene_seed_u64 = scene.world_seed.cast_unsigned();
         let mut builder = TapeBuilder::new(tick_rate_hz, 16, scene_seed_u64, baked.map_hash)
             .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
         let default_in = BakedInput::default();
@@ -327,7 +323,7 @@ fn op_sim_run(
         let mut out = Map::new();
         out.insert("target".into(), Value::String("active_scene".into()));
         out.insert("scene_name".into(), Value::String(scene.name));
-        out.insert("seed".into(), Value::from(scene.world_seed));
+        out.insert("seed".into(), Value::from(scene_seed_u64));
         out.insert("ticks".into(), Value::from(driver.tick_count()));
         out.insert("tick_rate_hz".into(), Value::from(tick_rate_hz));
         out.insert(
@@ -390,6 +386,19 @@ fn op_sim_run(
     Ok(out)
 }
 
+fn bake_active_scene(
+    state: &DaemonState,
+) -> Result<(SceneIr, owo_engine_editor_ir::BakedScene), ErrorObject> {
+    let scene = lock_unpoisoned(&state.editor_bus).scene().clone();
+    let baked = bake_scene(&scene, &ValidationContext::default()).map_err(|err| {
+        ErrorObject::new(
+            ErrorCode::InvalidParams,
+            format!("active_scene bake failed: {err}"),
+        )
+    })?;
+    Ok((scene, baked))
+}
+
 fn target_default_map_hash(target: &str) -> [u8; 32] {
     match target {
         "sxs-sandbox" => [0x53u8; 32],
@@ -443,13 +452,7 @@ fn op_replay_verify(
         .unwrap_or("core_parity");
     let tape = load_tape_from_args(args, &state.dirs)?;
     let report = if target == "active_scene" {
-        let scene = lock_unpoisoned(&state.editor_bus).scene().clone();
-        let baked = bake_scene(&scene, &ValidationContext::default()).map_err(|err| {
-            ErrorObject::new(
-                ErrorCode::InvalidParams,
-                format!("active_scene bake failed: {err}"),
-            )
-        })?;
+        let (_, baked) = bake_active_scene(state)?;
         let base_world = baked.world;
         verify_replay(&tape, |_, _| base_world, baked_input_from_le_bytes).map_err(|err| {
             ErrorObject::new(
@@ -512,13 +515,7 @@ fn op_replay_bisect(
     let corrupt_tick = args.get("corrupt_tick").and_then(Value::as_u64);
 
     let report = if target == "active_scene" {
-        let scene = lock_unpoisoned(&state.editor_bus).scene().clone();
-        let baked = bake_scene(&scene, &ValidationContext::default()).map_err(|err| {
-            ErrorObject::new(
-                ErrorCode::InvalidParams,
-                format!("active_scene bake failed: {err}"),
-            )
-        })?;
+        let (_, baked) = bake_active_scene(state)?;
         let base_world: BakedWorld = baked.world;
         replay_bisect(
             &tape,
@@ -1252,15 +1249,6 @@ fn op_audio_generate(
     let dur_u32 = u32::try_from(duration_ms).unwrap_or(250).max(20);
     let sustain_ms = dur_u32 / 3;
     let eff_decay_ms = dur_u32.saturating_sub(sustain_ms).max(10);
-    let recipe_json = json!({
-        "kind": "sfxr",
-        "waveform": waveform_name,
-        "sample_rate": DEFAULT_SAMPLE_RATE,
-        "seed": seed.max(1),
-        "base_freq_hz": base_freq_hz as f32,
-        "sustain_ms": sustain_ms,
-        "decay_ms": eff_decay_ms,
-    });
     let sfxr: SfxrRecipe = serde_json::from_value(json!({
         "waveform": waveform,
         "sample_rate": DEFAULT_SAMPLE_RATE,
@@ -1270,13 +1258,16 @@ fn op_audio_generate(
         "decay_ms": eff_decay_ms,
     }))
     .map_err(|err| ErrorObject::new(ErrorCode::InternalError, format!("sfxr recipe: {err}")))?;
-    let pcm = compile_recipe(&AudioRecipe::Sfxr(sfxr), RecipeLimits::default()).map_err(|err| {
+    let recipe = AudioRecipe::Sfxr(sfxr);
+    let pcm = compile_recipe(&recipe, RecipeLimits::default()).map_err(|err| {
         ErrorObject::new(
             ErrorCode::InternalError,
             format!("owo-engine-audio synthesis failed: {err}"),
         )
     })?;
     let pcm_hash = pcm.blake3_hash().to_hex();
+    let recipe_json = serde_json::to_value(&recipe)
+        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
 
     let bytes = if rel_out.ends_with(".wav") {
         encode_mono_pcm16_wav(pcm.sample_rate, &pcm.samples)
@@ -1365,36 +1356,25 @@ fn op_tape_record_bot(
 
     let script_path = args.get("script_path").and_then(Value::as_str);
     let script_source = args.get("script_source").and_then(Value::as_str);
-    if script_path.is_some() && script_source.is_some() {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            "provide either `script_path` or `script_source`, not both",
-        ));
-    }
+    let resolved_script = match (script_source, script_path) {
+        (Some(_), Some(_)) => {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "provide either `script_path` or `script_source`, not both",
+            ));
+        }
+        (Some(src), None) => Some(src.to_owned()),
+        (None, Some(rel_script)) => {
+            let resolved = resolve_artifact(&state.dirs, rel_script)?;
+            Some(read_bounded_utf8(&resolved, 64 * 1024)?)
+        }
+        (None, None) => None,
+    };
 
     let (tape, state_hash, chain_hash, bot_script_used, rhai_ops, rhai_commands) =
-        if let Some(src) = script_source {
+        if let Some(src) = resolved_script.as_deref() {
             let res = crate::parity_ops::record_rhai_bot_tape(
                 src,
-                seed,
-                CORE_PARITY_MAP_HASH,
-                tick_rate_hz,
-                ticks,
-                state,
-            )?;
-            (
-                res.tape,
-                res.state_hash,
-                res.chain_hash,
-                true,
-                res.total_ops,
-                res.total_commands,
-            )
-        } else if let Some(rel_script) = script_path {
-            let resolved = resolve_artifact(&state.dirs, rel_script)?;
-            let src = read_bounded_utf8(&resolved, 64 * 1024)?;
-            let res = crate::parity_ops::record_rhai_bot_tape(
-                &src,
                 seed,
                 CORE_PARITY_MAP_HASH,
                 tick_rate_hz,
@@ -1514,8 +1494,10 @@ fn op_build_publish_wasm(
     let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
 
     // Always bake core.lpak deterministically into the publish bundle.
-    let scene_seed =
-        u64::try_from(lock_unpoisoned(&state.editor_bus).scene().world_seed).unwrap_or(0);
+    let scene_seed = lock_unpoisoned(&state.editor_bus)
+        .scene()
+        .world_seed
+        .cast_unsigned();
     let mut base_palette = [[0u8; 4]; 256];
     for (idx, entry) in base_palette.iter_mut().enumerate() {
         let v = u8::try_from(idx).unwrap_or(255);
@@ -1547,12 +1529,14 @@ fn op_build_publish_wasm(
     let mut packaged_files: Vec<String> = vec![core_lpak_rel.clone()];
 
     if !dry_run {
-        let ws_root = match args.get("workspace_root").and_then(Value::as_str) {
+        let raw_ws = match args.get("workspace_root").and_then(Value::as_str) {
             Some(raw) => PathBuf::from(raw),
             None => std::env::current_dir().map_err(|err| {
                 ErrorObject::new(ErrorCode::InternalError, format!("current_dir: {err}"))
             })?,
         };
+        let ws_root = validate_workspace_root(&raw_ws)
+            .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))?;
         let game_dir = ws_root.join("games").join(game);
         let build_dir = if game_dir.join("Cargo.toml").is_file() {
             game_dir
@@ -1565,6 +1549,7 @@ fn op_build_publish_wasm(
             binary_override: None,
             args: vec![
                 "build".into(),
+                "--offline".into(),
                 "--target".into(),
                 "wasm32-unknown-unknown".into(),
                 "--release".into(),
@@ -1607,38 +1592,38 @@ fn op_build_publish_wasm(
         let webgl_dest = resolve_artifact(&state.dirs, &webgl_rel)?;
         let wasm_bytes = read_bounded_bytes(&built_wasm, 32 * 1024 * 1024)?;
         write_artifact_bytes(&webgpu_dest, &wasm_bytes, 0o600)?;
-        write_artifact_bytes(&webgl_dest, &wasm_bytes, 0o600)?;
 
-        // Run wasm-opt optionally when installed in PATH (zero sh -c).
-        if is_binary_in_path("wasm-opt") {
-            let opt_spec = SubprocessSpec {
-                binary: AllowedBinary::WasmOpt,
-                binary_override: None,
-                args: vec![
-                    "-Oz".into(),
-                    webgpu_dest.display().to_string(),
-                    "-o".into(),
-                    webgpu_dest.display().to_string(),
-                ],
-                workspace_root: state.dirs.artifacts.clone(),
-                working_dir: state.dirs.artifacts.clone(),
-                timeout_ms: 120_000,
-            };
-            if let Ok(opt_out) = run_subprocess(&opt_spec, None)
-                && opt_out.exit_code == 0
-            {
-                wasm_opt_applied = true;
-            }
+        // Run wasm-opt optionally when installed (zero sh -c); copy optimized bytes to both outputs.
+        let opt_spec = SubprocessSpec {
+            binary: AllowedBinary::WasmOpt,
+            binary_override: None,
+            args: vec![
+                "-Oz".into(),
+                webgpu_dest.display().to_string(),
+                "-o".into(),
+                webgpu_dest.display().to_string(),
+            ],
+            workspace_root: state.dirs.artifacts.clone(),
+            working_dir: state.dirs.artifacts.clone(),
+            timeout_ms: 120_000,
+        };
+        if let Ok(opt_out) = run_subprocess(&opt_spec, None)
+            && opt_out.exit_code == 0
+        {
+            wasm_opt_applied = true;
         }
+        let final_wasm = read_bounded_bytes(&webgpu_dest, 32 * 1024 * 1024)?;
+        write_artifact_bytes(&webgl_dest, &final_wasm, 0o600)?;
 
         packaged_files.push(webgpu_rel);
         packaged_files.push(webgl_rel);
 
-        // Package crates/owo-engine-web assets (loader.js, index.html) if present.
-        let web_dir = ws_root.join("crates").join("owo-engine-web");
+        // Package crates/owo-engine-web/web assets (loader.js, index.html) with symlink containment.
         for asset in ["loader.js", "index.html"] {
-            let src = web_dir.join(asset);
-            if src.is_file() {
+            let rel_asset = Path::new("crates/owo-engine-web/web").join(asset);
+            if let Ok(src) = validate_contained_path(&ws_root, &rel_asset)
+                && src.is_file()
+            {
                 let data = read_bounded_bytes(&src, 1024 * 1024)?;
                 let dst_rel = format!("{rel_dir}/{asset}");
                 let dst = resolve_artifact(&state.dirs, &dst_rel)?;
@@ -1697,16 +1682,6 @@ fn find_first_wasm_file(dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-fn is_binary_in_path(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| {
-        let candidate = dir.join(name);
-        candidate.is_file()
-    })
-}
-
 fn op_config_write(
     args: &Map<String, Value>,
     state: &DaemonState,
@@ -1726,20 +1701,19 @@ fn op_config_write(
         .and_then(Value::as_str)
         .unwrap_or("artifact");
     let output_display = if target == "user_config" {
-        let dest = if let Some(explicit) = args.get("output_path").and_then(Value::as_str) {
-            validate_config_path(explicit, "output_path")
-                .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))?;
-            resolve_tilde_path(explicit, None)
-                .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))?
-        } else {
-            state.config_path_snapshot().ok_or_else(|| {
-                ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    "no configured engine.toml path available for target=user_config",
-                )
-            })?
-        };
-        crate::parity_ops::write_user_config_atomic(&dest, raw_toml)?;
+        if args.contains_key("output_path") {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "target=user_config writes only to the daemon's configured engine.toml path; omit `output_path`",
+            ));
+        }
+        let dest = state.config_path_snapshot().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "no configured engine.toml path available for target=user_config",
+            )
+        })?;
+        write_file_atomic_0600(&dest, raw_toml.as_bytes())?;
         dest.display().to_string()
     } else {
         let rel_out = args
@@ -1769,6 +1743,63 @@ fn op_config_write(
         out.insert("approval_id".into(), Value::String(aid.to_owned()));
     }
     Ok(out)
+}
+
+/// Atomically writes `bytes` to `dest` with `0600` permissions via a sibling temp file + `rename`,
+/// rejecting symlinks on `dest` or its parent directory.
+fn write_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), ErrorObject> {
+    let parent = dest.parent().ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidParams,
+            "config path must have a parent directory",
+        )
+    })?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidParams,
+            "config parent directory must be a non-symlink directory",
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidParams,
+            "config target must be a regular non-symlink file",
+        ));
+    }
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("engine.toml");
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
+    if let Err(err) = file
+        .set_permissions(Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ErrorObject::new(ErrorCode::InternalError, err.to_string()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ErrorObject::new(ErrorCode::InternalError, err.to_string()));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

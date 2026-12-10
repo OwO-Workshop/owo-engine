@@ -36,13 +36,13 @@ use owo_engine_sim::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::control::DaemonState;
+use crate::control::{DaemonState, to_object_map};
 use crate::engine_ops::{
     read_bounded_bytes, read_bounded_utf8, req_str, resolve_artifact, resolve_scoped_artifact,
     validate_safe_identifier, write_artifact_bytes,
 };
 use crate::jobs::{JobKind, JobOutcome, JobStatus};
-use crate::limits::{MAX_CONFIG_BYTES, bytes_digest_hex, contains_secret_pattern, lock_unpoisoned};
+use crate::limits::{bytes_digest_hex, contains_secret_pattern, lock_unpoisoned};
 use crate::subprocess::{AllowedBinary, SubprocessSpec, validate_binary_override};
 use crate::watcher::{
     MAX_SCENE_FILE_BYTES, WorkspaceWatcher, WorkspaceWatcherConfig, atomic_reload_scene,
@@ -64,17 +64,18 @@ pub(crate) fn op_scene_load(
     let content_opt = args.get("content").and_then(Value::as_str);
     let format_arg = args.get("format").and_then(Value::as_str);
 
-    match (path_opt, content_opt) {
+    let (format, rev, loaded_path) = match (path_opt, content_opt) {
         (Some(rel), None) => {
             let format = infer_scene_format(Some(rel), format_arg)?;
-            let canonical_root = fs::canonicalize(&state.dirs.artifacts).map_err(|err| {
-                ErrorObject::new(
-                    ErrorCode::InternalError,
-                    format!("canonicalize artifacts root: {err}"),
-                )
-            })?;
-            // Use `atomic_reload_scene` when extension matches `.ron`/`.toml`, else bounded read + load_from_str.
-            let rev = if rel.ends_with(".ron") || rel.ends_with(".toml") {
+            let ext_matches = (rel.ends_with(".ron") && format == SceneFormat::Ron)
+                || (rel.ends_with(".toml") && format == SceneFormat::Toml);
+            let rev = if ext_matches {
+                let canonical_root = fs::canonicalize(&state.dirs.artifacts).map_err(|err| {
+                    ErrorObject::new(
+                        ErrorCode::InternalError,
+                        format!("canonicalize artifacts root: {err}"),
+                    )
+                })?;
                 atomic_reload_scene(&canonical_root, Path::new(rel), &state.editor_bus).map_err(
                     |err| {
                         let code = match err {
@@ -104,24 +105,7 @@ pub(crate) fn op_scene_load(
                 })?;
                 bus.revision()
             };
-
-            let bus = lock_unpoisoned(&state.editor_bus);
-            let scene = bus.scene();
-            let mut out = Map::new();
-            out.insert("loaded".into(), Value::Bool(true));
-            out.insert("path".into(), Value::String(rel.to_owned()));
-            out.insert(
-                "format".into(),
-                Value::String(scene_format_str(format).into()),
-            );
-            out.insert("scene_name".into(), Value::String(scene.name.clone()));
-            out.insert("world_seed".into(), Value::from(scene.world_seed));
-            out.insert(
-                "entity_count".into(),
-                Value::from(scene.entities.len() as u64),
-            );
-            out.insert("revision".into(), Value::from(rev));
-            Ok(out)
+            (format, rev, Some(rel.to_owned()))
         }
         (None, Some(raw)) => {
             if raw.len() > MAX_SCENE_FILE_BYTES {
@@ -144,31 +128,41 @@ pub(crate) fn op_scene_load(
                     format!("failed to parse inline Scene IR: {err}"),
                 )
             })?;
-            let scene = bus.scene();
-            let mut out = Map::new();
-            out.insert("loaded".into(), Value::Bool(true));
-            out.insert(
-                "format".into(),
-                Value::String(scene_format_str(format).into()),
-            );
-            out.insert("scene_name".into(), Value::String(scene.name.clone()));
-            out.insert("world_seed".into(), Value::from(scene.world_seed));
-            out.insert(
-                "entity_count".into(),
-                Value::from(scene.entities.len() as u64),
-            );
-            out.insert("revision".into(), Value::from(bus.revision()));
-            Ok(out)
+            (format, bus.revision(), None)
         }
-        (Some(_), Some(_)) => Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            "scene_load accepts either `path` or `content`, not both",
-        )),
-        (None, None) => Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            "scene_load requires either `path` or `content`",
-        )),
+        (Some(_), Some(_)) => {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "scene_load accepts either `path` or `content`, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "scene_load requires either `path` or `content`",
+            ));
+        }
+    };
+
+    let bus = lock_unpoisoned(&state.editor_bus);
+    let scene = bus.scene();
+    let mut out = Map::new();
+    out.insert("loaded".into(), Value::Bool(true));
+    if let Some(path) = loaded_path {
+        out.insert("path".into(), Value::String(path));
     }
+    out.insert(
+        "format".into(),
+        Value::String(scene_format_str(format).into()),
+    );
+    out.insert("scene_name".into(), Value::String(scene.name.clone()));
+    out.insert("world_seed".into(), Value::from(scene.world_seed));
+    out.insert(
+        "entity_count".into(),
+        Value::from(scene.entities.len() as u64),
+    );
+    out.insert("revision".into(), Value::from(rev));
+    Ok(out)
 }
 
 pub(crate) fn op_scene_save(
@@ -682,10 +676,14 @@ pub(crate) fn op_script_hot_reload(
     })?;
 
     let limits = daemon_script_limits(state);
+    let prev_lkg = lock_unpoisoned(&state.script_lkg)
+        .get(script_id_str)
+        .cloned()
+        .unwrap_or_else(|| "// lkg placeholder".to_owned());
     let mut runtime = ScriptRuntime::new(limits, CommandBufferLimits::default())
         .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     runtime
-        .register_script(sid.clone(), "// lkg placeholder")
+        .register_script(sid.clone(), &prev_lkg)
         .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     let mut reloader = FileHotReloader::new(&state.dirs.artifacts).map_err(|err| {
         ErrorObject::new(
@@ -737,6 +735,9 @@ pub(crate) fn op_script_hot_reload(
                 }));
             }
         }
+    }
+    if reloaded && let Ok(new_src) = read_bounded_utf8(&resolved, MAX_SCRIPT_BYTES) {
+        lock_unpoisoned(&state.script_lkg).insert(script_id_str.to_owned(), new_src);
     }
 
     let mut out = Map::new();
@@ -904,7 +905,7 @@ pub(crate) fn op_asset_bake(
     let world_seed = args
         .get("world_seed")
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| u64::try_from(scene.world_seed).unwrap_or(0));
+        .unwrap_or_else(|| scene.world_seed.cast_unsigned());
 
     let input = BakerInput {
         world_seed,
@@ -1075,6 +1076,7 @@ pub(crate) fn op_job_submit(
             }
             None => vec!["--version".into()],
         };
+        validate_safe_job_subprocess_argv(binary, &argv)?;
         let cfg = state.config_snapshot();
         let binary_override = if binary == AllowedBinary::Blender {
             cfg.blender.binary_path.map(PathBuf::from)
@@ -1139,15 +1141,31 @@ pub(crate) fn op_job_submit(
             format!("submitted job `{job_id}` missing from pool"),
         )
     })?;
-    let val = serde_json::to_value(&record)
-        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
-    match val {
-        Value::Object(map) => Ok(map),
-        _ => Err(ErrorObject::new(
-            ErrorCode::InternalError,
-            "job record did not serialize to object",
-        )),
+    to_object_map(&record)
+}
+
+fn validate_safe_job_subprocess_argv(
+    binary: AllowedBinary,
+    argv: &[String],
+) -> Result<(), ErrorObject> {
+    let allowed = match binary {
+        AllowedBinary::Cargo => matches!(
+            argv.first().map(String::as_str),
+            Some("--version" | "metadata")
+        ),
+        AllowedBinary::WasmOpt => matches!(argv.first().map(String::as_str), Some("--version")),
+        AllowedBinary::Blender => matches!(argv.first().map(String::as_str), Some("--version")),
+    };
+    if !allowed {
+        return Err(ErrorObject::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "job_submit subprocess `{}` only permits read-only inspection flags (use build_publish_wasm or blender_export for builds/exports)",
+                binary.as_str()
+            ),
+        ));
     }
+    Ok(())
 }
 
 pub(crate) fn op_job_status(
@@ -1162,15 +1180,7 @@ pub(crate) fn op_job_status(
             format!("unknown job_id `{job_id}`"),
         )
     })?;
-    let val = serde_json::to_value(&record)
-        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
-    match val {
-        Value::Object(map) => Ok(map),
-        _ => Err(ErrorObject::new(
-            ErrorCode::InternalError,
-            "job record did not serialize to object",
-        )),
-    }
+    to_object_map(&record)
 }
 
 pub(crate) fn op_job_list(
@@ -1257,12 +1267,16 @@ pub(crate) fn op_blender_export(
         None => None,
     };
 
+    let export_script = state.dirs.jobs.join("blender_export.py");
+    let script_body = b"import sys, bpy\nout = sys.argv[-1]\nbpy.ops.export_scene.gltf(filepath=out, export_format='GLB')\n";
+    write_artifact_bytes(&export_script, script_body, 0o600)?;
+
     let argv = vec![
         "--background".to_owned(),
         blend_abs.display().to_string(),
         "--factory-startup".to_owned(),
-        "--python-expr".to_owned(),
-        "import bpy".to_owned(),
+        "--python".to_owned(),
+        export_script.display().to_string(),
         "--".to_owned(),
         output_abs.display().to_string(),
     ];
@@ -1365,8 +1379,15 @@ pub(crate) fn op_watcher_reload(
                 format!("canonicalize artifacts: {err}"),
             )
         })?;
-        let rev = atomic_reload_scene(&canonical_root, Path::new(rel), &state.editor_bus)
-            .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))?;
+        let rev = atomic_reload_scene(&canonical_root, Path::new(rel), &state.editor_bus).map_err(
+            |err| {
+                let code = match err {
+                    crate::error::DaemonError::SecretRejected(_) => ErrorCode::SecretRejected,
+                    _ => ErrorCode::InvalidParams,
+                };
+                ErrorObject::new(code, err.to_string())
+            },
+        )?;
         out.insert("reloaded".into(), Value::Bool(true));
         out.insert("path".into(), Value::String(rel.to_owned()));
         out.insert("revision".into(), Value::from(rev));
@@ -1795,12 +1816,13 @@ pub(crate) fn op_mirror_control(
             let tick = mirror.play_tick();
             let last_input = mirror.last_input();
             let hash = mirror.play_state_hash();
-            let seq = mirror
-                .apply_agent_play_tick(agent_id, tick, last_input, hash, Some(cam.clone()))
-                .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))?;
+            let tick_res =
+                mirror.apply_agent_play_tick(agent_id, tick, last_input, hash, Some(cam.clone()));
             if was_human {
                 let _ = mirror.human_takeover(None);
             }
+            let seq = tick_res
+                .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))?;
             out.insert("seq".into(), Value::from(seq));
             out.insert(
                 "agent_camera".into(),
@@ -1898,16 +1920,28 @@ pub(crate) fn op_artifacts_list(
         .unwrap_or(256)
         .clamp(1, 1_024);
 
-    let root = match subdir {
-        Some(rel) => resolve_artifact(&state.dirs, rel)?,
-        None => state.dirs.artifacts.clone(),
-    };
     let canonical_artifacts = fs::canonicalize(&state.dirs.artifacts).map_err(|err| {
         ErrorObject::new(
             ErrorCode::InternalError,
             format!("canonicalize artifacts: {err}"),
         )
     })?;
+    let root = match subdir {
+        Some(rel) => {
+            let resolved = resolve_artifact(&state.dirs, rel)?;
+            if resolved.exists() {
+                fs::canonicalize(&resolved).map_err(|err| {
+                    ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("canonicalize subdir: {err}"),
+                    )
+                })?
+            } else {
+                resolved
+            }
+        }
+        None => canonical_artifacts.clone(),
+    };
 
     let mut collected: Vec<(String, u64)> = Vec::new();
     if root.exists() && root.is_dir() {
@@ -1994,26 +2028,7 @@ pub(crate) fn op_approval_deny(
 ) -> Result<Map<String, Value>, ErrorObject> {
     let approval_id = req_str(args, "approval_id")?;
     let card = state.approvals.deny(approval_id)?;
-    let val = serde_json::to_value(&card)
-        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
-    let mut out = match val {
-        Value::Object(m) => m,
-        _ => Map::new(),
-    };
+    let mut out = to_object_map(&card)?;
     out.insert("denied".into(), Value::Bool(true));
     Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// Helper used by engine_ops::op_config_write for user_config atomic 0600 write
-// ---------------------------------------------------------------------------
-
-pub(crate) fn write_user_config_atomic(dest: &Path, raw_toml: &str) -> Result<(), ErrorObject> {
-    if raw_toml.len() > MAX_CONFIG_BYTES {
-        return Err(ErrorObject::new(
-            ErrorCode::FrameTooLarge,
-            format!("engine.toml exceeds maximum size ({MAX_CONFIG_BYTES} bytes)"),
-        ));
-    }
-    write_artifact_bytes(dest, raw_toml.as_bytes(), 0o600)
 }

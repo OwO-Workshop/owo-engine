@@ -326,6 +326,17 @@ fn ctrl07_full_end_to_end_parity_pipeline() {
 
     let arts = invoke(state, "engine.artifacts_list", json!({ "limit": 64 }));
     assert!(arts.get("count").and_then(Value::as_u64).unwrap_or(0) >= 4);
+    for entry in arts
+        .get("entries")
+        .and_then(Value::as_array)
+        .expect("entries")
+    {
+        let p = entry.get("path").and_then(Value::as_str).expect("path");
+        assert!(
+            !p.starts_with('/'),
+            "artifacts_list leaked absolute path: {p}"
+        );
+    }
 
     // 12. sim_run targeting active_scene & sxs-sandbox
     let sim_active = invoke(
