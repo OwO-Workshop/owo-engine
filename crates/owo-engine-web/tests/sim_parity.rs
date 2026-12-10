@@ -45,6 +45,8 @@ fn golden_core_parity_tape_deep_link_reproduces_exact_chain_hash() {
     let mut shell = WebShell::boot(WasmBackendKind::WebGpu, &url);
     assert!(shell.hud().has_flag(HUD_FLAG_REPLAY_ACTIVE));
     assert!(!shell.hud().has_flag(HUD_FLAG_DEEP_LINK_ERROR));
+    // Unverified chain_hash must remain zero until deterministic verification succeeds.
+    assert_eq!(shell.hud().chain_hash(), [0_u8; 32]);
 
     let shell_report = shell
         .verify_loaded_core_parity_replay()

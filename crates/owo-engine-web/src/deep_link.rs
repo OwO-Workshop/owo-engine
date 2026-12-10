@@ -78,18 +78,17 @@ pub fn parse_tape_deep_link_with_limits(
     fragment_or_url: &str,
     limits: TapeLimits,
 ) -> DeepLinkOutcome {
+    if fragment_or_url.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return DeepLinkOutcome::Invalid(DeepLinkError::ControlChar);
+    }
+
     let trimmed = fragment_or_url.trim();
     if trimmed.is_empty() || trimmed == "#" {
         return DeepLinkOutcome::None;
     }
 
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return DeepLinkOutcome::Invalid(DeepLinkError::ControlChar);
-    }
-
-    let max_len = limits
-        .max_encoded_bytes
-        .saturating_add(MAX_URL_PREFIX_OVERHEAD_BYTES);
+    let max_b64_len = limits.max_encoded_bytes.div_ceil(3).saturating_mul(4);
+    let max_len = max_b64_len.saturating_add(MAX_URL_PREFIX_OVERHEAD_BYTES);
     if trimmed.len() > max_len {
         return DeepLinkOutcome::Invalid(DeepLinkError::Oversized {
             len: trimmed.len(),
@@ -97,12 +96,9 @@ pub fn parse_tape_deep_link_with_limits(
         });
     }
 
-    if !contains_tape_param(trimmed) {
-        return DeepLinkOutcome::None;
-    }
-
     match decode_tape_fragment_with_limits(trimmed, limits) {
         Ok(tape) => DeepLinkOutcome::Loaded(tape),
+        Err(TapeError::MissingTapeFragment) => DeepLinkOutcome::None,
         Err(err) => DeepLinkOutcome::Invalid(DeepLinkError::TapeDecode(err)),
     }
 }
@@ -129,16 +125,4 @@ fn require_loaded_tape(fragment_or_url: &str) -> Result<Tape, DeepLinkError> {
         DeepLinkOutcome::Invalid(err) => Err(err),
         DeepLinkOutcome::None => Err(DeepLinkError::MissingTapeParam),
     }
-}
-
-fn contains_tape_param(input: &str) -> bool {
-    let body = match input.split_once('#') {
-        Some((_, frag)) => frag,
-        None => match input.split_once('?') {
-            Some((_, query)) => query,
-            None => input,
-        },
-    };
-    body.split('&')
-        .any(|pair| pair.strip_prefix("tape=").is_some())
 }

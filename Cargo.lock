@@ -1614,7 +1614,6 @@ dependencies = [
  "js-sys",
  "owo-engine-asset",
  "owo-engine-audio",
- "owo-engine-math",
  "owo-engine-render",
  "owo-engine-sim",
  "wasm-bindgen",

@@ -4,7 +4,8 @@
 
 use owo_engine_audio::{AudioCommand, AudioEventSink, AudioLimits};
 use owo_engine_sim::{
-    ReplayVerifyReport, Tape, hex_encode_32, verify_core_parity_tape, verify_reference_tape,
+    ReplayVerifyError, ReplayVerifyReport, Tape, hex_encode_32, verify_core_parity_tape,
+    verify_reference_tape,
 };
 
 use crate::deep_link::{DeepLinkError, DeepLinkOutcome, parse_tape_deep_link};
@@ -49,7 +50,6 @@ impl WebShell {
                 let total_ticks = tape.header().total_ticks;
                 hud.set_flag(HUD_FLAG_REPLAY_ACTIVE, true);
                 hud.set_replay_progress(0, total_ticks);
-                hud.set_chain_hash(tape.header().expected_chain_hash);
                 ShellReplayState::Loaded {
                     tape,
                     verified: None,
@@ -94,65 +94,44 @@ impl WebShell {
     pub fn verify_loaded_core_parity_replay(
         &mut self,
     ) -> Result<ReplayVerifyReport, DeepLinkError> {
-        let tape = match &self.replay {
-            ShellReplayState::Loaded { tape, .. } => tape.clone(),
-            ShellReplayState::FallbackError(err) => return Err(err.clone()),
-            ShellReplayState::Interactive => {
-                return Err(DeepLinkError::MissingTapeParam);
-            }
-        };
-
-        match verify_core_parity_tape(&tape) {
-            Ok(report) => {
-                self.hud.set_tick(report.ticks_verified);
-                self.hud
-                    .set_replay_progress(report.ticks_verified, tape.header().total_ticks);
-                self.hud.set_chain_hash(report.final_chain_hash);
-                self.hud.set_flag(HUD_FLAG_REPLAY_ACTIVE, true);
-                self.hud.set_flag(HUD_FLAG_DEEP_LINK_ERROR, false);
-                self.replay = ShellReplayState::Loaded {
-                    tape,
-                    verified: Some(report),
-                };
-                Ok(report)
-            }
-            Err(err) => {
-                let dl_err = DeepLinkError::ReplayVerify(err);
-                self.hud.set_flag(HUD_FLAG_REPLAY_ACTIVE, false);
-                self.hud.set_flag(HUD_FLAG_DEEP_LINK_ERROR, true);
-                self.replay = ShellReplayState::FallbackError(dl_err.clone());
-                Err(dl_err)
-            }
-        }
+        self.verify_loaded_replay(verify_core_parity_tape)
     }
 
     /// Verify a loaded `#tape=` replay against [`owo_engine_sim::ReferenceWorld`] and
     /// publish the resulting `chain_hash` and tick count into [`HudBridge`].
     pub fn verify_loaded_reference_replay(&mut self) -> Result<ReplayVerifyReport, DeepLinkError> {
-        let tape = match &self.replay {
-            ShellReplayState::Loaded { tape, .. } => tape.clone(),
-            ShellReplayState::FallbackError(err) => return Err(err.clone()),
-            ShellReplayState::Interactive => {
-                return Err(DeepLinkError::MissingTapeParam);
+        self.verify_loaded_replay(verify_reference_tape)
+    }
+
+    fn verify_loaded_replay(
+        &mut self,
+        verify: fn(&Tape) -> Result<ReplayVerifyReport, ReplayVerifyError>,
+    ) -> Result<ReplayVerifyReport, DeepLinkError> {
+        let result = match &self.replay {
+            ShellReplayState::Loaded { tape, .. } => {
+                verify(tape).map(|report| (report, tape.header().total_ticks))
             }
+            ShellReplayState::FallbackError(err) => return Err(err.clone()),
+            ShellReplayState::Interactive => return Err(DeepLinkError::MissingTapeParam),
         };
 
-        match verify_reference_tape(&tape) {
-            Ok(report) => {
+        match result {
+            Ok((report, total_ticks)) => {
                 self.hud.set_tick(report.ticks_verified);
                 self.hud
-                    .set_replay_progress(report.ticks_verified, tape.header().total_ticks);
+                    .set_replay_progress(report.ticks_verified, total_ticks);
                 self.hud.set_chain_hash(report.final_chain_hash);
                 self.hud.set_flag(HUD_FLAG_REPLAY_ACTIVE, true);
                 self.hud.set_flag(HUD_FLAG_DEEP_LINK_ERROR, false);
-                self.replay = ShellReplayState::Loaded {
-                    tape,
-                    verified: Some(report),
-                };
+                if let ShellReplayState::Loaded { verified, .. } = &mut self.replay {
+                    *verified = Some(report);
+                }
                 Ok(report)
             }
             Err(err) => {
                 let dl_err = DeepLinkError::ReplayVerify(err);
+                self.hud.set_replay_progress(0, 0);
+                self.hud.set_chain_hash([0_u8; 32]);
                 self.hud.set_flag(HUD_FLAG_REPLAY_ACTIVE, false);
                 self.hud.set_flag(HUD_FLAG_DEEP_LINK_ERROR, true);
                 self.replay = ShellReplayState::FallbackError(dl_err.clone());

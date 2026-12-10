@@ -24,6 +24,7 @@ import { bootOwoEngine } from "./loader.js";
         },
         boot_web_shell: (backend, hash) => {
           booted = { backend, hash };
+          return { backend, hash };
         },
       };
     },
@@ -31,6 +32,7 @@ import { bootOwoEngine } from "./loader.js";
 
   assert.equal(result.backend, "webgpu");
   assert.equal(result.wasmUrl, "./game_webgpu.wasm");
+  assert.deepEqual(result.shell, { backend: "webgpu", hash: "#tape=mockpayload" });
   assert.equal(loadedJs, "./game_webgpu.js");
   assert.equal(loadedWasm, "./game_webgpu.wasm");
   assert.equal(initWasm, "./game_webgpu.wasm");

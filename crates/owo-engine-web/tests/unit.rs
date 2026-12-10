@@ -116,7 +116,7 @@ fn deep_link_parser_accepts_valid_and_rejects_malformed() {
         DeepLinkOutcome::Loaded(tape)
     );
 
-    // Reject control characters (NUL, LF, DEL).
+    // Reject control characters (NUL, LF, DEL), including leading/trailing CR/LF.
     assert_eq!(
         parse_tape_deep_link("#tape=abc\0def"),
         DeepLinkOutcome::Invalid(DeepLinkError::ControlChar)
@@ -126,8 +126,18 @@ fn deep_link_parser_accepts_valid_and_rejects_malformed() {
         DeepLinkOutcome::Invalid(DeepLinkError::ControlChar)
     );
     assert_eq!(
+        parse_tape_deep_link("\n#tape=abc\r\n"),
+        DeepLinkOutcome::Invalid(DeepLinkError::ControlChar)
+    );
+    assert_eq!(
         parse_tape_deep_link("#tape=abc\x7Fdef"),
         DeepLinkOutcome::Invalid(DeepLinkError::ControlChar)
+    );
+
+    // Query-only `?tape=` without `#` fragment is treated as no deep-link (None).
+    assert_eq!(
+        parse_tape_deep_link("https://example.invalid/game?tape=abc"),
+        DeepLinkOutcome::None
     );
 
     // Reject oversized fragment.

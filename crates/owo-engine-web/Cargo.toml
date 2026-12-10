@@ -18,7 +18,6 @@ webgl = ["owo-engine-render/webgl"]
 [dependencies]
 owo-engine-asset = { path = "../owo-engine-asset" }
 owo-engine-audio = { path = "../owo-engine-audio" }
-owo-engine-math = { path = "../owo-engine-math" }
 owo-engine-render = { path = "../owo-engine-render" }
 owo-engine-sim = { path = "../owo-engine-sim" }
 
@@ -31,8 +30,6 @@ web-sys = { version = "0.3", features = [
   "AbortSignal",
   "Cache",
   "CacheStorage",
-  "HtmlCanvasElement",
-  "Location",
   "RequestInit",
   "RequestMode",
   "Response",

@@ -186,6 +186,11 @@ pub trait ChunkTransport {
 
     /// Abort an in-flight transport request (`AbortController::abort()` on `wasm32`).
     fn abort(&mut self, transport_id: u64);
+
+    /// Whether transport-managed browser cache storage degraded to network-only fallback.
+    fn is_cache_degraded(&self) -> bool {
+        false
+    }
 }
 
 /// Read-only observability counters for [`WebChunkFetcher`].
@@ -203,7 +208,6 @@ pub struct FetcherStats {
 enum RequestState {
     Immediate(FetchPoll),
     InFlight { transport_id: u64, filename: String },
-    Cancelled,
 }
 
 /// Progressive chunk fetcher combining path-guarded URLs, `AbortController` cancellation,
@@ -236,9 +240,11 @@ impl<T: ChunkTransport, C: ChunkCache> WebChunkFetcher<T, C> {
         &self.base_url
     }
 
-    /// Current observability counters.
+    /// Current observability counters (combining cache and transport degradation state).
     pub fn stats(&self) -> FetcherStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.cache_degraded |= self.transport.is_cache_degraded();
+        stats
     }
 
     /// Borrow the underlying transport.
@@ -268,11 +274,7 @@ impl<T: ChunkTransport, C: ChunkCache> WebChunkFetcher<T, C> {
     }
 
     fn resolve_url(&self, filename: &str) -> String {
-        if self.base_url.is_empty() {
-            filename.to_owned()
-        } else {
-            format!("{}/{filename}", self.base_url)
-        }
+        format!("{}/{filename}", self.base_url)
     }
 }
 
@@ -333,7 +335,6 @@ impl<T: ChunkTransport, C: ChunkCache> ChunkFetcher for WebChunkFetcher<T, C> {
 
         match state {
             RequestState::Immediate(poll) => poll,
-            RequestState::Cancelled => FetchPoll::Failed(FetchError::Cancelled),
             RequestState::InFlight {
                 transport_id,
                 filename,
@@ -361,19 +362,19 @@ impl<T: ChunkTransport, C: ChunkCache> ChunkFetcher for WebChunkFetcher<T, C> {
     }
 
     fn cancel_fetch(&mut self, handle: ChunkRequestHandle) {
-        if let Some(state) = self.requests.get_mut(&handle) {
-            if let RequestState::InFlight { transport_id, .. } = *state {
-                self.transport.abort(transport_id);
-                self.stats.aborted_count = self.stats.aborted_count.saturating_add(1);
-            }
-            *state = RequestState::Cancelled;
+        if let Some(RequestState::InFlight { transport_id, .. }) = self.requests.remove(&handle) {
+            self.transport.abort(transport_id);
+            self.stats.aborted_count = self.stats.aborted_count.saturating_add(1);
         }
     }
 }
 
 fn sanitize_base_url(base_url: &str) -> String {
+    if base_url.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return ".".to_owned();
+    }
     let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if trimmed.is_empty() {
         ".".to_owned()
     } else {
         trimmed.to_owned()
@@ -472,6 +473,10 @@ mod browser {
                 entry.controller.abort();
                 *entry.state.borrow_mut() = FetchPoll::Failed(FetchError::Cancelled);
             }
+        }
+
+        fn is_cache_degraded(&self) -> bool {
+            self.cache_degraded.get()
         }
     }
 

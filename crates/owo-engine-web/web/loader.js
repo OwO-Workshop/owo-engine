@@ -10,6 +10,6 @@ export async function bootOwoEngine(env = globalThis) {
     : await (isWebGpu ? import("./game_webgpu.js") : import("./game_webgl.js"));
   if (mod && typeof mod.default === "function") await mod.default(wasmUrl);
   const hash = typeof env?.location?.hash === "string" ? env.location.hash : "";
-  if (mod && typeof mod.boot_web_shell === "function") mod.boot_web_shell(isWebGpu ? "webgpu" : "webgl", hash);
-  return { backend: isWebGpu ? "webgpu" : "webgl", wasmUrl };
+  const shell = mod && typeof mod.boot_web_shell === "function" ? mod.boot_web_shell(isWebGpu ? "webgpu" : "webgl", hash) : null;
+  return { backend: isWebGpu ? "webgpu" : "webgl", wasmUrl, shell };
 }
