@@ -227,6 +227,97 @@
   border-color: var(--owo-border-accent);
 }
 
+.owo-hierarchy-item.is-agent-selected {
+  border-color: var(--owo-status-running);
+  box-shadow: inset 3px 0 0 var(--owo-status-running);
+}
+
+.owo-panel-determinism {
+  flex: 0 0 auto;
+}
+
+.owo-scrubber-bar {
+  flex-wrap: wrap;
+}
+
+.owo-scrubber-range {
+  flex: 1 1 140px;
+  min-width: 100px;
+  accent-color: var(--owo-accent-primary);
+}
+
+.owo-bisect-view {
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 110px;
+  overflow-y: auto;
+  font-family: var(--owo-font-mono);
+  font-size: 11px;
+  color: var(--owo-text-secondary);
+}
+
+.owo-bisect-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: var(--owo-bg-surface);
+  border: 1px solid var(--owo-border-subtle);
+}
+
+.owo-panel-mirror {
+  flex: 0 1 auto;
+  min-height: 140px;
+}
+
+.owo-activity-feed {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  max-height: 130px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.owo-activity-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--owo-bg-surface);
+  border: 1px solid var(--owo-border-subtle);
+  font-family: var(--owo-font-mono);
+  font-size: 11px;
+  color: var(--owo-text-primary);
+}
+
+.owo-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--owo-bg-surface);
+  border: 1px solid var(--owo-border-subtle);
+  margin-top: 6px;
+}
+
+.owo-approval-card.is-danger {
+  border-color: var(--owo-border-accent);
+}
+
+.owo-approval-card-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .owo-tab-row {
   display: flex;
   gap: 4px;

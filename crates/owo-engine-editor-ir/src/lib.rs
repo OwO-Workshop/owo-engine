@@ -12,10 +12,12 @@
 
 pub mod bake;
 pub mod bus;
+pub mod determinism;
 pub mod error;
 pub mod hud;
 pub mod inspector;
 pub mod ir;
+pub mod mirror;
 pub mod schema;
 pub mod validate;
 pub mod viewport;
@@ -28,6 +30,13 @@ pub use bake::{
 pub use bus::{
     DEFAULT_MAX_HISTORY, EditorBus, EditorCommand, EditorEvent, MAX_BATCH_DEPTH,
     MAX_HISTORY_CAPACITY,
+};
+pub use determinism::{
+    ApprovalAction, ApprovalCardStatus, BAKED_INPUT_BYTE_WIDTH, BisectDiffView, BisectFieldDiff,
+    DeterminismError, MAX_APPROVAL_CARDS, MAX_SCRUBBER_TICKS, MicroApprovalCard,
+    MicroApprovalQueue, PIE_DEFAULT_SNAPSHOT_CAPACITY, PieMode, PieRestoreReport, PieSession,
+    PieSnapshotSummary, ReplayScrubber, ResimulateReport, ScrubberSeekResult,
+    baked_input_from_le_bytes, baked_input_to_le_bytes, run_baked_replay_bisect,
 };
 pub use error::{BakeError, EditorError, IrError};
 pub use hud::{
@@ -45,6 +54,10 @@ pub use ir::{
     ComponentIr, DEFAULT_MAX_LOCAL_COORD, EntityIr, IrFixedVec3, IrWorldVec3,
     MAX_COMPONENTS_PER_ENTITY, MAX_IR_BYTES, MAX_LOCAL_COORD_BITS, MAX_SCENE_ENTITIES,
     SCENE_IR_VERSION, SceneFormat, SceneIr, TransformIr,
+};
+pub use mirror::{
+    AgentCameraFocus, AgentMirrorSession, ControlOwner, MAX_ACTIVITY_FEED, MirrorActivityEntry,
+    MirrorActivityKind, MirrorError, TakeoverReceipt,
 };
 pub use schema::{
     component_ir_schema, editor_command_schema, reflect_editor_ui_schemas_json,

@@ -294,3 +294,217 @@ test('tier4: fuzz rapid gizmo drags, 9-theme switches, inspector edges, and conc
   assert.ok(session.state.scene.entities.length >= 1);
   assert.ok(session.state.revision > 0);
 });
+
+// ---------------------------------------------------------------------------
+// EDIT-03 4-Tier Verification (PIE, Scrubber, Bisect, Approvals, Agent Mirror)
+// ---------------------------------------------------------------------------
+
+test('tier1 (EDIT-03): PIE snapshot/restore, +1/-1 stepping, Scrubber seek, Bisect, and Pillar 5 Approvals', () => {
+  const session = core.createEditorSession();
+  const initialHash = core.computeSceneHashHex(session.state.scene);
+
+  // PIE start -> +1/+1 -> -1 -> +1 -> stop & restore exact hash.
+  assert.throws(() => session.pie.stepBackward());
+  const started = session.pie.startPlay();
+  assert.equal(started.mode, 'playing');
+  assert.equal(started.pre_play_hash, initialHash);
+  assert.throws(() => session.pie.stepBackward());
+
+  const r1 = session.pie.stepForward({ move_x: 16384, move_z: 32768, buttons: 1 });
+  const r2 = session.pie.stepForward({ move_x: -8192, move_z: 16384, buttons: 0 });
+  assert.equal(r1.tick, 1);
+  assert.equal(r2.tick, 2);
+  assert.notEqual(r1.state_hash, initialHash);
+
+  const back1 = session.pie.stepBackward();
+  assert.equal(back1.tick, 1);
+  assert.equal(back1.state_hash, r1.state_hash);
+  assert.equal(session.pie.state.mode, 'paused');
+
+  const r2Again = session.pie.stepForward({ move_x: -8192, move_z: 16384, buttons: 0 });
+  assert.equal(r2Again.state_hash, r2.state_hash);
+  assert.equal(r2Again.chain_hash, r2.chain_hash);
+
+  const restore = session.pie.stopAndRestore();
+  assert.equal(restore.exact_match, true);
+  assert.equal(restore.restored_tick, 0);
+  assert.equal(restore.restored_hash, initialHash);
+  assert.equal(core.computeSceneHashHex(session.state.scene), initialHash);
+
+  // Replay Scrubber seek math + Bisect diff view.
+  const timeline = [];
+  for (let i = 0; i < 64; i += 1) {
+    timeline.push({ move_x: ((i % 4) - 1) * 4096, move_z: 8192, buttons: i % 5 === 0 ? 1 : 0 });
+  }
+  const scrubber = core.createReplayScrubber(session.state.scene, timeline, { snapshotCapacity: 16 });
+  assert.throws(() => scrubber.seek(65));
+  const s12a = scrubber.seek(12);
+  const s55 = scrubber.seek(55);
+  const s12b = scrubber.seek(12);
+  assert.equal(s12a.state_hash, s12b.state_hash);
+  assert.equal(s55.ticks_replayed, 0);
+
+  const identical = scrubber.runBisect(null);
+  assert.equal(identical.diverged, false);
+  const diverged = scrubber.runBisect(29);
+  assert.equal(diverged.diverged, true);
+  assert.equal(diverged.divergent_tick, 29);
+  assert.ok(diverged.probes <= diverged.max_probes);
+  assert.ok(diverged.diffs.some((d) => d.system === 'transform' && d.field.includes('x_bits')));
+
+  // Pillar 5 Micro-Approval Card state machine.
+  assert.throws(() => session.approvals.stage('scene_mutate', 'bad', [], '{}'));
+  const card = session.approvals.stage('config_write', 'Write engine.toml', ['+ max_jobs = 8'], '{"max_jobs":8}');
+  assert.equal(card.status, 'pending');
+  assert.equal(card.danger, true);
+  assert.throws(() => session.approvals.consume(card.approval_id, 'config_write'));
+  session.approvals.approve(card.approval_id);
+  assert.throws(() => session.approvals.consume(card.approval_id, 'baseline_update'));
+  const consumed = session.approvals.consume(card.approval_id, 'config_write');
+  assert.equal(consumed.status, 'consumed');
+  assert.throws(() => session.approvals.consume(card.approval_id, 'config_write'));
+});
+
+test('tier2 (EDIT-03): Live Agent Mirror edits, play_* ticks, Cmd+Z undo, and seamless takeover', async () => {
+  const session = core.createEditorSession();
+  const origX = session.selectedEntity().transform.position.x_bits;
+
+  // Agent edits scene -> live-mirrored with selection & camera highlight.
+  session.applyAgentEdit('agent_builder', {
+    op: 'set_transform',
+    id: 'hero_sxs',
+    transform: {
+      yaw_bam: 0x40000000,
+      position: { x_bits: 3 * 65536, y_bits: 0, z_bits: 5 * 65536 },
+      scale: { x_bits: 65536, y_bits: 65536, z_bits: 65536 },
+    },
+  });
+  assert.equal(session.state.mirror.agentSelectedEntityId, 'hero_sxs');
+  assert.equal(session.state.mirror.agentCamera.position_bits[0], 3 * 65536);
+  assert.equal(session.selectedEntity().transform.position.x_bits, 3 * 65536);
+
+  // Human Cmd+Z reverts agent edit cleanly.
+  assert.equal(await session.undo(), true);
+  assert.equal(session.selectedEntity().transform.position.x_bits, origX);
+
+  // Agent drives via play_* -> instant human takeover hands off InputSnapshot seamlessly.
+  session.releaseToAgent('agent_driver');
+  const agentInput = { buttons: 2, move_x: 12000, move_z: 32767 };
+  session.applyAgentPlayTick('agent_driver', 10, agentInput, 'a'.repeat(64), {
+    entity_id: 'hero_sxs',
+    position_bits: [65536, 0, 131072],
+    yaw_bam: 0x20000000,
+  });
+  assert.equal(session.state.mirror.playTick, 10);
+
+  const receipt = session.humanTakeover(null);
+  assert.equal(session.state.mirror.owner.owner, 'human');
+  assert.deepEqual(receipt.handed_off_input, agentInput);
+  assert.equal(receipt.tick, 10);
+
+  // Agent play tick after takeover fails closed.
+  assert.throws(() => session.applyAgentPlayTick('agent_driver', 11, agentInput, 'b'.repeat(64)));
+
+  // Human continues seamlessly.
+  session.humanAct(11, { buttons: 1, move_x: -4000, move_z: 16000 }, 'c'.repeat(64));
+  assert.equal(session.state.mirror.playTick, 11);
+  assert.ok(session.state.mirror.activityFeed.some((e) => e.kind === 'human_takeover'));
+});
+
+test('tier3 (EDIT-03): PIE stop restores exact pre-play hash in <1 ms and Edit-and-Re-sim matches headless parity', () => {
+  const session = core.createEditorSession();
+  const preHash = core.computeSceneHashHex(session.state.scene);
+
+  session.pie.startPlay();
+  for (let i = 0; i < 120; i += 1) {
+    session.pie.stepForward({ move_x: 4096, move_z: 8192, buttons: i & 1 });
+  }
+  const t0 = process.hrtime.bigint();
+  const rep = session.pie.stopAndRestore();
+  const elapsedUs = Number(process.hrtime.bigint() - t0) / 1000;
+  assert.equal(rep.exact_match, true);
+  assert.equal(rep.restored_hash, preHash);
+  assert.ok(elapsedUs < 1000, `PIE stopAndRestore took ${elapsedUs} us (budget < 1000 us)`);
+
+  const timeline = [];
+  for (let i = 0; i < 120; i += 1) {
+    timeline.push({ move_x: ((i % 3) - 1) * 4096, move_z: 8192, buttons: 0 });
+  }
+  const scrubber = core.createReplayScrubber(session.state.scene, timeline, { snapshotCapacity: 32 });
+  const resim = scrubber.editInputAndResimulate(30, { move_x: 32768, move_z: -16384, buttons: 3 });
+  const parity = scrubber.verifyHeadlessParity();
+  assert.equal(parity.matches, true);
+  assert.equal(parity.final_state_hash, resim.final_state_hash);
+  assert.equal(parity.final_chain_hash, resim.final_chain_hash);
+});
+
+test('tier4 (EDIT-03): fuzz concurrent takeover, Cmd+Z undo, scrubber scrubbing, and live MCP mutations', async () => {
+  let seed = 0x36ed1703;
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+
+  const session = core.createEditorSession();
+  const timeline = [];
+  for (let i = 0; i < 48; i += 1) {
+    timeline.push({ move_x: 4096, move_z: 4096, buttons: 0 });
+  }
+  const scrubber = core.createReplayScrubber(session.state.scene, timeline, { snapshotCapacity: 16 });
+
+  let prevSeq = 0;
+  let playTick = 0;
+
+  for (let step = 0; step < 600; step += 1) {
+    const r = nextRand();
+    const op = r % 5;
+    if (op === 0) {
+      session.applyAgentEdit('agent_fuzz', {
+        op: 'set_transform',
+        id: 'hero_sxs',
+        transform: {
+          yaw_bam: (r << 8) >>> 0,
+          position: { x_bits: ((r & 0xff) - 128) * 16384, y_bits: 0, z_bits: 0 },
+          scale: { x_bits: 65536, y_bits: 65536, z_bits: 65536 },
+        },
+      });
+    } else if (op === 1) {
+      await session.undo();
+    } else if (op === 2) {
+      const rec = session.humanTakeover(null);
+      assert.equal(session.state.mirror.owner.owner, 'human');
+      assert.ok(rec.seq > prevSeq);
+    } else if (op === 3) {
+      if ((r & 8) !== 0) session.releaseToAgent('agent_fuzz');
+      playTick += 1;
+      const inp = { buttons: r & 3, move_x: ((r >> 8) & 0x3fff) - 8192, move_z: 4096 };
+      if (session.state.mirror.owner.owner === 'human') {
+        assert.throws(() => session.applyAgentPlayTick('agent_fuzz', playTick, inp, 'd'.repeat(64)));
+      } else {
+        session.applyAgentPlayTick('agent_fuzz', playTick, inp, 'd'.repeat(64));
+        assert.equal(session.state.mirror.playTick, playTick);
+      }
+    } else {
+      const target = r % (scrubber.state.totalTicks + 1);
+      const seek = scrubber.seek(target);
+      assert.equal(seek.tick, target);
+      if (step % 30 === 0) {
+        const res = scrubber.editInputAndResimulate(r % scrubber.state.totalTicks, {
+          move_x: 8192,
+          move_z: -4096,
+          buttons: 1,
+        });
+        assert.equal(scrubber.verifyHeadlessParity().final_chain_hash, res.final_chain_hash);
+      }
+    }
+
+    assert.ok(session.state.mirror.commandSeq >= prevSeq);
+    prevSeq = session.state.mirror.commandSeq;
+    assert.ok(session.state.mirror.activityFeed.length <= 256);
+    if (session.state.mirror.agentSelectedEntityId) {
+      assert.ok(
+        session.state.scene.entities.some((e) => e.id === session.state.mirror.agentSelectedEntityId)
+      );
+    }
+  }
+});

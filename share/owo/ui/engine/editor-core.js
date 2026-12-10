@@ -22,6 +22,10 @@
   const FRAME_BUDGET_120HZ_US = 8333;
   const HUD_SLOT_COUNT = 40;
   const HUD_SCHEMA_VERSION = 1;
+  const MAX_ACTIVITY_FEED = 256;
+  const MAX_APPROVAL_CARDS = 128;
+  const MAX_SCRUBBER_TICKS = 100000;
+  const PILLAR5_ACTIONS = new Set(['baseline_update', 'build_publish_wasm', 'config_write']);
   const VALID_VEC3_AXES = new Set(['x_bits', 'y_bits', 'z_bits']);
   const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -644,6 +648,566 @@
     }
   }
 
+  function computeHashHex(text) {
+    // Deterministic 256-bit integer digest (8 x 32-bit FNV-1a lanes with distinct seeds).
+    const seeds = [
+      0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35,
+      0x27d4eb2f, 0x165667b1, 0xd3a2646c, 0xfd7046c5,
+    ];
+    let out = '';
+    for (let lane = 0; lane < 8; lane += 1) {
+      let h = seeds[lane] >>> 0;
+      for (let i = 0; i < text.length; i += 1) {
+        h ^= (text.charCodeAt(i) + lane * 31) & 0xff;
+        h = Math.imul(h, 0x01000193) >>> 0;
+      }
+      out += (h >>> 0).toString(16).padStart(8, '0');
+    }
+    return out;
+  }
+
+  function computeSceneHashHex(scene) {
+    return computeHashHex(JSON.stringify(scene));
+  }
+
+  function chainStepHash(prevChainHex, tick, stateHashHex) {
+    return computeHashHex(`${prevChainHex}|${tick}|${stateHashHex}`);
+  }
+
+  function isStaticEntity(entity) {
+    const comps = (entity && entity.components) || {};
+    for (const key of Object.keys(comps)) {
+      const c = comps[key];
+      if (c && c.kind === 'collider' && c.is_static) return true;
+    }
+    return false;
+  }
+
+  function stepSceneDeterministic(scene, input) {
+    const next = JSON.parse(JSON.stringify(scene));
+    const dx = toBigIntSafe(input && input.move_x !== undefined ? input.move_x : 0);
+    const dz = toBigIntSafe(input && input.move_z !== undefined ? input.move_z : 0);
+    if (dx !== 0n || dz !== 0n) {
+      for (const ent of next.entities) {
+        if (!ent.enabled || isStaticEntity(ent)) continue;
+        const px = toBigIntSafe(ent.transform.position.x_bits) + dx;
+        const pz = toBigIntSafe(ent.transform.position.z_bits) + dz;
+        ent.transform.position.x_bits = Number(
+          clampBigInt(px, -MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS)
+        );
+        ent.transform.position.z_bits = Number(
+          clampBigInt(pz, -MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS)
+        );
+      }
+    }
+    return next;
+  }
+
+  function ceilLog2Int(n) {
+    if (n <= 1) return 0;
+    let v = n - 1;
+    let bits = 0;
+    while (v > 0) {
+      v = Math.floor(v / 2);
+      bits += 1;
+    }
+    return bits;
+  }
+
+  function diffScenes(expectedScene, actualScene) {
+    const diffs = [];
+    const len = Math.max(expectedScene.entities.length, actualScene.entities.length);
+    for (let i = 0; i < len; i += 1) {
+      const a = expectedScene.entities[i];
+      const b = actualScene.entities[i];
+      if (!a || !b) {
+        diffs.push({
+          system: 'entities',
+          field: 'presence',
+          expected: a ? a.id : 'missing',
+          actual: b ? b.id : 'missing',
+        });
+        continue;
+      }
+      for (const axis of ['x_bits', 'y_bits', 'z_bits']) {
+        if (a.transform.position[axis] !== b.transform.position[axis]) {
+          diffs.push({
+            system: 'transform',
+            field: `${a.id}.position.${axis}`,
+            expected: String(a.transform.position[axis]),
+            actual: String(b.transform.position[axis]),
+          });
+        }
+      }
+      if ((a.transform.yaw_bam >>> 0) !== (b.transform.yaw_bam >>> 0)) {
+        diffs.push({
+          system: 'transform',
+          field: `${a.id}.yaw_bam`,
+          expected: String(a.transform.yaw_bam >>> 0),
+          actual: String(b.transform.yaw_bam >>> 0),
+        });
+      }
+    }
+    return diffs;
+  }
+
+  function createPieController(getScene, applyScene, options) {
+    const cap = clampInt((options && options.snapshotCapacity) || 1024, 1, 4096);
+    const pie = {
+      mode: 'stopped',
+      tick: 0,
+      prePlayJson: null,
+      prePlayHash: null,
+      currentScene: null,
+      currentHash: null,
+      chainHash: null,
+      snapshots: [],
+      inputs: [],
+      lastRestoreReport: null,
+    };
+
+    function pushSnap(tick, sceneJson, stateHash, chainHash) {
+      if (pie.snapshots.length >= cap) pie.snapshots.shift();
+      pie.snapshots.push({ tick, sceneJson, stateHash, chainHash });
+    }
+
+    function startPlay() {
+      if (pie.mode !== 'stopped') throw new Error('PIE session already active');
+      const snapJson = JSON.stringify(getScene());
+      const stateHash = computeHashHex(snapJson);
+      const chainHash = chainStepHash('0'.repeat(64), 0, stateHash);
+      pie.mode = 'playing';
+      pie.tick = 0;
+      pie.prePlayJson = snapJson;
+      pie.prePlayHash = stateHash;
+      pie.currentScene = JSON.parse(snapJson);
+      pie.currentHash = stateHash;
+      pie.chainHash = chainHash;
+      pie.snapshots = [];
+      pie.inputs = [];
+      pushSnap(0, snapJson, stateHash, chainHash);
+      return {
+        mode: pie.mode,
+        tick: 0,
+        pre_play_hash: stateHash,
+      };
+    }
+
+    function pause() {
+      if (pie.mode === 'stopped') throw new Error('PIE session not active');
+      pie.mode = 'paused';
+      return pie.mode;
+    }
+
+    function resume() {
+      if (pie.mode === 'stopped') throw new Error('PIE session not active');
+      pie.mode = 'playing';
+      return pie.mode;
+    }
+
+    function stepForward(input) {
+      if (pie.mode === 'stopped') throw new Error('PIE session not active');
+      const normalized = {
+        move_x: Math.trunc(Number(input && input.move_x) || 0),
+        move_z: Math.trunc(Number(input && input.move_z) || 0),
+        buttons: (Math.trunc(Number(input && input.buttons) || 0) >>> 0),
+      };
+      const nextScene = stepSceneDeterministic(pie.currentScene, normalized);
+      const nextJson = JSON.stringify(nextScene);
+      const nextTick = pie.tick + 1;
+      const nextHash = computeHashHex(nextJson);
+      const nextChain = chainStepHash(pie.chainHash, nextTick, nextHash);
+      pie.tick = nextTick;
+      pie.currentScene = nextScene;
+      pie.currentHash = nextHash;
+      pie.chainHash = nextChain;
+      pie.inputs.push(normalized);
+      pushSnap(nextTick, nextJson, nextHash, nextChain);
+      if (typeof applyScene === 'function') applyScene(JSON.parse(nextJson));
+      return { tick: nextTick, state_hash: nextHash, chain_hash: nextChain };
+    }
+
+    function stepBackward() {
+      if (pie.mode === 'stopped') throw new Error('PIE session not active');
+      if (pie.tick === 0) throw new Error('cannot step backward before tick 0');
+      const target = pie.tick - 1;
+      let snap = null;
+      if (target === 0) {
+        snap = {
+          tick: 0,
+          sceneJson: pie.prePlayJson,
+          stateHash: pie.prePlayHash,
+          chainHash: chainStepHash('0'.repeat(64), 0, pie.prePlayHash),
+        };
+      } else {
+        snap = pie.snapshots.find((s) => s.tick === target) || null;
+      }
+      if (!snap) throw new Error(`snapshot for tick ${target} evicted`);
+      pie.tick = target;
+      pie.currentScene = JSON.parse(snap.sceneJson);
+      pie.currentHash = snap.stateHash;
+      pie.chainHash = snap.chainHash;
+      pie.snapshots = pie.snapshots.filter((s) => s.tick <= target);
+      pie.inputs.length = target;
+      pie.mode = 'paused';
+      if (typeof applyScene === 'function') applyScene(JSON.parse(snap.sceneJson));
+      return { tick: target, state_hash: snap.stateHash, chain_hash: snap.chainHash };
+    }
+
+    function stopAndRestore() {
+      if (pie.mode === 'stopped') throw new Error('PIE session not active');
+      const ticksElapsed = pie.tick;
+      const restoredScene = JSON.parse(pie.prePlayJson);
+      const restoredHash = computeSceneHashHex(restoredScene);
+      pie.mode = 'stopped';
+      pie.tick = 0;
+      pie.currentScene = restoredScene;
+      pie.currentHash = restoredHash;
+      pie.snapshots = [];
+      pie.inputs = [];
+      if (typeof applyScene === 'function') applyScene(restoredScene);
+      const report = {
+        restored_tick: 0,
+        pre_play_hash: pie.prePlayHash,
+        restored_hash: restoredHash,
+        exact_match: restoredHash === pie.prePlayHash,
+        ticks_elapsed_before_stop: ticksElapsed,
+      };
+      pie.lastRestoreReport = report;
+      return report;
+    }
+
+    return {
+      state: pie,
+      startPlay,
+      pause,
+      resume,
+      stepForward,
+      stepBackward,
+      stopAndRestore,
+    };
+  }
+
+  function createReplayScrubber(baseScene, initialInputs, options) {
+    const cap = clampInt((options && options.snapshotCapacity) || 256, 1, 4096);
+    const inputs = Array.isArray(initialInputs)
+      ? initialInputs.map((inp) => ({
+          move_x: Math.trunc(Number(inp && inp.move_x) || 0),
+          move_z: Math.trunc(Number(inp && inp.move_z) || 0),
+          buttons: (Math.trunc(Number(inp && inp.buttons) || 0) >>> 0),
+        }))
+      : [];
+    if (inputs.length > MAX_SCRUBBER_TICKS) {
+      throw new Error(`timeline exceeds ${MAX_SCRUBBER_TICKS} ticks`);
+    }
+    const baseJson = JSON.stringify(baseScene);
+    const baseHash = computeHashHex(baseJson);
+    const baseChain = chainStepHash('0'.repeat(64), 0, baseHash);
+
+    const state = {
+      cursorTick: 0,
+      totalTicks: inputs.length,
+      currentScene: JSON.parse(baseJson),
+      stateHash: baseHash,
+      chainHash: baseChain,
+      inputs,
+      snapshots: [],
+    };
+
+    function pushSnap(tick, sceneJson, stateHash, chainHash) {
+      if (state.snapshots.length >= cap) state.snapshots.shift();
+      state.snapshots.push({ tick, sceneJson, stateHash, chainHash });
+    }
+
+    function simulateAll() {
+      state.snapshots = [];
+      let cur = JSON.parse(baseJson);
+      let h = baseHash;
+      let c = baseChain;
+      pushSnap(0, baseJson, h, c);
+      for (let i = 0; i < state.inputs.length; i += 1) {
+        cur = stepSceneDeterministic(cur, state.inputs[i]);
+        const j = JSON.stringify(cur);
+        h = computeHashHex(j);
+        c = chainStepHash(c, i + 1, h);
+        pushSnap(i + 1, j, h, c);
+      }
+      state.cursorTick = state.inputs.length;
+      state.totalTicks = state.inputs.length;
+      state.currentScene = cur;
+      state.stateHash = h;
+      state.chainHash = c;
+    }
+
+    simulateAll();
+
+    function seek(targetTick) {
+      const target = Math.trunc(Number(targetTick));
+      if (!Number.isInteger(target) || target < 0 || target > state.totalTicks) {
+        throw new Error(`seek tick ${targetTick} out of range 0..=${state.totalTicks}`);
+      }
+      const exact = state.snapshots.find((s) => s.tick === target);
+      if (exact) {
+        state.cursorTick = target;
+        state.currentScene = JSON.parse(exact.sceneJson);
+        state.stateHash = exact.stateHash;
+        state.chainHash = exact.chainHash;
+        return {
+          tick: target,
+          total_ticks: state.totalTicks,
+          state_hash: exact.stateHash,
+          chain_hash: exact.chainHash,
+          ticks_replayed: 0,
+        };
+      }
+
+      let nearest = null;
+      for (const s of state.snapshots) {
+        if (s.tick <= target && (!nearest || s.tick > nearest.tick)) nearest = s;
+      }
+      let tick = nearest ? nearest.tick : 0;
+      let cur = JSON.parse(nearest ? nearest.sceneJson : baseJson);
+      let h = nearest ? nearest.stateHash : baseHash;
+      let c = nearest ? nearest.chainHash : baseChain;
+      let replayed = 0;
+      while (tick < target) {
+        cur = stepSceneDeterministic(cur, state.inputs[tick]);
+        tick += 1;
+        h = computeSceneHashHex(cur);
+        c = chainStepHash(c, tick, h);
+        replayed += 1;
+      }
+      state.cursorTick = tick;
+      state.currentScene = cur;
+      state.stateHash = h;
+      state.chainHash = c;
+      return {
+        tick,
+        total_ticks: state.totalTicks,
+        state_hash: h,
+        chain_hash: c,
+        ticks_replayed: replayed,
+      };
+    }
+
+    function editInputAndResimulate(tickIndex, replacement) {
+      const idx = Math.trunc(Number(tickIndex));
+      if (!Number.isInteger(idx) || idx < 0 || idx >= state.totalTicks) {
+        throw new Error(`edit tick_index ${tickIndex} out of range 0..${state.totalTicks}`);
+      }
+      state.inputs[idx] = {
+        move_x: Math.trunc(Number(replacement && replacement.move_x) || 0),
+        move_z: Math.trunc(Number(replacement && replacement.move_z) || 0),
+        buttons: (Math.trunc(Number(replacement && replacement.buttons) || 0) >>> 0),
+      };
+      simulateAll();
+      return {
+        edited_tick_index: idx,
+        total_ticks: state.totalTicks,
+        final_state_hash: state.stateHash,
+        final_chain_hash: state.chainHash,
+      };
+    }
+
+    function verifyHeadlessParity() {
+      let cur = JSON.parse(baseJson);
+      let h = baseHash;
+      let c = baseChain;
+      for (let i = 0; i < state.inputs.length; i += 1) {
+        cur = stepSceneDeterministic(cur, state.inputs[i]);
+        h = computeSceneHashHex(cur);
+        c = chainStepHash(c, i + 1, h);
+      }
+      return {
+        ticks_verified: state.inputs.length,
+        final_state_hash: h,
+        final_chain_hash: c,
+        matches:
+          state.cursorTick !== state.totalTicks ||
+          (h === state.stateHash && c === state.chainHash),
+      };
+    }
+
+    function runBisect(corruptTick) {
+      const total = state.totalTicks;
+      const maxProbes = ceilLog2Int(total) + 1;
+      const fault =
+        corruptTick !== undefined && corruptTick !== null ? Math.trunc(Number(corruptTick)) : null;
+
+      function runTo(targetTick, withFault) {
+        let cur = JSON.parse(baseJson);
+        let h = baseHash;
+        let c = baseChain;
+        for (let i = 0; i < targetTick; i += 1) {
+          cur = stepSceneDeterministic(cur, state.inputs[i]);
+          const t = i + 1;
+          if (withFault && fault !== null && t === fault && cur.entities[0]) {
+            cur.entities[0].transform.position.x_bits += 1;
+          }
+          h = computeSceneHashHex(cur);
+          c = chainStepHash(c, t, h);
+        }
+        return { scene: cur, stateHash: h, chainHash: c };
+      }
+
+      if (total === 0) {
+        return { total_ticks: 0, probes: 0, max_probes: 1, diverged: false, divergent_tick: null, diffs: [] };
+      }
+
+      let probes = 1;
+      const endRef = runTo(total, false);
+      const endCand = runTo(total, true);
+      if (endRef.chainHash === endCand.chainHash) {
+        return {
+          total_ticks: total,
+          probes,
+          max_probes: maxProbes,
+          diverged: false,
+          divergent_tick: null,
+          diffs: [],
+        };
+      }
+
+      let lo = 1;
+      let hi = total;
+      let bestRef = endRef;
+      let bestCand = endCand;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        probes += 1;
+        const r = runTo(mid, false);
+        const c = runTo(mid, true);
+        if (r.chainHash !== c.chainHash) {
+          hi = mid;
+          bestRef = r;
+          bestCand = c;
+        } else {
+          lo = mid + 1;
+        }
+      }
+
+      return {
+        total_ticks: total,
+        probes,
+        max_probes: maxProbes,
+        diverged: true,
+        divergent_tick: lo,
+        expected_state_hash: bestRef.stateHash,
+        actual_state_hash: bestCand.stateHash,
+        expected_chain_hash: bestRef.chainHash,
+        actual_chain_hash: bestCand.chainHash,
+        diffs: diffScenes(bestRef.scene, bestCand.scene),
+      };
+    }
+
+    return {
+      state,
+      seek,
+      editInputAndResimulate,
+      verifyHeadlessParity,
+      runBisect,
+    };
+  }
+
+  function createApprovalQueue() {
+    let nextSeq = 0;
+    const byId = new Map();
+    const order = [];
+
+    function stage(action, summary, diffLines, argsCanonical) {
+      if (!PILLAR5_ACTIONS.has(action)) {
+        throw new Error(`unsupported Pillar 5 approval action: ${action}`);
+      }
+      nextSeq += 1;
+      const argsDigest = computeHashHex(`${action}\0${String(argsCanonical || '{}')}`);
+      const approvalId = `apr_${nextSeq.toString(16).padStart(16, '0')}${argsDigest.slice(0, 16)}`;
+      const card = {
+        approval_id: approvalId,
+        action,
+        scope: `services.engine.${action}`,
+        summary: String(summary || `Approve owo_engine_${action}`),
+        diff_lines: Array.isArray(diffLines) ? diffLines.slice() : [],
+        args_digest: argsDigest,
+        danger: action === 'config_write',
+        status: 'pending',
+      };
+      byId.set(approvalId, card);
+      order.push(approvalId);
+      while (order.length > MAX_APPROVAL_CARDS) {
+        const oldest = order.shift();
+        byId.delete(oldest);
+      }
+      return Object.assign({}, card);
+    }
+
+    function approve(approvalId) {
+      const card = byId.get(approvalId);
+      if (!card) throw new Error(`unknown approval card: ${approvalId}`);
+      if (card.status !== 'pending') {
+        throw new Error(`cannot approve card in status ${card.status}`);
+      }
+      card.status = 'approved';
+      return Object.assign({}, card);
+    }
+
+    function deny(approvalId) {
+      const card = byId.get(approvalId);
+      if (!card) throw new Error(`unknown approval card: ${approvalId}`);
+      if (card.status !== 'pending') {
+        throw new Error(`cannot deny card in status ${card.status}`);
+      }
+      card.status = 'denied';
+      return Object.assign({}, card);
+    }
+
+    function consume(approvalId, expectedAction) {
+      const card = byId.get(approvalId);
+      if (!card) throw new Error(`unknown approval card: ${approvalId}`);
+      if (card.action !== expectedAction) {
+        throw new Error(`approval action mismatch: expected ${expectedAction}, got ${card.action}`);
+      }
+      if (card.status !== 'approved') {
+        throw new Error(`cannot consume card in status ${card.status}`);
+      }
+      card.status = 'consumed';
+      return Object.assign({}, card);
+    }
+
+    return {
+      stage,
+      approve,
+      deny,
+      consume,
+      get(approvalId) {
+        const card = byId.get(approvalId);
+        return card ? Object.assign({}, card) : null;
+      },
+      cards() {
+        return order.map((id) => Object.assign({}, byId.get(id)));
+      },
+      pendingCount() {
+        let n = 0;
+        for (const c of byId.values()) {
+          if (c.status === 'pending') n += 1;
+        }
+        return n;
+      },
+    };
+  }
+
+  function primaryEntityIdFromCommand(cmd) {
+    if (!cmd || typeof cmd !== 'object') return null;
+    if (cmd.op === 'spawn_entity' && cmd.entity) return cmd.entity.id || null;
+    if (typeof cmd.id === 'string') return cmd.id;
+    if (cmd.op === 'batch' && Array.isArray(cmd.commands)) {
+      for (const sub of cmd.commands) {
+        const id = primaryEntityIdFromCommand(sub);
+        if (id) return id;
+      }
+    }
+    return null;
+  }
+
   function createEditorSession(options) {
     const opts = options || {};
     const rpcCall = typeof opts.rpcCall === 'function' ? opts.rpcCall : null;
@@ -678,7 +1242,64 @@
       },
       lastPick: null,
       hud: hudBuffer,
+      mirror: {
+        owner: { owner: 'human' },
+        agentSelectedEntityId: null,
+        agentCamera: {
+          entity_id: null,
+          position_bits: [0, 0, 0],
+          yaw_bam: 0,
+        },
+        lastInput: { buttons: 0, move_x: 0, move_z: 0 },
+        playTick: 0,
+        playStateHash: '0'.repeat(64),
+        commandSeq: 0,
+        activityFeed: [],
+      },
     };
+
+    function recordMirrorActivity(actor, kind, summary, entityId) {
+      state.mirror.commandSeq += 1;
+      state.mirror.activityFeed.push({
+        seq: state.mirror.commandSeq,
+        actor,
+        kind,
+        summary,
+        revision: state.revision,
+        tick: state.mirror.playTick,
+        entity_id: entityId || null,
+      });
+      if (state.mirror.activityFeed.length > MAX_ACTIVITY_FEED) {
+        state.mirror.activityFeed.shift();
+      }
+      return state.mirror.commandSeq;
+    }
+
+    function refreshAgentSelection(hintedEntityId) {
+      if (hintedEntityId) {
+        const ent = state.scene.entities.find((e) => e.id === hintedEntityId);
+        if (ent) {
+          state.mirror.agentSelectedEntityId = ent.id;
+          state.mirror.agentCamera = {
+            entity_id: ent.id,
+            position_bits: [
+              ent.transform.position.x_bits,
+              ent.transform.position.y_bits,
+              ent.transform.position.z_bits,
+            ],
+            yaw_bam: ent.transform.yaw_bam >>> 0,
+          };
+          return;
+        }
+      }
+      if (
+        state.mirror.agentSelectedEntityId &&
+        !state.scene.entities.some((e) => e.id === state.mirror.agentSelectedEntityId)
+      ) {
+        state.mirror.agentSelectedEntityId = null;
+        state.mirror.agentCamera.entity_id = null;
+      }
+    }
 
     function applyLocalCommand(cmd, serverRevision) {
       const prev = JSON.stringify(state.scene);
@@ -702,7 +1323,122 @@
       if (rpcCall) {
         resp = await rpcCall('/api/svc/engine/owo_engine_scene_mutate', { command: cmd });
       }
-      return applyLocalCommand(cmd, resp && resp.revision);
+      const rev = applyLocalCommand(cmd, resp && resp.revision);
+      refreshAgentSelection(null);
+      recordMirrorActivity('human', 'human_edit', cmd.op || 'edit', primaryEntityIdFromCommand(cmd));
+      return rev;
+    }
+
+    function applyAgentEdit(agentId, cmd, serverRevision) {
+      if (!isValidIdentifier(agentId)) throw new Error(`invalid actor id: ${agentId}`);
+      const targetId = primaryEntityIdFromCommand(cmd);
+      const rev = applyLocalCommand(cmd, serverRevision);
+      refreshAgentSelection(targetId);
+      recordMirrorActivity(agentId, 'agent_edit', `${cmd.op}:${targetId || 'scene'}`, targetId);
+      return rev;
+    }
+
+    function releaseToAgent(agentId) {
+      if (!isValidIdentifier(agentId)) throw new Error(`invalid actor id: ${agentId}`);
+      state.mirror.owner = { owner: 'agent', agent_id: agentId };
+      return recordMirrorActivity(
+        agentId,
+        'agent_resumed',
+        `agent_control:${agentId}`,
+        state.mirror.agentSelectedEntityId
+      );
+    }
+
+    function applyAgentPlayTick(agentId, tick, input, stateHash, camera) {
+      if (!isValidIdentifier(agentId)) throw new Error(`invalid actor id: ${agentId}`);
+      if (state.mirror.owner.owner !== 'agent') {
+        throw new Error('human currently owns play control; agent play tick rejected');
+      }
+      if (state.mirror.owner.agent_id !== agentId) {
+        throw new Error(`agent '${state.mirror.owner.agent_id}' owns play control`);
+      }
+      const nextTick = Math.trunc(Number(tick));
+      if (!Number.isInteger(nextTick) || nextTick < state.mirror.playTick) {
+        throw new Error(`stale play tick ${tick} (latest ${state.mirror.playTick})`);
+      }
+      const normalizedInput = {
+        buttons: (Math.trunc(Number(input && input.buttons) || 0) >>> 0),
+        move_x: clampInt(input && input.move_x, -32767, 32767),
+        move_z: clampInt(input && input.move_z, -32767, 32767),
+      };
+      state.mirror.playTick = nextTick;
+      state.mirror.lastInput = normalizedInput;
+      if (typeof stateHash === 'string' && stateHash.length > 0) {
+        state.mirror.playStateHash = stateHash;
+      }
+      if (camera && typeof camera === 'object') {
+        if (camera.entity_id) state.mirror.agentSelectedEntityId = camera.entity_id;
+        state.mirror.agentCamera = {
+          entity_id: camera.entity_id || null,
+          position_bits: Array.isArray(camera.position_bits)
+            ? camera.position_bits.slice(0, 3).map((v) => Math.trunc(Number(v) || 0))
+            : [0, 0, 0],
+          yaw_bam: (Math.trunc(Number(camera.yaw_bam) || 0) >>> 0),
+        };
+      }
+      return recordMirrorActivity(
+        agentId,
+        'agent_play_tick',
+        `tick=${nextTick} btn=0x${normalizedInput.buttons.toString(16)} move=(${normalizedInput.move_x},${normalizedInput.move_z})`,
+        state.mirror.agentSelectedEntityId
+      );
+    }
+
+    function humanTakeover(overrideInput) {
+      const previousOwner = Object.assign({}, state.mirror.owner);
+      state.mirror.owner = { owner: 'human' };
+      const handedOff = overrideInput
+        ? {
+            buttons: (Math.trunc(Number(overrideInput.buttons) || 0) >>> 0),
+            move_x: clampInt(overrideInput.move_x, -32767, 32767),
+            move_z: clampInt(overrideInput.move_z, -32767, 32767),
+          }
+        : Object.assign({}, state.mirror.lastInput);
+      state.mirror.lastInput = handedOff;
+      const seq = recordMirrorActivity(
+        'human',
+        'human_takeover',
+        `takeover@tick=${state.mirror.playTick} btn=0x${handedOff.buttons.toString(16)} move=(${handedOff.move_x},${handedOff.move_z})`,
+        state.mirror.agentSelectedEntityId
+      );
+      return {
+        seq,
+        previous_owner: previousOwner,
+        handed_off_input: handedOff,
+        tick: state.mirror.playTick,
+        state_hash: state.mirror.playStateHash,
+      };
+    }
+
+    function humanAct(tick, input, stateHash) {
+      if (state.mirror.owner.owner !== 'human') {
+        throw new Error('agent currently owns play control; call humanTakeover first');
+      }
+      const nextTick = Math.trunc(Number(tick));
+      if (!Number.isInteger(nextTick) || nextTick < state.mirror.playTick) {
+        throw new Error(`stale play tick ${tick} (latest ${state.mirror.playTick})`);
+      }
+      const normalizedInput = {
+        buttons: (Math.trunc(Number(input && input.buttons) || 0) >>> 0),
+        move_x: clampInt(input && input.move_x, -32767, 32767),
+        move_z: clampInt(input && input.move_z, -32767, 32767),
+      };
+      state.mirror.playTick = nextTick;
+      state.mirror.lastInput = normalizedInput;
+      if (typeof stateHash === 'string' && stateHash.length > 0) {
+        state.mirror.playStateHash = stateHash;
+      }
+      return recordMirrorActivity(
+        'human',
+        'human_play_tick',
+        `human_tick=${nextTick} btn=0x${normalizedInput.buttons.toString(16)} move=(${normalizedInput.move_x},${normalizedInput.move_z})`,
+        state.mirror.agentSelectedEntityId
+      );
     }
 
     async function undo() {
@@ -715,6 +1451,8 @@
       state.scene = JSON.parse(state.undoStack.pop());
       state.revision =
         resp && typeof resp.revision === 'number' ? resp.revision : state.revision + 1;
+      refreshAgentSelection(null);
+      recordMirrorActivity('human', 'human_undo', `undo@rev=${state.revision}`, state.mirror.agentSelectedEntityId);
       syncHudSlots(0);
       return true;
     }
@@ -729,6 +1467,8 @@
       state.scene = JSON.parse(state.redoStack.pop());
       state.revision =
         resp && typeof resp.revision === 'number' ? resp.revision : state.revision + 1;
+      refreshAgentSelection(null);
+      recordMirrorActivity('human', 'human_redo', `redo@rev=${state.revision}`, state.mirror.agentSelectedEntityId);
       syncHudSlots(0);
       return true;
     }
@@ -751,6 +1491,7 @@
       ) {
         state.selectedEntityId = state.scene.entities[0] ? state.scene.entities[0].id : null;
       }
+      refreshAgentSelection(null);
       syncHudSlots(0);
       return true;
     }
@@ -807,11 +1548,27 @@
       state.hud[16] = computeSceneDigestWord(state.scene);
     }
 
+    const pie = createPieController(
+      () => state.scene,
+      (nextScene) => {
+        state.scene = nextScene;
+        syncHudSlots(0);
+      }
+    );
+    const approvals = createApprovalQueue();
+
     syncHudSlots(0);
 
     return {
       state,
+      pie,
+      approvals,
       dispatchCommand,
+      applyAgentEdit,
+      releaseToAgent,
+      applyAgentPlayTick,
+      humanTakeover,
+      humanAct,
       undo,
       redo,
       applyConcurrentMcpSnapshot,
@@ -834,6 +1591,11 @@
     generatePalette256,
     inspectEntity,
     buildInspectorCommand,
+    computeSceneHashHex,
+    stepSceneDeterministic,
+    createPieController,
+    createReplayScrubber,
+    createApprovalQueue,
     createDefaultScene,
     createEditorSession,
   });
