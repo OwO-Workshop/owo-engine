@@ -42,6 +42,7 @@ const SLOT_FLAGS: usize = 8;
 /// engine-reserved bits `0..15`).
 pub const SXS_HUD_FLAG_AIRBORNE: i32 = 1 << 16;
 pub const SXS_HUD_FLAG_SCRIPT_FAULT: i32 = 1 << 17;
+pub const SXS_HUD_FLAG_GHOST_ACTIVE: i32 = 1 << 18;
 
 /// Named indices into the 16 SxS user slots (`0..16`, offset by [`SXS_HUD_USER_SLOT_OFFSET`]).
 #[repr(usize)]

@@ -7,6 +7,14 @@ license = "Apache-2.0"
 repository = "https://github.com/OwO-Workshop/owo-engine"
 publish = false
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Dual-WASM WebGL2 fallback build (`game_webgl.wasm`); kept off by default for lean WebGPU-only builds.
+webgl = ["owo-engine-web/webgl"]
+
 [dependencies]
 owo-engine-asset = { path = "../../../../crates/owo-engine-asset" }
 owo-engine-audio = { path = "../../../../crates/owo-engine-audio" }

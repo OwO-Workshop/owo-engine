@@ -8,13 +8,14 @@
 
 use std::collections::BTreeMap;
 
-use owo_engine_math::Fixed;
+use owo_engine_math::{Angle, Fixed, FxVec3};
 use owo_engine_script::{CommandValue, Module, ScriptHost, ScriptQueryViewBuilder};
 use owo_engine_sim::{DrivetrainMode, SxsConfig};
 
 use crate::biomes::BiomeId;
 use crate::hud::chassis_speed_mm_per_sec;
-use crate::sandbox::{SandboxMode, SxsPreset, SxsSandboxWorld};
+use crate::sandbox::{SandboxCheckpoint, SandboxMode, SxsPreset, SxsSandboxWorld};
+use crate::sim::SxsInput;
 
 /// Canonical `ScriptId` string for the active SxS tuning preset script.
 pub const SXS_PRESET_SCRIPT_ID: &str = "sxs.preset";
@@ -29,6 +30,8 @@ pub const CMD_SET_MODE: &str = "sxs.set_mode";
 pub const CMD_HUD_USER: &str = "sxs.hud_user";
 /// Canonical command kind emitted by Layer 3 scripts to award bounded sandbox bonus points.
 pub const CMD_BONUS_SCORE: &str = "sxs.bonus_score";
+/// Canonical command kind emitted by Layer 3 autonomous driver bot scripts (`driver_bot.rhai`).
+pub const CMD_BOT_DRIVE: &str = "sxs.bot_drive";
 
 /// Maximum absolute single-command bonus score delta accepted from a script.
 pub const MAX_SCRIPT_BONUS_DELTA: i64 = 10_000;
@@ -109,10 +112,17 @@ pub fn populate_sxs_query_view(world: &SxsSandboxWorld, b: &mut ScriptQueryViewB
         .fold(Fixed::ZERO, Fixed::max);
     let max_comp_milli = i64::from(max_comp.to_bits()).saturating_mul(1_000) >> 16;
     let pos = world.sxs.chassis.position();
+    let fwd = world.sxs.chassis.orientation().rotate_vec3(FxVec3::Z);
+    let fwd_x_milli = i64::from(fwd.x.to_bits()).saturating_mul(1_000) >> 16;
+    let fwd_z_milli = i64::from(fwd.z.to_bits()).saturating_mul(1_000) >> 16;
 
     b.set_world_fixed("pos_x", pos.x)
         .set_world_fixed("pos_y", pos.y)
         .set_world_fixed("pos_z", pos.z)
+        .set_int("pos_x_m", pos.x.to_bits() >> 16)
+        .set_int("pos_z_m", pos.z.to_bits() >> 16)
+        .set_int("fwd_x_milli", fwd_x_milli)
+        .set_int("fwd_z_milli", fwd_z_milli)
         .set_int("speed_mm_s", i64::from(chassis_speed_mm_per_sec(world)))
         .set_int("drivetrain", i64::from(world.sxs.drivetrain_mode))
         .set_int("grounded_wheels", i64::try_from(grounded).unwrap_or(4))
@@ -134,6 +144,49 @@ pub fn populate_sxs_query_view(world: &SxsSandboxWorld, b: &mut ScriptQueryViewB
             i64::from(world.sandbox.rock_gates_cleared),
         )
         .set_int("max_compression_milli", max_comp_milli);
+}
+
+/// Populate [`ScriptQueryViewBuilder`] from [`SxsSandboxWorld`] plus the active checkpoint target
+/// (`target_x_m`, `target_z_m`, `target_radius_m`) for autonomous waypoint navigation.
+pub fn populate_sxs_query_view_with_target(
+    world: &SxsSandboxWorld,
+    target: Option<SandboxCheckpoint>,
+    b: &mut ScriptQueryViewBuilder,
+) {
+    populate_sxs_query_view(world, b);
+    let (tx, tz, tr) = match target {
+        Some(cp) => (i64::from(cp.x_m), i64::from(cp.z_m), i64::from(cp.radius_m)),
+        None => (0, 0, 0),
+    };
+    b.set_int("target_x_m", tx)
+        .set_int("target_z_m", tz)
+        .set_int("target_radius_m", tr);
+}
+
+/// Parse and safety-clamp a `"sxs.bot_drive"` command payload into a bounded [`SxsInput`].
+///
+/// Guarantees `throttle in [-1000, 1000]`, `brake in [0, 1000]`, `steer in [-1000, 1000]`,
+/// and `handbrake in {0, 1}` regardless of extreme or malformed script values.
+pub fn parse_bot_drive_payload(payload: &BTreeMap<String, CommandValue>) -> SxsInput {
+    let throttle = get_int(payload, "throttle")
+        .map(|v| i16::try_from(v.clamp(-1_000, 1_000)).unwrap_or(0))
+        .unwrap_or(0);
+    let brake = get_int(payload, "brake")
+        .map(|v| i16::try_from(v.clamp(0, 1_000)).unwrap_or(0))
+        .unwrap_or(0);
+    let steer = get_int(payload, "steer")
+        .map(|v| i16::try_from(v.clamp(-1_000, 1_000)).unwrap_or(0))
+        .unwrap_or(0);
+    let handbrake = get_int(payload, "handbrake")
+        .map(|v| u8::from(v != 0))
+        .unwrap_or(0);
+    SxsInput {
+        throttle,
+        brake,
+        steer,
+        handbrake,
+        input_ref_yaw: Angle::ZERO,
+    }
 }
 
 /// Apply a `"sxs.set_tuning"` command payload to `config`, clamping every numeric field to

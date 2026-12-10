@@ -18,6 +18,8 @@ const PALETTE_A_ARM: u8 = 2;
 const PALETTE_TRAILING_ARM: u8 = 3;
 const PALETTE_COILOVER: u8 = 4;
 const PALETTE_WHEEL: u8 = 5;
+/// Distinct cobalt ghost palette index (`251` in the 256-entry sandbox palette LUT).
+pub const PALETTE_GHOST: u8 = 251;
 
 /// Uploaded `RNDR-02` [`MegaBuffer`] mesh handles for the SxS vehicle assembly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +91,19 @@ pub fn build_sxs_draw_instances(
         out[base + 2] = to_draw_instance(meshes.wheel, &corner.wheel, PALETTE_WHEEL);
     }
 
+    out
+}
+
+/// Convert a read-only ghost [`SxsArticulation`] into 13 `RNDR-02` [`DrawInstance`]s tinted
+/// with [`PALETTE_GHOST`] so the `#tape=` ghost renders distinctly alongside the player SxS.
+pub fn build_sxs_ghost_draw_instances(
+    articulation: &SxsArticulation,
+    meshes: &SxsMeshSet,
+) -> [DrawInstance; SXS_DRAW_INSTANCE_COUNT] {
+    let mut out = build_sxs_draw_instances(articulation, meshes);
+    for inst in &mut out {
+        inst.palette_offset = PALETTE_GHOST;
+    }
     out
 }
 

@@ -54,9 +54,9 @@ impl From<SimError> for SxsSandboxError {
 use crate::biomes::{BIOME_ZONES, BiomeId, biome_at_world_pos};
 use crate::hud::{SXS_HUD_SCRIPT_USER_SLOT_START, SxsHudTelemetry};
 use crate::script_api::{
-    CMD_BONUS_SCORE, CMD_HUD_USER, CMD_SET_DRIVETRAIN, CMD_SET_MODE, CMD_SET_TUNING,
+    CMD_BONUS_SCORE, CMD_BOT_DRIVE, CMD_HUD_USER, CMD_SET_DRIVETRAIN, CMD_SET_MODE, CMD_SET_TUNING,
     MAX_SCRIPT_BONUS_DELTA, SXS_PRESET_SCRIPT_ID, apply_sxs_tuning_payload, get_int,
-    populate_sxs_query_view, register_sxs_rhai_api,
+    parse_bot_drive_payload, populate_sxs_query_view_with_target, register_sxs_rhai_api,
 };
 use crate::sim::{DEFAULT_SPAWN_Y, SxsCourseInput, SxsInput, SxsWorld};
 
@@ -64,6 +64,8 @@ use crate::sim::{DEFAULT_SPAWN_Y, SxsCourseInput, SxsInput, SxsWorld};
 pub const ROCK_CRAWLER_RHAI: &str = include_str!("../scripts/rock_crawler.rhai");
 /// Embedded Layer 3 Rhai (`no_float`) Dune Runner tuning preset.
 pub const DUNE_RUNNER_RHAI: &str = include_str!("../scripts/dune_runner.rhai");
+/// Embedded Layer 3 Rhai (`no_float`) autonomous 4-biome loop driver bot (`GAME-05`).
+pub const DRIVER_BOT_RHAI: &str = include_str!("../scripts/driver_bot.rhai");
 
 /// Selectable SxS sandbox gameplay mode.
 #[repr(u8)]
@@ -160,6 +162,70 @@ pub fn default_sandbox_checkpoints() -> Vec<SandboxCheckpoint> {
             biome: zone.id,
         })
         .collect()
+}
+
+/// Canonical 8-checkpoint closed loop traversing all 4 streaming biomes (`Red-Rock Canyon ->
+/// Desert Dunes -> Alpine Mud & Forest -> Glacier Ridge -> return loop`) within the central
+/// driving corridor (`|x| <= 32`) of [`crate::biomes::build_four_biome_bvh`].
+pub fn four_biome_loop_checkpoints() -> Vec<SandboxCheckpoint> {
+    vec![
+        SandboxCheckpoint {
+            id: 0,
+            x_m: -16,
+            z_m: 64,
+            radius_m: 18,
+            biome: BiomeId::RedRockCanyon,
+        },
+        SandboxCheckpoint {
+            id: 1,
+            x_m: -16,
+            z_m: 224,
+            radius_m: 18,
+            biome: BiomeId::DesertDunes,
+        },
+        SandboxCheckpoint {
+            id: 2,
+            x_m: -16,
+            z_m: 480,
+            radius_m: 18,
+            biome: BiomeId::AlpineMudForest,
+        },
+        SandboxCheckpoint {
+            id: 3,
+            x_m: -16,
+            z_m: 688,
+            radius_m: 20,
+            biome: BiomeId::GlacierRidge,
+        },
+        SandboxCheckpoint {
+            id: 4,
+            x_m: 20,
+            z_m: 688,
+            radius_m: 20,
+            biome: BiomeId::GlacierRidge,
+        },
+        SandboxCheckpoint {
+            id: 5,
+            x_m: 20,
+            z_m: 480,
+            radius_m: 18,
+            biome: BiomeId::AlpineMudForest,
+        },
+        SandboxCheckpoint {
+            id: 6,
+            x_m: 20,
+            z_m: 224,
+            radius_m: 18,
+            biome: BiomeId::DesertDunes,
+        },
+        SandboxCheckpoint {
+            id: 7,
+            x_m: 20,
+            z_m: 32,
+            radius_m: 20,
+            biome: BiomeId::RedRockCanyon,
+        },
+    ]
 }
 
 /// 88-byte zero-padding `#[repr(C)]` POD state for sandbox modes, scoring, and checkpoint timing.
@@ -526,6 +592,17 @@ pub struct SxsSandboxTickReport {
     pub checkpoint_crossed: bool,
 }
 
+/// Non-POD session side-state captured alongside a [`owo_engine_sim::Snapshot<SxsSandboxWorld>`]
+/// so deterministic rewinds preserve active tuning, queued mode switches, and checkpoint hooks.
+#[derive(Clone, Debug)]
+pub struct SxsRewindMeta {
+    config: SxsConfig,
+    pending_mode: Option<SandboxMode>,
+    pending_init_commands: CommandBatch,
+    pending_checkpoint_event: Option<OrderedMap>,
+    cumulative_script_faults: u32,
+}
+
 /// High-level Layer 2 SxS Sandbox session combining [`SimDriver<SxsSandboxWorld>`],
 /// [`ScriptRuntime`] (with SxS Rhai API + `SCRP-05` hot-reload), active [`SxsConfig`],
 /// and post-commit read-only [`SxsHudTelemetry`].
@@ -571,20 +648,45 @@ impl SxsSandboxSession {
         checkpoints: Vec<SandboxCheckpoint>,
         initial_bvh: Arc<StaticBvh>,
     ) -> Result<Self, SxsSandboxError> {
+        Self::with_script_source(
+            world_seed,
+            map_hash,
+            position,
+            orientation,
+            preset.rhai_source(),
+            checkpoints,
+            initial_bvh,
+        )
+    }
+
+    /// Construct a sandbox session with an explicit Layer 3 Rhai (`no_float`) script source
+    /// (such as [`DRIVER_BOT_RHAI`] or a custom preset), spawn transform, and checkpoint course.
+    pub fn with_script_source(
+        world_seed: u64,
+        map_hash: [u8; 32],
+        position: WorldVec3,
+        orientation: FxQuat,
+        script_source: &str,
+        checkpoints: Vec<SandboxCheckpoint>,
+        initial_bvh: Arc<StaticBvh>,
+    ) -> Result<Self, SxsSandboxError> {
         let mut runtime =
             ScriptRuntime::new(ScriptLimits::default(), CommandBufferLimits::default())?
                 .with_fault_policy(FaultPolicy::Quarantine);
         register_sxs_rhai_api(runtime.host_mut());
 
         let preset_script_id = ScriptId::try_new(SXS_PRESET_SCRIPT_ID)?;
-        runtime.register_script(preset_script_id.clone(), preset.rhai_source())?;
+        runtime.register_script(preset_script_id.clone(), script_source)?;
 
         let cp_total = u16::try_from(checkpoints.len()).unwrap_or(u16::MAX);
         let mut world = SxsSandboxWorld::at(world_seed, map_hash, position, orientation, cp_total);
         let mut config = SxsConfig::default();
 
+        let first_cp = checkpoints.first().copied();
         // Dispatch initial `on_init` hook to seed SxS tuning + initial HUD slots before tick 0.
-        let init_query = ScriptQueryView::from_world(&world, populate_sxs_query_view);
+        let init_query = ScriptQueryView::from_world(&world, |w, b| {
+            populate_sxs_query_view_with_target(w, first_cp, b);
+        });
         let init_report = runtime.dispatch_hook(&HookInvocation::Init, &init_query)?;
         for stamped in init_report.commands.iter() {
             if stamped.command.kind == CMD_SET_TUNING {
@@ -663,6 +765,55 @@ impl SxsSandboxSession {
         &self.preset_script_id
     }
 
+    /// Active checkpoint list for this session.
+    #[inline]
+    pub fn checkpoints(&self) -> &[SandboxCheckpoint] {
+        &self.checkpoints
+    }
+
+    /// Return the currently targeted [`SandboxCheckpoint`], if any.
+    #[inline]
+    pub fn active_checkpoint(&self) -> Option<SandboxCheckpoint> {
+        if self.checkpoints.is_empty() {
+            return None;
+        }
+        let idx =
+            usize::from(self.driver.world().sandbox.checkpoint_index) % self.checkpoints.len();
+        Some(self.checkpoints[idx])
+    }
+
+    /// Capture non-POD session metadata alongside a [`SimDriver`] snapshot for exact rewind.
+    pub fn capture_rewind_meta(&self) -> SxsRewindMeta {
+        SxsRewindMeta {
+            config: self.config,
+            pending_mode: self.pending_mode,
+            pending_init_commands: self.pending_init_commands.clone(),
+            pending_checkpoint_event: self.pending_checkpoint_event.clone(),
+            cumulative_script_faults: self.cumulative_script_faults,
+        }
+    }
+
+    /// Restore a committed [`owo_engine_sim::Snapshot<SxsSandboxWorld>`] and its paired
+    /// [`SxsRewindMeta`] so subsequent ticks match an unrewound run bit-for-bit.
+    pub fn restore_snapshot_with_meta(
+        &mut self,
+        snapshot: &owo_engine_sim::Snapshot<SxsSandboxWorld>,
+        meta: &SxsRewindMeta,
+    ) -> Result<(), SxsSandboxError> {
+        self.driver.restore(snapshot)?;
+        self.config = meta.config;
+        self.pending_mode = meta.pending_mode;
+        self.pending_init_commands = meta.pending_init_commands.clone();
+        self.pending_checkpoint_event = meta.pending_checkpoint_event.clone();
+        self.cumulative_script_faults = meta.cumulative_script_faults;
+        self.hud = SxsHudTelemetry::from_committed(
+            self.driver.world(),
+            self.driver.chain_hash(),
+            self.cumulative_script_faults,
+        );
+        Ok(())
+    }
+
     /// Queue a sandbox mode switch to apply deterministically on the next tick.
     pub fn set_mode(&mut self, mode: SandboxMode) {
         self.pending_mode = Some(mode);
@@ -710,7 +861,10 @@ impl SxsSandboxSession {
         // Reset config to canonical defaults before applying the new preset's `on_init` tuning
         // so omitted keys or `SxsPreset::Default` never retain stale fields from a prior preset.
         self.config = SxsConfig::default();
-        let query = ScriptQueryView::from_driver(&self.driver, populate_sxs_query_view);
+        let target = self.active_checkpoint();
+        let query = ScriptQueryView::from_driver(&self.driver, |w, b| {
+            populate_sxs_query_view_with_target(w, target, b);
+        });
         let report = self.runtime.dispatch_hook(&HookInvocation::Init, &query)?;
         let faults = self.runtime.last_tick_faults().len();
         self.cumulative_script_faults = self
@@ -722,17 +876,43 @@ impl SxsSandboxSession {
         Ok(())
     }
 
-    /// Execute one deterministic sandbox tick:
-    /// 1. Applies any pending between-tick hot-reload swaps.
-    /// 2. Dispatches Layer 3 lifecycle hooks (`on_tick`, plus `on_checkpoint` if queued).
-    /// 3. Applies any validated `"sxs.set_tuning"` updates to [`SxsConfig`].
-    /// 4. Steps [`SimDriver<SxsSandboxWorld>`] atomically.
-    /// 5. Recomputes read-only [`SxsHudTelemetry`] strictly from committed state + `chain_hash`.
+    /// Execute one deterministic sandbox tick using external driving `input`.
     pub fn step_tick(
         &mut self,
         input: SxsInput,
         bvh: Arc<StaticBvh>,
     ) -> Result<SxsSandboxTickReport, SxsSandboxError> {
+        let (report, _) =
+            self.step_tick_internal(Some(input), bvh, None::<fn(SxsInput) -> SxsInput>)?;
+        Ok(report)
+    }
+
+    /// Execute one deterministic autonomous bot tick: dispatches Layer 3 Rhai hooks,
+    /// extracts the safety-clamped `"sxs.bot_drive"` [`SxsInput`], steps [`SimDriver`],
+    /// and returns `(report, bot_input)` so callers can record the bot run into a `.tape`.
+    pub fn step_bot_tick(
+        &mut self,
+        bvh: Arc<StaticBvh>,
+    ) -> Result<(SxsSandboxTickReport, SxsInput), SxsSandboxError> {
+        self.step_tick_internal(None, bvh, None::<fn(SxsInput) -> SxsInput>)
+    }
+
+    /// Execute one autonomous bot tick with an optional post-script input perturbation
+    /// (for Tier 4 fuzzing of extreme steering/throttle perturbations).
+    pub fn step_bot_tick_perturbed(
+        &mut self,
+        bvh: Arc<StaticBvh>,
+        perturb: impl FnOnce(SxsInput) -> SxsInput,
+    ) -> Result<(SxsSandboxTickReport, SxsInput), SxsSandboxError> {
+        self.step_tick_internal(None, bvh, Some(perturb))
+    }
+
+    fn step_tick_internal(
+        &mut self,
+        explicit_input: Option<SxsInput>,
+        bvh: Arc<StaticBvh>,
+        perturb: Option<impl FnOnce(SxsInput) -> SxsInput>,
+    ) -> Result<(SxsSandboxTickReport, SxsInput), SxsSandboxError> {
         let applied = self.apply_pending_reloads()?;
         let hot_swaps_applied = applied.len();
 
@@ -744,7 +924,10 @@ impl SxsSandboxSession {
         }
         invocations.push(HookInvocation::Tick);
 
-        let query = ScriptQueryView::from_driver(&self.driver, populate_sxs_query_view);
+        let target = self.active_checkpoint();
+        let query = ScriptQueryView::from_driver(&self.driver, |w, b| {
+            populate_sxs_query_view_with_target(w, target, b);
+        });
         let (commands, script_ops) = self.runtime.dispatch_hooks(&invocations, &query)?;
         let tick_faults = self.runtime.last_tick_faults().len();
         self.cumulative_script_faults = self
@@ -753,6 +936,16 @@ impl SxsSandboxSession {
 
         self.apply_tuning_commands(&commands);
 
+        let mut effective_input = match explicit_input {
+            Some(inp) => inp,
+            None => extract_bot_drive_input(&commands),
+        };
+        if let Some(p) = perturb {
+            let perturbed = p(effective_input);
+            // Re-clamp fail-closed after perturbation.
+            effective_input = SxsInput::from_le_bytes(perturbed.to_le_bytes());
+        }
+
         let init_commands = std::mem::take(&mut self.pending_init_commands);
         let requested_mode = self.pending_mode.take();
         let commands_emitted = commands.len().saturating_add(init_commands.len());
@@ -760,7 +953,7 @@ impl SxsSandboxSession {
         self.driver.set_input(ScriptedInput {
             input: SxsSandboxStepInput {
                 course: SxsCourseInput {
-                    input,
+                    input: effective_input,
                     config: self.config,
                     bvh,
                     bvh_origin: WorldVec3::ZERO,
@@ -797,13 +990,16 @@ impl SxsSandboxSession {
             self.cumulative_script_faults,
         );
 
-        Ok(SxsSandboxTickReport {
-            tick_receipt,
-            commands_emitted,
-            script_ops,
-            hot_swaps_applied,
-            checkpoint_crossed,
-        })
+        Ok((
+            SxsSandboxTickReport {
+                tick_receipt,
+                commands_emitted,
+                script_ops,
+                hot_swaps_applied,
+                checkpoint_crossed,
+            },
+            effective_input,
+        ))
     }
 
     fn apply_tuning_commands(&mut self, batch: &CommandBatch) {
@@ -838,4 +1034,15 @@ fn horizontal_dist_mm(x0_bits: i64, z0_bits: i64, x1_bits: i64, z1_bits: i64) ->
     );
     let mm = dist_q8.saturating_mul(1_000) >> 8;
     i32::try_from(mm).unwrap_or(i32::MAX)
+}
+
+/// Extract the last `"sxs.bot_drive"` command in `batch` as a safety-clamped [`SxsInput`].
+fn extract_bot_drive_input(batch: &CommandBatch) -> SxsInput {
+    let mut out = SxsInput::default();
+    for stamped in batch.iter() {
+        if stamped.command.kind == CMD_BOT_DRIVE {
+            out = parse_bot_drive_payload(&stamped.command.payload);
+        }
+    }
+    out
 }

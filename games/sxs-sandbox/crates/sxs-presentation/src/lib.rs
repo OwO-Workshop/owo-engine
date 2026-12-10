@@ -11,6 +11,8 @@ pub mod biome_baker;
 pub mod hud;
 pub mod render;
 pub mod streaming;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod web_bundle;
 
 pub use audio::{SOUND_BUMP_STOP, SOUND_ENGINE, SOUND_SKID, SxsAudioBridge, SxsAudioInitError};
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,9 +22,16 @@ pub use biome_baker::{
 };
 pub use hud::SxsHudBridge;
 pub use render::{
-    SXS_DRAW_INSTANCE_COUNT, SxsMeshSet, build_sxs_draw_instances, upload_sxs_meshes,
+    PALETTE_GHOST, SXS_DRAW_INSTANCE_COUNT, SxsMeshSet, build_sxs_draw_instances,
+    build_sxs_ghost_draw_instances, upload_sxs_meshes,
 };
 pub use streaming::{BiomeStreamer, DEFAULT_BIOME_VISIBLE_RADIUS_M};
+#[cfg(not(target_arch = "wasm32"))]
+pub use web_bundle::{
+    BUNDLE_MANIFEST_FILENAME, BundleChunkEntry, CORE_LPAK_FILENAME, INDEX_HTML_FILENAME,
+    LOADER_JS_FILENAME, MAX_LOADER_JS_BYTES, StaticWebBundleManifest, WASM_MAGIC, WebBundleError,
+    assemble_static_web_dist, validate_static_web_dist,
+};
 
 #[inline]
 pub(crate) fn fixed_to_f32(v: owo_engine_math::Fixed) -> f32 {
