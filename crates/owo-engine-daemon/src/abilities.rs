@@ -1292,6 +1292,10 @@ fn cmd(
         output_schema: open_object_schema(),
         risk_tier,
         requires_approval,
+        async_job: false,
+        idempotent: false,
+        deprecated: false,
+        since_version: None,
     }
 }
 
@@ -1348,6 +1352,7 @@ pub fn engine_ability_manifest_for_policy(policy: &McpPolicy) -> AbilityManifest
         description:
             "Deterministic low-poly 3D game engine, scene editor, replay scrubber, and live watchable agent play."
                 .into(),
+        route_params: Vec::new(),
     }];
 
     AbilityManifest {
