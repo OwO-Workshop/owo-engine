@@ -5,13 +5,14 @@
 //! and fetch faults can never mutate `SxsWorld` or alter `SIM` hashes.
 
 use owo_engine_asset::{
-    AssetStreamer, ChunkFetcher, ChunkId, ChunkRenderState, CoreBootBundle, FrameReport,
-    GpuUploadSink, MAX_LRU_BUDGET_BYTES, MIN_LRU_BUDGET_BYTES, StreamerConfig, StreamerError,
+    AssetStreamer, ChunkFetcher, ChunkRenderState, CoreBootBundle, FrameReport, GpuUploadSink,
+    StreamerConfig, StreamerError,
 };
 use owo_engine_math::WorldVec3;
 use owo_engine_render::PaletteLut;
 use sxs_sandbox::{
-    BIOME_COUNT, BiomeId, GameConfig, biome_at_world_pos, biome_palette, chunk_priorities_for_pos,
+    BIOME_COUNT, BiomeChunkMap, BiomeId, GameConfig, biome_at_world_pos, biome_palette,
+    chunk_priorities_for_pos,
 };
 
 /// Default camera visibility radius in meters for prioritizing streaming biome chunks.
@@ -21,37 +22,29 @@ pub const DEFAULT_BIOME_VISIBLE_RADIUS_M: u32 = 300;
 pub struct BiomeStreamer {
     core: CoreBootBundle,
     streamer: AssetStreamer,
-    biome_chunks: [(BiomeId, ChunkId); BIOME_COUNT],
+    biome_chunks: BiomeChunkMap,
     base_palette: PaletteLut,
     biome_palettes: [PaletteLut; BIOME_COUNT],
-    visible_radius_m: u32,
 }
 
 impl BiomeStreamer {
     /// Boot from `core.lpak` bytes and configure [`AssetStreamer`] from `game.toml` memory budgets.
+    ///
+    /// Fails closed via [`StreamerError::InvalidVramBudget`] if `config.memory.lru_cache_mb` lies
+    /// outside the `64..=256 MiB` `RNDR-05` ceiling.
     pub fn boot(
         core_lpak_bytes: &[u8],
-        biome_chunks: [(BiomeId, ChunkId); BIOME_COUNT],
+        biome_chunks: BiomeChunkMap,
         config: &GameConfig,
     ) -> Result<Self, StreamerError> {
-        let vram_budget_bytes = (config.memory.lru_cache_mb as usize)
-            .saturating_mul(1024 * 1024)
-            .clamp(MIN_LRU_BUDGET_BYTES, MAX_LRU_BUDGET_BYTES);
+        let vram_budget_bytes = (config.memory.lru_cache_mb as usize).saturating_mul(1024 * 1024);
         let frame_upload_budget_us = u64::from(config.memory.frame_decode_budget_ms) * 1_000;
         let streamer_cfg = StreamerConfig {
             vram_budget_bytes,
             frame_upload_budget_us,
             ..StreamerConfig::default()
         };
-        Self::boot_with_config(core_lpak_bytes, biome_chunks, streamer_cfg)
-    }
 
-    /// Boot from `core.lpak` bytes with an explicit [`StreamerConfig`] (`64..=256 MiB` LRU).
-    pub fn boot_with_config(
-        core_lpak_bytes: &[u8],
-        biome_chunks: [(BiomeId, ChunkId); BIOME_COUNT],
-        streamer_cfg: StreamerConfig,
-    ) -> Result<Self, StreamerError> {
         let core = CoreBootBundle::from_core_lpak(core_lpak_bytes)?;
         let streamer = AssetStreamer::new(streamer_cfg)?;
 
@@ -72,7 +65,6 @@ impl BiomeStreamer {
             biome_chunks,
             base_palette,
             biome_palettes,
-            visible_radius_m: DEFAULT_BIOME_VISIBLE_RADIUS_M,
         })
     }
 
@@ -115,8 +107,8 @@ impl BiomeStreamer {
     /// Query the renderable state of a biome chunk (`Resident` or `Placeholder` fallback).
     #[inline]
     pub fn biome_render_state(&self, biome: BiomeId) -> ChunkRenderState<'_> {
-        let id = self.biome_chunks[biome.index()].1;
-        self.streamer.chunk_render_state(id)
+        self.streamer
+            .chunk_render_state(self.biome_chunks.get(biome))
     }
 
     /// Return the active 1D [`PaletteLut`] for `biome` when resident, or the `core.lpak`
@@ -137,8 +129,8 @@ impl BiomeStreamer {
         fetcher: &mut F,
         sink: &mut S,
     ) {
-        let id = self.biome_chunks[biome.index()].1;
-        self.streamer.cancel_chunk(id, fetcher, sink);
+        self.streamer
+            .cancel_chunk(self.biome_chunks.get(biome), fetcher, sink);
     }
 
     /// Update desired biome priorities from the read-only camera/chassis position and advance
@@ -150,7 +142,8 @@ impl BiomeStreamer {
         fetcher: &mut F,
         sink: &mut S,
     ) -> FrameReport {
-        let desired = chunk_priorities_for_pos(cam_pos, &self.biome_chunks, self.visible_radius_m);
+        let desired =
+            chunk_priorities_for_pos(cam_pos, &self.biome_chunks, DEFAULT_BIOME_VISIBLE_RADIUS_M);
         self.streamer.set_desired_chunks(&desired);
         self.streamer.step_frame(now_us, fetcher, sink)
     }

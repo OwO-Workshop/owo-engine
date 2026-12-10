@@ -160,8 +160,8 @@ pub const BIOME_ZONES: [BiomeZone; BIOME_COUNT] = [
         id: BiomeId::RedRockCanyon,
         min_x: -ZONE_HALF_WIDTH_M,
         max_x: ZONE_HALF_WIDTH_M,
-        min_z: -128,
-        max_z: 128,
+        min_z: -ZONE_HALF_WIDTH_M,
+        max_z: -ZONE_HALF_WIDTH_M + ZONE_LENGTH_M,
         center_x: 0,
         center_z: 0,
         trigger_id: 1001,
@@ -170,33 +170,67 @@ pub const BIOME_ZONES: [BiomeZone; BIOME_COUNT] = [
         id: BiomeId::DesertDunes,
         min_x: -ZONE_HALF_WIDTH_M,
         max_x: ZONE_HALF_WIDTH_M,
-        min_z: 128,
-        max_z: 384,
+        min_z: -ZONE_HALF_WIDTH_M + ZONE_LENGTH_M,
+        max_z: -ZONE_HALF_WIDTH_M + ZONE_LENGTH_M * 2,
         center_x: 0,
-        center_z: 256,
+        center_z: ZONE_LENGTH_M,
         trigger_id: 1002,
     },
     BiomeZone {
         id: BiomeId::AlpineMudForest,
         min_x: -ZONE_HALF_WIDTH_M,
         max_x: ZONE_HALF_WIDTH_M,
-        min_z: 384,
-        max_z: 640,
+        min_z: -ZONE_HALF_WIDTH_M + ZONE_LENGTH_M * 2,
+        max_z: -ZONE_HALF_WIDTH_M + ZONE_LENGTH_M * 3,
         center_x: 0,
-        center_z: 512,
+        center_z: ZONE_LENGTH_M * 2,
         trigger_id: 1003,
     },
     BiomeZone {
         id: BiomeId::GlacierRidge,
         min_x: -ZONE_HALF_WIDTH_M,
         max_x: ZONE_HALF_WIDTH_M,
-        min_z: 640,
-        max_z: 896,
+        min_z: -ZONE_HALF_WIDTH_M + ZONE_LENGTH_M * 3,
+        max_z: -ZONE_HALF_WIDTH_M + ZONE_LENGTH_M * 4,
         center_x: 0,
-        center_z: 768,
+        center_z: ZONE_LENGTH_M * 3,
         trigger_id: 1004,
     },
 ];
+
+/// Type-safe total mapping from all 4 [`BiomeId`]s to their baked [`ChunkId`]s,
+/// making missing or out-of-order biome chunk registries unrepresentable (`PROG-100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BiomeChunkMap {
+    pub red_rock_canyon: ChunkId,
+    pub desert_dunes: ChunkId,
+    pub alpine_mud_forest: ChunkId,
+    pub glacier_ridge: ChunkId,
+}
+
+impl BiomeChunkMap {
+    /// Return the [`ChunkId`] for `biome`.
+    #[inline]
+    pub const fn get(&self, biome: BiomeId) -> ChunkId {
+        match biome {
+            BiomeId::RedRockCanyon => self.red_rock_canyon,
+            BiomeId::DesertDunes => self.desert_dunes,
+            BiomeId::AlpineMudForest => self.alpine_mud_forest,
+            BiomeId::GlacierRidge => self.glacier_ridge,
+        }
+    }
+
+    /// Return all 4 `(BiomeId, ChunkId)` pairs in canonical [`BiomeId::ALL`] order.
+    #[inline]
+    pub const fn entries(&self) -> [(BiomeId, ChunkId); BIOME_COUNT] {
+        [
+            (BiomeId::RedRockCanyon, self.red_rock_canyon),
+            (BiomeId::DesertDunes, self.desert_dunes),
+            (BiomeId::AlpineMudForest, self.alpine_mud_forest),
+            (BiomeId::GlacierRidge, self.glacier_ridge),
+        ]
+    }
+}
 
 /// Return the canonical [`BiomeZone`] descriptor for `id`.
 #[inline]
@@ -204,10 +238,9 @@ pub const fn biome_zone(id: BiomeId) -> &'static BiomeZone {
     &BIOME_ZONES[id.index()]
 }
 
-/// Resolve the active [`BiomeId`] for any `I48F16` world position (clamps outside bounds to nearest zone).
+/// Resolve the active [`BiomeId`] for a Z coordinate in meters (clamps outside bounds).
 #[inline]
-pub const fn biome_at_world_pos(pos: WorldVec3) -> BiomeId {
-    let z_m = pos.z.to_bits() >> 16;
+pub const fn biome_at_z(z_m: i64) -> BiomeId {
     if z_m < 128 {
         BiomeId::RedRockCanyon
     } else if z_m < 384 {
@@ -219,10 +252,16 @@ pub const fn biome_at_world_pos(pos: WorldVec3) -> BiomeId {
     }
 }
 
+/// Resolve the active [`BiomeId`] for any `I48F16` world position (clamps outside bounds to nearest zone).
+#[inline]
+pub const fn biome_at_world_pos(pos: WorldVec3) -> BiomeId {
+    biome_at_z(pos.z.to_bits() >> 16)
+}
+
 /// Build camera-distance-ranked [`ChunkPriority`] entries for all biome chunks (zero-float).
 pub fn chunk_priorities_for_pos(
     cam_pos: WorldVec3,
-    biome_chunks: &[(BiomeId, ChunkId)],
+    biome_chunks: &BiomeChunkMap,
     visible_radius_m: u32,
 ) -> Vec<ChunkPriority> {
     let px = cam_pos.x.to_bits() >> 16;
@@ -230,8 +269,9 @@ pub fn chunk_priorities_for_pos(
     let radius_sq = u64::from(visible_radius_m).saturating_mul(u64::from(visible_radius_m));
 
     biome_chunks
-        .iter()
-        .map(|&(biome, id)| {
+        .entries()
+        .into_iter()
+        .map(|(biome, id)| {
             let zone = biome_zone(biome);
             let distance_sq = zone.distance_sq_xz(px, pz);
             ChunkPriority {
@@ -535,15 +575,7 @@ pub fn base_sandbox_palette() -> [[u8; 4]; PALETTE_ENTRIES] {
 /// Apply bounded integer RGB tinting without floats.
 #[inline]
 fn tint_rgb(rgba: [u8; 4], dr: i16, dg: i16, db: i16) -> [u8; 4] {
-    let clamp_u8 = |v: i16| -> u8 {
-        if v < 0 {
-            0
-        } else if v > 255 {
-            255
-        } else {
-            u8::try_from(v).unwrap_or(255)
-        }
-    };
+    let clamp_u8 = |v: i16| -> u8 { u8::try_from(v.clamp(0, 255)).unwrap_or(255) };
     [
         clamp_u8(i16::from(rgba[0]) + dr),
         clamp_u8(i16::from(rgba[1]) + dg),
@@ -583,60 +615,42 @@ pub fn validate_palette_lut(palette: &[[u8; 4]; PALETTE_ENTRIES]) -> bool {
     unique.len() >= 32
 }
 
-/// Deterministic integer terrain height in `I16F16` fixed-point at grid vertex `(gx_m, gz_m)`.
+/// Deterministic integer terrain height in `I16F16` fixed-point at grid vertex `(x_m, z_m)`.
 ///
 /// Kept smooth across biome transitions (`z = 128, 384, 640`) so the SxS crosses all 4 biomes
-/// seamlessly without step discontinuities.
+/// seamlessly without step discontinuities. Overflow-safe across the full `i32` domain.
 pub fn biome_terrain_height(x_m: i32, z_m: i32) -> Fixed {
-    // Keep center driving corridor (`|x| <= 16`) gently undulating; add banking outside.
-    let abs_x = x_m.abs();
+    // Pin biome seams (`z = -128, 128, 384, 640, 896`) to exact `0` elevation for watertight joins.
+    if matches!(z_m, -128 | 128 | 384 | 640 | 896) {
+        return Fixed::ZERO;
+    }
+
+    // Keep center driving corridor (`|x| <= 32`) gently undulating; add bounded banking outside.
+    let abs_x = i64::from(x_m).abs().min(i64::from(ZONE_HALF_WIDTH_M));
     let bank_cm = if abs_x > 32 { (abs_x - 32) * 3 } else { 0 };
 
     // Smooth wave using integer triangle wave (period 64m, zero floats).
-    let phase = (z_m.rem_euclid(64) - 32).abs(); // 0..=32
-    let wave_cm = match biome_at_z(z_m) {
+    let z64 = i64::from(z_m);
+    let phase = (z64.rem_euclid(64) - 32).abs(); // 0..=32
+    let wave_cm = match biome_at_z(z64) {
         BiomeId::RedRockCanyon => (phase * 12) / 32, // 0..12 cm slickrock ribs
         BiomeId::DesertDunes => (phase * 24) / 32,   // 0..24 cm rolling sand swells
         BiomeId::AlpineMudForest => (phase * 18) / 32, // 0..18 cm mud ruts
         BiomeId::GlacierRidge => (phase * 14) / 32,  // 0..14 cm glacial ridges
     };
 
-    // Pin biome seams (`z = -128, 128, 384, 640, 896`) to exact `0` elevation for watertight joins.
-    let seam_dist = [
-        (z_m + 128).abs(),
-        (z_m - 128).abs(),
-        (z_m - 384).abs(),
-        (z_m - 640).abs(),
-        (z_m - 896).abs(),
-    ]
-    .into_iter()
-    .min()
-    .unwrap_or(0);
-    let blended_cm = if seam_dist == 0 { 0 } else { wave_cm + bank_cm };
-
-    Fixed::saturating_from_ratio(blended_cm, 100)
-}
-
-#[inline]
-const fn biome_at_z(z_m: i32) -> BiomeId {
-    if z_m < 128 {
-        BiomeId::RedRockCanyon
-    } else if z_m < 384 {
-        BiomeId::DesertDunes
-    } else if z_m < 640 {
-        BiomeId::AlpineMudForest
-    } else {
-        BiomeId::GlacierRidge
-    }
+    let total_cm = i32::try_from(wave_cm + bank_cm).unwrap_or(i32::MAX);
+    Fixed::saturating_from_ratio(total_cm, 100)
 }
 
 /// Build deterministic zero-float `SIM` collider triangles covering all 4 streaming biomes.
 ///
-/// All vertex coordinates strictly satisfy `|coord| <= 16384` (`DEFAULT_MAX_LOCAL_COORD`).
+/// Spans the exact same `[-128, 128]` X and `[-128, 896]` Z footprint as [`BIOME_ZONES`] and the
+/// visual terrain meshes. All vertex coordinates strictly satisfy `|coord| <= 16384`.
 pub fn build_four_biome_sim_colliders() -> Vec<SimColliderTri> {
     const STEP_M: i16 = 32;
-    const X_MIN: i16 = -64;
-    const X_MAX: i16 = 64;
+    const X_MIN: i16 = -128;
+    const X_MAX: i16 = 128;
     const Z_MIN: i16 = -128;
     const Z_MAX: i16 = 896;
 
@@ -645,15 +659,15 @@ pub fn build_four_biome_sim_colliders() -> Vec<SimColliderTri> {
     let mut z = Z_MIN;
     while z < Z_MAX {
         let z_next = z + STEP_M;
-        let mid_z = i32::from(z) + i32::from(STEP_M / 2);
+        let mid_z = i64::from(z) + i64::from(STEP_M / 2);
         let biome = biome_at_z(mid_z);
 
         let mut x = X_MIN;
         while x < X_MAX {
             let x_next = x + STEP_M;
-            // Alternate primary and secondary surface tags across outer lanes so every biome's
-            // signature surfaces (Rock/Ground, Sand/Ground, Mud/Wood, Snow/Ice) are represented.
-            let surface = if x == -64 || x == 32 {
+            // Outer shoulder lanes (`x < -64` or `x >= 64`) use each biome's secondary surface
+            // (Ground/Wood/Ice) so all 7 surface tags are represented across the full width.
+            let surface = if !(-64..64).contains(&x) {
                 biome.secondary_surface()
             } else {
                 biome.primary_surface()

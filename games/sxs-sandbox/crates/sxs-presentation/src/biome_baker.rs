@@ -15,8 +15,9 @@ use owo_engine_asset::{
     BakeBudgets, BakeError, BakeOutput, BakerInput, ChunkId, ChunkInput, GlbMeshInput, MeshClass,
     RawTextureInput, TextureFilter, bake_project,
 };
+use owo_engine_render::encode_rgba8_png;
 use sxs_sandbox::{
-    BIOME_COUNT, BiomeId, HERO_SXS_PARTS, KitCategory, MODULAR_KIT_CATALOG, ModularKitPiece,
+    BiomeChunkMap, BiomeId, HERO_SXS_PARTS, KitCategory, MODULAR_KIT_CATALOG, ModularKitPiece,
     SANDBOX_WORLD_SEED, base_sandbox_palette, biome_palette, biome_terrain_height, biome_zone,
     build_four_biome_sim_colliders, build_four_biome_triggers,
 };
@@ -26,32 +27,13 @@ use crate::fixed_to_f32;
 /// Width & height of deterministic PS1/N64 biome ground/detail textures (`64x64`, POT, `Nearest`).
 pub const BIOME_TEXTURE_DIM: u32 = 64;
 
-/// Triangle count summary for the procedural Hero SxS assembly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeroSxsTriReport {
-    pub chassis_tris: u32,
-    pub rollcage_tris: u32,
-    pub front_a_arm_tris: u32,
-    pub rear_trailing_arm_tris: u32,
-    pub coilover_tris: u32,
-    pub wheel_tire_tris: u32,
-    /// Aggregate hero triangle count across all 14 rendered sub-assembly instances.
-    pub aggregate_hero_tris: u32,
-}
-
 /// Complete byte-reproducible bake output for the 4-biome SxS sandbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxBakeBundle {
     pub bake: BakeOutput,
-    pub biome_chunk_ids: [(BiomeId, ChunkId); BIOME_COUNT],
-    pub hero_report: HeroSxsTriReport,
-}
-
-impl SandboxBakeBundle {
-    /// Look up the baked [`ChunkId`] for `biome`.
-    pub fn chunk_id_for(&self, biome: BiomeId) -> ChunkId {
-        self.biome_chunk_ids[biome.index()].1
-    }
+    pub biome_chunks: BiomeChunkMap,
+    /// Aggregate hero triangle count across all 14 rendered Hero SxS sub-assembly instances.
+    pub aggregate_hero_tris: u32,
 }
 
 /// Pure-Rust procedural mesh accumulator serialized to a deterministic glTF 2.0 GLB binary.
@@ -181,22 +163,22 @@ impl MeshBuilder {
             color,
             uvs,
         );
-        // Sloped top ramp (-Z low to +Z high).
+        // Sloped top ramp (-Z low to +Z high), CCW outward normal (+Y, -Z).
         let slope_len = (hy * hy + hz * hz).sqrt().max(0.001);
         let slope_n = [0.0, hz / slope_len, -hy / slope_len];
         self.push_quad(
             [
                 [cx - hx, cy - hy, cz - hz],
-                [cx + hx, cy - hy, cz - hz],
-                [cx + hx, cy + hy, cz + hz],
                 [cx - hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx + hx, cy - hy, cz - hz],
             ],
             slope_n,
             color,
             uvs,
         );
 
-        // Two triangular side cheeks (-X and +X).
+        // Two triangular side cheeks (-X and +X), CCW outward normals.
         let push_tri = |b: &mut Self, p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], n: [f32; 3]| {
             let base = u32::try_from(b.positions.len()).expect("vertex count fits u32");
             for (p, uv) in [(p0, [0.0, 0.0]), (p1, [1.0, 0.0]), (p2, [1.0, 1.0])] {
@@ -210,15 +192,15 @@ impl MeshBuilder {
         push_tri(
             self,
             [cx - hx, cy - hy, cz - hz],
-            [cx - hx, cy + hy, cz + hz],
             [cx - hx, cy - hy, cz + hz],
+            [cx - hx, cy + hy, cz + hz],
             [-1.0, 0.0, 0.0],
         );
         push_tri(
             self,
             [cx + hx, cy - hy, cz - hz],
-            [cx + hx, cy - hy, cz + hz],
             [cx + hx, cy + hy, cz + hz],
+            [cx + hx, cy - hy, cz + hz],
             [1.0, 0.0, 0.0],
         );
     }
@@ -291,12 +273,13 @@ impl MeshBuilder {
             let (s1, c1) = a1.sin_cos();
             let mid_a = 0.5 * (a0 + a1);
             let (sm, cm) = mid_a.sin_cos();
+            // CCW outward radial normal [cm, 0.0, sm].
             self.push_quad(
                 [
-                    [cx + radius * c0, cy - half_height, cz + radius * s0],
                     [cx + radius * c1, cy - half_height, cz + radius * s1],
-                    [cx + radius * c1, cy + half_height, cz + radius * s1],
+                    [cx + radius * c0, cy - half_height, cz + radius * s0],
                     [cx + radius * c0, cy + half_height, cz + radius * s0],
+                    [cx + radius * c1, cy + half_height, cz + radius * s1],
                 ],
                 [cm, 0.0, sm],
                 color,
@@ -450,73 +433,6 @@ impl MeshBuilder {
     }
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &byte in data {
-        a = (a + u32::from(byte)) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-    let len = u32::try_from(data.len()).expect("png chunk len fits u32");
-    out.extend_from_slice(&len.to_be_bytes());
-    let crc_start = out.len();
-    out.extend_from_slice(tag);
-    out.extend_from_slice(data);
-    let crc = crc32_ieee(&out[crc_start..]);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-/// Encode a deterministic uncompressed RGBA8 PNG (`width x height`) from raw pixels.
-fn encode_png_rgba8(width: u32, height: u32, rgba8: &[u8]) -> Vec<u8> {
-    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-
-    let row_bytes = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((1 + row_bytes) * (height as usize));
-    for y in 0..(height as usize) {
-        raw.push(0);
-        let start = y * row_bytes;
-        raw.extend_from_slice(&rgba8[start..start + row_bytes]);
-    }
-
-    let mut zlib = vec![0x78, 0x01];
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let chunk_len = (raw.len() - pos).min(65535);
-        let is_final = u8::from(pos + chunk_len == raw.len());
-        zlib.push(is_final);
-        let len_u16 = u16::try_from(chunk_len).expect("zlib stored block <= 65535");
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-    push_png_chunk(&mut out, b"IDAT", &zlib);
-    push_png_chunk(&mut out, b"IEND", &[]);
-    out
-}
-
 /// Generate a deterministic `64x64` PS1/N64 patterned RGBA8 texture sampled from `palette`.
 fn build_biome_rgba8_texture(biome: BiomeId, palette: &[[u8; 4]; 256]) -> Vec<u8> {
     let indices: [usize; 4] = match biome {
@@ -536,98 +452,72 @@ fn build_biome_rgba8_texture(biome: BiomeId, palette: &[[u8; 4]; 256]) -> Vec<u8
     rgba8
 }
 
-/// Build the 6 procedural low-poly Hero SxS GLB inputs (`core.lpak`) and their triangle report.
-pub fn build_hero_sxs_glb_inputs() -> (Vec<GlbMeshInput>, HeroSxsTriReport) {
+/// Build the 6 procedural low-poly Hero SxS GLB inputs (`core.lpak`) and aggregate hero tri count.
+pub fn build_hero_sxs_glb_inputs() -> (Vec<GlbMeshInput>, u32) {
     let pal = base_sandbox_palette();
-    let red = pal[249];
-    let yellow = pal[250];
-    let orange = pal[252];
-    let dark = pal[253];
-    let alloy = pal[254];
+    let chassis_col = pal[usize::from(HERO_SXS_PARTS[0].palette_index)];
+    let rollcage_col = pal[usize::from(HERO_SXS_PARTS[1].palette_index)];
+    let a_arm_col = pal[usize::from(HERO_SXS_PARTS[2].palette_index)];
+    let trailing_col = pal[usize::from(HERO_SXS_PARTS[3].palette_index)];
+    let coilover_col = pal[usize::from(HERO_SXS_PARTS[4].palette_index)];
+    let wheel_col = pal[usize::from(HERO_SXS_PARTS[5].palette_index)];
 
     // 1. Sculpted SxS Chassis (tub + hood + front/rear fenders + skidplate).
     let mut chassis = MeshBuilder::default();
-    chassis.push_box([0.0, 0.0, 0.0], [0.85, 0.35, 1.50], red);
-    chassis.push_wedge([0.0, 0.25, 1.15], [0.72, 0.22, 0.45], red);
-    chassis.push_box([0.0, -0.32, 0.0], [0.68, 0.08, 1.35], alloy);
-    chassis.push_box([-0.92, 0.12, 0.95], [0.18, 0.08, 0.42], dark);
-    chassis.push_box([0.92, 0.12, 0.95], [0.18, 0.08, 0.42], dark);
-    chassis.push_box([-0.92, 0.14, -0.95], [0.18, 0.08, 0.44], dark);
-    chassis.push_box([0.92, 0.14, -0.95], [0.18, 0.08, 0.44], dark);
-    let chassis_tris = chassis.tri_count();
+    chassis.push_box([0.0, 0.0, 0.0], [0.85, 0.35, 1.50], chassis_col);
+    chassis.push_wedge([0.0, 0.25, 1.15], [0.72, 0.22, 0.45], chassis_col);
+    chassis.push_box([0.0, -0.32, 0.0], [0.68, 0.08, 1.35], trailing_col);
+    chassis.push_box([-0.92, 0.12, 0.95], [0.18, 0.08, 0.42], rollcage_col);
+    chassis.push_box([0.92, 0.12, 0.95], [0.18, 0.08, 0.42], rollcage_col);
+    chassis.push_box([-0.92, 0.14, -0.95], [0.18, 0.08, 0.44], rollcage_col);
+    chassis.push_box([0.92, 0.14, -0.95], [0.18, 0.08, 0.44], rollcage_col);
 
     // 2. Tubular Rollcage (4 pillars + 2 roof rails + 2 crossbars).
     let mut rollcage = MeshBuilder::default();
     for &sx in &[-0.68_f32, 0.68_f32] {
-        rollcage.push_box([sx, 0.72, 0.45], [0.05, 0.42, 0.05], dark);
-        rollcage.push_box([sx, 0.72, -0.65], [0.05, 0.42, 0.05], dark);
-        rollcage.push_box([sx, 1.12, -0.10], [0.05, 0.05, 0.60], dark);
+        rollcage.push_box([sx, 0.72, 0.45], [0.05, 0.42, 0.05], rollcage_col);
+        rollcage.push_box([sx, 0.72, -0.65], [0.05, 0.42, 0.05], rollcage_col);
+        rollcage.push_box([sx, 1.12, -0.10], [0.05, 0.05, 0.60], rollcage_col);
     }
-    rollcage.push_box([0.0, 1.12, 0.45], [0.72, 0.05, 0.05], dark);
-    rollcage.push_box([0.0, 1.12, -0.65], [0.72, 0.05, 0.05], dark);
-    let rollcage_tris = rollcage.tri_count();
+    rollcage.push_box([0.0, 1.12, 0.45], [0.72, 0.05, 0.05], rollcage_col);
+    rollcage.push_box([0.0, 1.12, -0.65], [0.72, 0.05, 0.05], rollcage_col);
 
     // 3. Front A-Arm (upper + lower wishbone tubes).
     let mut a_arm = MeshBuilder::default();
-    a_arm.push_box([0.0, 0.04, 0.08], [0.50, 0.04, 0.05], orange);
-    a_arm.push_box([0.0, -0.04, -0.08], [0.50, 0.04, 0.05], orange);
-    let front_a_arm_tris = a_arm.tri_count();
+    a_arm.push_box([0.0, 0.04, 0.08], [0.50, 0.04, 0.05], a_arm_col);
+    a_arm.push_box([0.0, -0.04, -0.08], [0.50, 0.04, 0.05], a_arm_col);
 
     // 4. Rear Trailing Arm (boxed arm + gusset).
     let mut trailing = MeshBuilder::default();
-    trailing.push_box([0.0, 0.0, 0.0], [0.09, 0.08, 0.52], alloy);
-    trailing.push_box([0.0, 0.06, -0.22], [0.06, 0.05, 0.24], orange);
-    let rear_trailing_arm_tris = trailing.tri_count();
+    trailing.push_box([0.0, 0.0, 0.0], [0.09, 0.08, 0.52], trailing_col);
+    trailing.push_box([0.0, 0.06, -0.22], [0.06, 0.05, 0.24], a_arm_col);
 
-    // 5. Coilover Shock (damper body + helical-style spring collars).
+    // 5. Coilover Shock (damper body + spring sleeve).
     let mut coilover = MeshBuilder::default();
-    coilover.push_cylinder_y([0.0, 0.0, 0.0], 0.04, 0.28, 6, alloy);
-    coilover.push_cylinder_y([0.0, 0.05, 0.0], 0.075, 0.16, 6, yellow);
-    let coilover_tris = coilover.tri_count();
+    coilover.push_cylinder_y([0.0, 0.0, 0.0], 0.04, 0.28, 6, trailing_col);
+    coilover.push_cylinder_y([0.0, 0.05, 0.0], 0.075, 0.16, 6, coilover_col);
 
     // 6. Off-Road Tire & Alloy Hub (12-sided cylinder).
     let mut wheel = MeshBuilder::default();
-    wheel.push_cylinder_x(0.40, 0.16, 12, dark);
-    wheel.push_cylinder_x(0.22, 0.175, 8, alloy);
-    let wheel_tire_tris = wheel.tri_count();
+    wheel.push_cylinder_x(0.40, 0.16, 12, wheel_col);
+    wheel.push_cylinder_x(0.22, 0.175, 8, trailing_col);
 
-    let builders = [
-        (HERO_SXS_PARTS[0].name, chassis),
-        (HERO_SXS_PARTS[1].name, rollcage),
-        (HERO_SXS_PARTS[2].name, a_arm),
-        (HERO_SXS_PARTS[3].name, trailing),
-        (HERO_SXS_PARTS[4].name, coilover),
-        (HERO_SXS_PARTS[5].name, wheel),
-    ];
+    let builders = [chassis, rollcage, a_arm, trailing, coilover, wheel];
+    let mut aggregate_hero_tris: u32 = 0;
+    let mut glbs = Vec::with_capacity(HERO_SXS_PARTS.len());
 
-    let glbs = builders
-        .into_iter()
-        .map(|(name, builder)| GlbMeshInput {
-            name: name.to_owned(),
-            class: MeshClass::Hero,
-            glb_bytes: builder.to_glb(name, None),
+    for (part, builder) in HERO_SXS_PARTS.iter().zip(builders) {
+        aggregate_hero_tris = aggregate_hero_tris
+            .saturating_add(builder.tri_count().saturating_mul(part.instance_count));
+        glbs.push(GlbMeshInput {
+            name: part.name.to_owned(),
+            class: part.mesh_class,
+            glb_bytes: builder.to_glb(part.name, None),
             clut_bits: 8,
-        })
-        .collect();
+        });
+    }
 
-    let aggregate_hero_tris = chassis_tris
-        .saturating_add(rollcage_tris)
-        .saturating_add(front_a_arm_tris.saturating_mul(2))
-        .saturating_add(rear_trailing_arm_tris.saturating_mul(2))
-        .saturating_add(coilover_tris.saturating_mul(4))
-        .saturating_add(wheel_tire_tris.saturating_mul(4));
-
-    let report = HeroSxsTriReport {
-        chassis_tris,
-        rollcage_tris,
-        front_a_arm_tris,
-        rear_trailing_arm_tris,
-        coilover_tris,
-        wheel_tire_tris,
-        aggregate_hero_tris,
-    };
-
-    (glbs, report)
+    (glbs, aggregate_hero_tris)
 }
 
 /// Build a single procedural low-poly modular kit GLB (`Climb`, `Jump`, or `Race`, `<= 400` tris).
@@ -641,7 +531,6 @@ pub fn build_modular_kit_glb(piece: &ModularKitPiece, palette: &[[u8; 4]; 256]) 
     let mut mesh = MeshBuilder::default();
     match piece.category {
         KitCategory::Climb => {
-            // Stepped rock ledge / berm / timber log deck.
             mesh.push_box([0.0, hy * 0.5, 0.0], [hx, hy * 0.5, hz], color);
             mesh.push_box(
                 [0.0, hy * 1.15, hz * 0.25],
@@ -655,7 +544,6 @@ pub fn build_modular_kit_glb(piece: &ModularKitPiece, palette: &[[u8; 4]; 256]) 
             );
         }
         KitCategory::Jump => {
-            // Wedge kicker + launch deck + side lip markers.
             mesh.push_wedge([0.0, hy, 0.0], [hx, hy, hz], color);
             mesh.push_box(
                 [-hx * 0.92, hy * 1.15, hz * 0.4],
@@ -669,14 +557,11 @@ pub fn build_modular_kit_glb(piece: &ModularKitPiece, palette: &[[u8; 4]; 256]) 
             );
         }
         KitCategory::Race => {
-            // Overhead gantry / checkpoint pylon / apex barrier.
             if hx > 2.0 && hy > 2.0 {
-                // Overhead start/finish gantry: left + right legs + top banner.
                 mesh.push_box([-hx * 0.9, hy, 0.0], [0.45, hy, hz], color);
                 mesh.push_box([hx * 0.9, hy, 0.0], [0.45, hy, hz], color);
                 mesh.push_box([0.0, hy * 1.9, 0.0], [hx, 0.55, hz], accent);
             } else {
-                // Checkpoint pylon or apex barrier.
                 mesh.push_box([0.0, hy, 0.0], [hx, hy, hz], color);
                 mesh.push_box([0.0, hy * 1.85, 0.0], [hx * 1.08, 0.22, hz * 1.08], accent);
             }
@@ -775,7 +660,7 @@ fn build_placeholder_glb(palette: &[[u8; 4]; 256]) -> GlbMeshInput {
 /// Bake the complete 4-biome SxS sandbox into `core.lpak` + 4 `chunk_<blake3>.lpak` archives.
 pub fn bake_four_biome_sandbox(budgets: &BakeBudgets) -> Result<SandboxBakeBundle, BakeError> {
     let base_pal = base_sandbox_palette();
-    let (mut core_meshes, hero_report) = build_hero_sxs_glb_inputs();
+    let (mut core_meshes, aggregate_hero_tris) = build_hero_sxs_glb_inputs();
     core_meshes.push(build_placeholder_glb(&base_pal));
 
     let mut scripts = BTreeMap::new();
@@ -788,7 +673,10 @@ pub fn bake_four_biome_sandbox(budgets: &BakeBudgets) -> Result<SandboxBakeBundl
     for biome in BiomeId::ALL {
         let pal = biome_palette(biome);
         let rgba8 = build_biome_rgba8_texture(biome, &pal);
-        let png_bytes = encode_png_rgba8(BIOME_TEXTURE_DIM, BIOME_TEXTURE_DIM, &rgba8);
+        let png_bytes =
+            encode_rgba8_png(BIOME_TEXTURE_DIM, BIOME_TEXTURE_DIM, &rgba8).map_err(|e| {
+                BakeError::InvalidGltf(format!("{}: PNG encode failed: {e}", biome.slug()))
+            })?;
 
         let mut meshes = Vec::with_capacity(4);
         meshes.push(build_biome_terrain_glb(biome, &pal, &png_bytes));
@@ -835,18 +723,73 @@ pub fn bake_four_biome_sandbox(budgets: &BakeBudgets) -> Result<SandboxBakeBundl
 
     let bake = bake_project(&input, budgets)?;
 
-    let mut biome_chunk_ids = [(BiomeId::RedRockCanyon, ChunkId([0u8; 32])); BIOME_COUNT];
-    for biome in BiomeId::ALL {
+    let chunk_id = |biome: BiomeId| -> ChunkId {
         let baked = bake
             .chunks
             .get(biome.slug())
             .expect("every canonical biome slug was submitted to bake_project");
-        biome_chunk_ids[biome.index()] = (biome, ChunkId(baked.content_hash));
-    }
+        ChunkId(baked.content_hash)
+    };
+
+    let biome_chunks = BiomeChunkMap {
+        red_rock_canyon: chunk_id(BiomeId::RedRockCanyon),
+        desert_dunes: chunk_id(BiomeId::DesertDunes),
+        alpine_mud_forest: chunk_id(BiomeId::AlpineMudForest),
+        glacier_ridge: chunk_id(BiomeId::GlacierRidge),
+    };
 
     Ok(SandboxBakeBundle {
         bake,
-        biome_chunk_ids,
-        hero_report,
+        biome_chunks,
+        aggregate_hero_tris,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_outward_ccw(mesh: &MeshBuilder, label: &str) {
+        let (tris, rem) = mesh.indices.as_chunks::<3>();
+        assert!(rem.is_empty(), "{label}: indices must be a multiple of 3");
+        for (idx, tri) in tris.iter().enumerate() {
+            let p0 = mesh.positions[tri[0] as usize];
+            let p1 = mesh.positions[tri[1] as usize];
+            let p2 = mesh.positions[tri[2] as usize];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cross = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let n = mesh.normals[tri[0] as usize];
+            let dot = cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2];
+            assert!(
+                dot > 0.0,
+                "{label} triangle {idx} has inward/degenerate winding (dot={dot})"
+            );
+        }
+    }
+
+    #[test]
+    fn procedural_mesh_primitives_have_outward_ccw_winding() {
+        let color = [200, 120, 80, 255];
+
+        let mut b = MeshBuilder::default();
+        b.push_box([0.0, 0.0, 0.0], [1.0, 0.5, 1.5], color);
+        assert_outward_ccw(&b, "box");
+
+        let mut w = MeshBuilder::default();
+        w.push_wedge([0.0, 0.5, 0.0], [1.2, 0.5, 2.0], color);
+        assert_outward_ccw(&w, "wedge");
+
+        let mut cx = MeshBuilder::default();
+        cx.push_cylinder_x(0.4, 0.16, 12, color);
+        assert_outward_ccw(&cx, "cylinder_x");
+
+        let mut cy = MeshBuilder::default();
+        cy.push_cylinder_y([0.0, 0.0, 0.0], 0.08, 0.25, 6, color);
+        assert_outward_ccw(&cy, "cylinder_y");
+    }
 }

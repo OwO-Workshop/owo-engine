@@ -47,8 +47,6 @@ struct MockBiomeFetcher {
     in_flight: BTreeMap<u64, (ChunkId, u8)>,
     delay_polls: u8,
     fault: FaultMode,
-    started_count: u64,
-    cancelled_count: u64,
     faulted_count: u64,
 }
 
@@ -64,8 +62,6 @@ impl MockBiomeFetcher {
             in_flight: BTreeMap::new(),
             delay_polls,
             fault: FaultMode::None,
-            started_count: 0,
-            cancelled_count: 0,
             faulted_count: 0,
         }
     }
@@ -79,7 +75,6 @@ impl ChunkFetcher for MockBiomeFetcher {
     ) -> owo_engine_asset::ChunkRequestHandle {
         let h = self.next_handle;
         self.next_handle = self.next_handle.saturating_add(1);
-        self.started_count = self.started_count.saturating_add(1);
         self.in_flight.insert(h, (chunk_id, self.delay_polls));
         owo_engine_asset::ChunkRequestHandle(h)
     }
@@ -120,16 +115,13 @@ impl ChunkFetcher for MockBiomeFetcher {
     }
 
     fn cancel_fetch(&mut self, handle: owo_engine_asset::ChunkRequestHandle) {
-        if self.in_flight.remove(&handle.0).is_some() {
-            self.cancelled_count = self.cancelled_count.saturating_add(1);
-        }
+        self.in_flight.remove(&handle.0);
     }
 }
 
 #[derive(Default)]
 struct MockGpuSink {
     committed: BTreeMap<ChunkId, usize>,
-    evictions: u64,
     upload_calls: u64,
     fail_next_upload: Option<GpuUploadError>,
 }
@@ -152,7 +144,6 @@ impl GpuUploadSink for MockGpuSink {
 
     fn evict_chunk(&mut self, chunk_id: ChunkId) {
         self.committed.remove(&chunk_id);
-        self.evictions = self.evictions.saturating_add(1);
     }
 }
 
@@ -177,11 +168,11 @@ fn tier2_bake_all_four_biomes_and_kits_pass_rndr01_gates_and_rebake_identically(
     );
 
     // 2. Hero SxS triangle gate (<= 3,000 tris across all instances).
-    assert!(bundle_a.hero_report.aggregate_hero_tris > 0);
+    assert!(bundle_a.aggregate_hero_tris > 0);
     assert!(
-        bundle_a.hero_report.aggregate_hero_tris <= budgets.max_hero_tris,
+        bundle_a.aggregate_hero_tris <= budgets.max_hero_tris,
         "Hero SxS aggregate tris ({}) exceeded max_hero_tris ({})",
-        bundle_a.hero_report.aggregate_hero_tris,
+        bundle_a.aggregate_hero_tris,
         budgets.max_hero_tris
     );
 
@@ -303,7 +294,15 @@ fn tier3_seamless_four_biome_streaming_within_lru_budget_and_zero_sim_hash_delta
     let cfg = parse_and_validate_game_toml(GAME_TOML_SOURCE).expect("valid game.toml");
     let bundle = bake_four_biome_sandbox(&cfg.to_bake_budgets()).expect("bake 4-biome sandbox");
 
-    let mut streamer = BiomeStreamer::boot(&bundle.bake.core_bytes, bundle.biome_chunk_ids, &cfg)
+    // Verify fail-closed rejection when lru_cache_mb lies outside RNDR-05's 64..=256 MiB window.
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.memory.lru_cache_mb = 32;
+    assert!(
+        BiomeStreamer::boot(&bundle.bake.core_bytes, bundle.biome_chunks, &bad_cfg).is_err(),
+        "out-of-range LRU budget must fail closed instead of clamping"
+    );
+
+    let mut streamer = BiomeStreamer::boot(&bundle.bake.core_bytes, bundle.biome_chunks, &cfg)
         .expect("boot BiomeStreamer");
     assert_eq!(streamer.sim_hash(), bundle.bake.core_sim_hash);
     assert!(
@@ -426,7 +425,7 @@ fn tier4_fuzz_rapid_cross_biome_teleports_and_chunk_fetch_faults() {
     let cfg = parse_and_validate_game_toml(GAME_TOML_SOURCE).expect("valid game.toml");
     let bundle = bake_four_biome_sandbox(&cfg.to_bake_budgets()).expect("bake 4-biome sandbox");
 
-    let mut streamer = BiomeStreamer::boot(&bundle.bake.core_bytes, bundle.biome_chunk_ids, &cfg)
+    let mut streamer = BiomeStreamer::boot(&bundle.bake.core_bytes, bundle.biome_chunks, &cfg)
         .expect("boot BiomeStreamer");
 
     let base_pal = PaletteLut::from_lpak_palette(

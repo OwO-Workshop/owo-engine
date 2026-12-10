@@ -180,4 +180,8 @@ fn tier1_four_biome_sim_colliders_and_triggers_in_bounds() {
 
     let bvh = build_four_biome_bvh();
     assert_eq!(bvh.triangles().len(), colliders.len());
+
+    // Overflow-safety regression check on extreme i32 bounds.
+    let _ = sxs_sandbox::biome_terrain_height(i32::MIN, i32::MIN);
+    let _ = sxs_sandbox::biome_terrain_height(i32::MAX, i32::MAX);
 }

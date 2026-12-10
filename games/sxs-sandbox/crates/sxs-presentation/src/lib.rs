@@ -14,8 +14,8 @@ pub mod streaming;
 pub use audio::{SOUND_BUMP_STOP, SOUND_ENGINE, SOUND_SKID, SxsAudioBridge, SxsAudioInitError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use biome_baker::{
-    BIOME_TEXTURE_DIM, HeroSxsTriReport, SandboxBakeBundle, bake_four_biome_sandbox,
-    build_hero_sxs_glb_inputs, build_modular_kit_glb,
+    BIOME_TEXTURE_DIM, SandboxBakeBundle, bake_four_biome_sandbox, build_hero_sxs_glb_inputs,
+    build_modular_kit_glb,
 };
 pub use render::{
     SXS_DRAW_INSTANCE_COUNT, SxsMeshSet, build_sxs_draw_instances, upload_sxs_meshes,
