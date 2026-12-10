@@ -17,9 +17,10 @@ use owo_ctl::{
     AbilitiesGetResult, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult,
     ConfigGetParams, ConfigGetResult, CtlClient, CtlError, CtlServerSession, CtlUnixListener,
     Envelope, ErrorCode, ErrorObject, EventEmitParams, FleetHealthEntry, FleetHealthStatus,
-    HealthGetResult, HealthReportParams, HelloParams, HelloSnapshot, PING_INTERVAL_MS,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
-    ProductAbilitiesRecord, ReconnectMachine, RegisterParams, ServerConfig, ServiceHealthStatus,
+    HealthGetResult, HealthReportParams, HelloParams, HelloSnapshot, MIN_PROTOCOL_VERSION,
+    MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, PollInterest, ProductAbilitiesRecord,
+    ProtocolCompat, ReconnectMachine, RegisterParams, ServerConfig, ServiceHealthStatus,
     SubsystemHealth, ThemePreset, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
     UpdatePrepareResult, VerifiedPeer, event_topic_matches_service, is_valid_command_name,
     wait_ready,
@@ -262,22 +263,35 @@ impl DaemonServer {
     }
 }
 
-fn engine_server_config() -> ServerConfig {
+/// Canonical capability list advertised consistently across `hello`, `abilities.get`, and `register`.
+pub const ENGINE_CAPABILITIES: &[&str] = &[
+    "abilities",
+    "commands",
+    "health",
+    "config",
+    "events",
+    "updates",
+];
+
+fn engine_capabilities() -> Vec<String> {
+    ENGINE_CAPABILITIES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Builds the canonical `owo-ctl` SemVer 2.0.0 [`ServerConfig`] for `libexec/owo-engined`.
+#[must_use]
+pub fn engine_server_config() -> ServerConfig {
     ServerConfig {
         daemon_version: DAEMON_VERSION.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        allow_legacy_v1: false,
         max_frame_bytes: MAX_RPC_FRAME_BYTES as u32,
         ping_interval_ms: PING_INTERVAL_MS,
         idle_timeout_ms: owo_ctl::LIVENESS_TIMEOUT_MS,
-        capabilities: vec![
-            "abilities".into(),
-            "commands".into(),
-            "health".into(),
-            "config".into(),
-            "events".into(),
-            "updates".into(),
-        ],
+        capabilities: engine_capabilities(),
     }
 }
 
@@ -307,6 +321,8 @@ fn handle_unix_connection(
     };
 
     session.accept_hello(&server_cfg, session_id, snapshot)?;
+    let _negotiated_protocol_version = session.negotiated_protocol_version().map(str::to_owned);
+    let _protocol_compat = session.protocol_compat();
     let negotiated_max_bytes = session.max_frame_bytes().min(MAX_RPC_FRAME_BYTES);
 
     let mut raw_stream = session.into_inner();
@@ -390,13 +406,11 @@ pub fn dispatch_request(
                     version: DAEMON_VERSION.into(),
                     online: true,
                     pid: Some(std::process::id()),
-                    capabilities: vec![
-                        "abilities".into(),
-                        "commands".into(),
-                        "health".into(),
-                        "events".into(),
-                        "updates".into(),
-                    ],
+                    protocol_version: Some(PROTOCOL_VERSION_STR.into()),
+                    negotiated_protocol_version: Some(PROTOCOL_VERSION_STR.into()),
+                    transport: None,
+                    protocol_compat: Some(ProtocolCompat::Current),
+                    capabilities: engine_capabilities(),
                     abilities: engine_ability_manifest(),
                 }],
             };
@@ -407,10 +421,17 @@ pub fn dispatch_request(
             let result = HealthGetResult {
                 daemon_status: ServiceHealthStatus::Healthy,
                 daemon_uptime_secs: uptime,
+                daemon_version: Some(DAEMON_VERSION.into()),
+                daemon_protocol_version: Some(PROTOCOL_VERSION),
+                daemon_min_protocol_version: Some(MIN_PROTOCOL_VERSION),
                 services: vec![FleetHealthEntry {
                     service_id: ENGINE_SERVICE_ID.into(),
                     status: FleetHealthStatus::Healthy,
                     version: DAEMON_VERSION.into(),
+                    protocol_version: Some(PROTOCOL_VERSION_STR.into()),
+                    negotiated_protocol_version: Some(PROTOCOL_VERSION_STR.into()),
+                    transport: None,
+                    protocol_compat: Some(ProtocolCompat::Current),
                     uptime_secs: uptime,
                     heartbeat_age_ms: Some(0),
                     ui_hang_count: Some(0),
@@ -646,7 +667,14 @@ fn handle_command_invoke(
             out.insert("service_id".into(), Value::String(ENGINE_SERVICE_ID.into()));
             out.insert("version".into(), Value::String(DAEMON_VERSION.into()));
             out.insert("protocol".into(), Value::String(PROTOCOL_NAME.into()));
-            out.insert("protocol_version".into(), Value::from(PROTOCOL_VERSION));
+            out.insert(
+                "protocol_version".into(),
+                Value::String(PROTOCOL_VERSION_STR.into()),
+            );
+            out.insert(
+                "min_protocol_version".into(),
+                Value::String(MIN_PROTOCOL_VERSION_STR.into()),
+            );
             out.insert("local_only".into(), Value::Bool(cfg.local_only));
             out
         }
@@ -792,7 +820,8 @@ fn connect_and_register_owod(
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: MAX_RPC_FRAME_BYTES as u32,
         role: PeerRole::Product,
         client: ClientIdentity {
@@ -801,22 +830,16 @@ fn connect_and_register_owod(
             pid,
             instance_id: format!("owo-engined-{pid}"),
         },
-        capabilities: vec![
-            "abilities".into(),
-            "commands".into(),
-            "health".into(),
-            "events".into(),
-            "updates".into(),
-        ],
+        capabilities: engine_capabilities(),
     };
-    client.handshake(&hello)?;
+    let _hello_res = client.handshake(&hello)?;
 
     let register = RegisterParams {
         service_id: ENGINE_SERVICE_ID.to_owned(),
         version: DAEMON_VERSION.to_owned(),
         pid,
         direct_socket_path: Some(state.control_socket_path.display().to_string()),
-        capabilities: vec!["commands".into(), "health".into(), "events".into()],
+        capabilities: engine_capabilities(),
         abilities: engine_ability_manifest(),
     };
     let reg_map = to_object_map(&register).map_err(|err| {
@@ -935,5 +958,132 @@ fn sleep_interruptible(total: Duration, shutdown: &AtomicBool) {
         let chunk = remaining.min(step);
         thread::sleep(chunk);
         elapsed = elapsed.saturating_add(chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_ctl::{ProtocolVersion, negotiate_hello};
+
+    fn test_state() -> DaemonState {
+        let base = std::env::temp_dir().join(format!(
+            "owo-engine-ctrl-unit-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let dirs = DataPlaneDirs::ensure(&base).expect("create test dirs");
+        let cfg = EngineConfig::default();
+        DaemonState {
+            config: Mutex::new(cfg),
+            dirs,
+            control_socket_path: base.join("control.sock"),
+            started_at: Instant::now(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            job_pool: Arc::new(JobPool::new(JobPoolConfig::default()).expect("init job pool")),
+            editor_bus: Mutex::new(EditorBus::new(SceneIr::default())),
+            approvals: ApprovalStore::new(),
+            play_sessions: PlaySessionStore::new(),
+            config_generation: AtomicU64::new(1),
+            next_session_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn sample_hello(ver: ProtocolVersion, min_ver: ProtocolVersion) -> HelloParams {
+        HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: ver,
+            min_protocol_version: min_ver,
+            spec_version: None,
+            max_frame_bytes: MAX_RPC_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                service_id: None,
+                version: DAEMON_VERSION.to_owned(),
+                pid: std::process::id(),
+                instance_id: "unit-test".into(),
+            },
+            capabilities: vec!["commands".into()],
+        }
+    }
+
+    #[test]
+    fn engine_server_config_advertises_semver_2_and_fail_closed_legacy() {
+        let cfg = engine_server_config();
+        assert_eq!(cfg.protocol_version, ProtocolVersion::new(2, 0, 0));
+        assert_eq!(cfg.min_protocol_version, ProtocolVersion::new(2, 0, 0));
+        assert!(!cfg.allow_legacy_v1);
+        assert_eq!(cfg.capabilities, engine_capabilities());
+    }
+
+    #[test]
+    fn engine_version_and_abilities_advertise_semver_2_and_matching_capabilities() {
+        let state = test_state();
+        let mut params = Map::new();
+        params.insert("command".into(), Value::String("engine.version".into()));
+        params.insert("arguments".into(), Value::Object(Map::new()));
+        let inv = dispatch_request("command.invoke", params, &state).expect("engine.version");
+        let output = inv
+            .get("output")
+            .and_then(Value::as_object)
+            .expect("output object");
+        assert_eq!(
+            output.get("protocol").and_then(Value::as_str),
+            Some("owo-ctl")
+        );
+        assert_eq!(
+            output.get("protocol_version").and_then(Value::as_str),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            output.get("min_protocol_version").and_then(Value::as_str),
+            Some("2.0.0")
+        );
+
+        let abilities_raw =
+            dispatch_request("abilities.get", Map::new(), &state).expect("abilities.get");
+        let abilities: AbilitiesGetResult =
+            serde_json::from_value(Value::Object(abilities_raw)).expect("parse abilities");
+        assert_eq!(abilities.products[0].capabilities, engine_capabilities());
+        assert_eq!(
+            abilities.products[0].protocol_version.as_deref(),
+            Some("2.0.0")
+        );
+    }
+
+    #[test]
+    fn negotiate_hello_accepts_minor_and_rejects_incompatible_versions() {
+        let cfg = engine_server_config();
+        let snap = HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        };
+
+        // Compatible minor ahead (2.1.0, min 2.0.0) -> 2.0.0
+        let minor = sample_hello(ProtocolVersion::new(2, 1, 0), ProtocolVersion::new(2, 0, 0));
+        let ok = negotiate_hello(&cfg, &minor, "ses_0000000000000001".into(), snap.clone())
+            .expect("2.1.0 with min 2.0.0 should negotiate 2.0.0");
+        assert_eq!(
+            ok.negotiated_protocol_version,
+            ProtocolVersion::new(2, 0, 0)
+        );
+        assert_eq!(ok.protocol_compat, Some(ProtocolCompat::MinorAhead));
+
+        // Major mismatch (1.0.0, 3.0.0) and out-of-range min (2.1.0) -> UnsupportedVersion
+        for (ver, min_ver) in [
+            (ProtocolVersion::new(1, 0, 0), ProtocolVersion::new(1, 0, 0)),
+            (ProtocolVersion::new(3, 0, 0), ProtocolVersion::new(3, 0, 0)),
+            (ProtocolVersion::new(2, 1, 0), ProtocolVersion::new(2, 1, 0)),
+        ] {
+            let err = negotiate_hello(
+                &cfg,
+                &sample_hello(ver, min_ver),
+                "ses_0000000000000002".into(),
+                snap.clone(),
+            )
+            .expect_err("incompatible version must fail closed");
+            assert_eq!(err.error_code(), ErrorCode::UnsupportedVersion);
+        }
     }
 }

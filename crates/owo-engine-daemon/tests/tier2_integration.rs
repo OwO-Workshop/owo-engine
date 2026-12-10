@@ -20,18 +20,19 @@ use common::TempTestDir;
 use owo_ctl::{
     AbilitiesGetResult, ClientIdentity, ConfigGetResult, CtlClient, CtlError, CtlServerSession,
     CtlUnixListener, Envelope, ErrorCode, HealthGetResult, HelloParams, HelloSnapshot,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ServerConfig, ServiceHealthStatus,
-    ThemePreset,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole,
+    ProtocolCompat, ProtocolVersion, ServerConfig, ServiceHealthStatus, ThemePreset,
 };
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
 use serde_json::{Map, Value, json};
 
-fn client_hello() -> HelloParams {
+fn client_hello_with(ver: ProtocolVersion, min_ver: ProtocolVersion) -> HelloParams {
     HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        protocol_version: ver,
+        min_protocol_version: min_ver,
+        spec_version: None,
         max_frame_bytes: 262_144,
         role: PeerRole::Client,
         client: ClientIdentity {
@@ -42,6 +43,10 @@ fn client_hello() -> HelloParams {
         },
         capabilities: vec!["commands".into()],
     }
+}
+
+fn client_hello() -> HelloParams {
+    client_hello_with(PROTOCOL_VERSION, MIN_PROTOCOL_VERSION)
 }
 
 #[test]
@@ -90,7 +95,8 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     let mut client =
         CtlClient::connect(&sock_path, Duration::from_secs(2)).expect("connect to control.sock");
     let hello_res = client.handshake(&client_hello()).expect("hello handshake");
-    assert_eq!(hello_res.negotiated_version, 1);
+    assert_eq!(hello_res.negotiated_protocol_version, PROTOCOL_VERSION);
+    assert_eq!(hello_res.protocol_compat, Some(ProtocolCompat::Current));
     assert_eq!(hello_res.max_frame_bytes, 262_144);
 
     // abilities.get conforms to AbilitiesGetResult schema
@@ -128,6 +134,22 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     assert_eq!(
         inv.get("service_id").and_then(Value::as_str),
         Some("engine")
+    );
+    let ver_out = inv
+        .get("output")
+        .and_then(Value::as_object)
+        .expect("engine.version output object");
+    assert_eq!(
+        ver_out.get("protocol").and_then(Value::as_str),
+        Some("owo-ctl")
+    );
+    assert_eq!(
+        ver_out.get("protocol_version").and_then(Value::as_str),
+        Some("2.0.0")
+    );
+    assert_eq!(
+        ver_out.get("min_protocol_version").and_then(Value::as_str),
+        Some("2.0.0")
     );
 
     // Pillar 5: privileged command without approval_token fails closed
@@ -370,7 +392,12 @@ fn cli_binary_validate_config_and_argument_guards() {
         .output()
         .expect("run --version");
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("owo-engined "));
+    let ver_stdout = String::from_utf8_lossy(&ver.stdout);
+    assert!(
+        ver_stdout.starts_with("owo-engined ")
+            && ver_stdout.trim_end().ends_with("(owo-ctl 2.0.0)"),
+        "unexpected --version output: {ver_stdout:?}"
+    );
 
     let bad_flag = Command::new(bin)
         .arg("--bogus-flag")
@@ -403,4 +430,159 @@ fn cli_binary_validate_config_and_argument_guards() {
         .output()
         .expect("run --validate-config bad");
     assert!(!fail.status.success());
+}
+
+#[test]
+fn semver_negotiation_minor_compatible_and_incompatible_fail_closed_on_control_sock() {
+    let tmp = TempTestDir::new("t2-semver");
+    let runtime_dir = tmp.path().join("rt");
+    let sock_path = runtime_dir.join("control.sock");
+
+    let server = Arc::new(
+        DaemonServer::bind(DaemonOptions {
+            config: EngineConfig::default(),
+            runtime_dir,
+            control_socket_path: sock_path.clone(),
+            owod_socket_path: None,
+            peer_policy: PeerAuthPolicy::default(),
+        })
+        .expect("bind standalone DaemonServer"),
+    );
+    let shutdown = server.shutdown_handle();
+    let srv_thread = {
+        let srv = Arc::clone(&server);
+        thread::spawn(move || srv.run().expect("server run"))
+    };
+
+    // Minor-version negotiation: client 2.1.0 + min 2.0.0 -> negotiated 2.0.0 (MinorAhead)
+    let mut minor_client =
+        CtlClient::connect(&sock_path, Duration::from_secs(2)).expect("connect minor client");
+    let minor_res = minor_client
+        .handshake(&client_hello_with(
+            ProtocolVersion::new(2, 1, 0),
+            ProtocolVersion::new(2, 0, 0),
+        ))
+        .expect("minor handshake should succeed");
+    assert_eq!(
+        minor_res.negotiated_protocol_version,
+        ProtocolVersion::new(2, 0, 0)
+    );
+    assert_eq!(minor_res.protocol_compat, Some(ProtocolCompat::MinorAhead));
+    drop(minor_client);
+
+    // Fail-closed UnsupportedVersion on major mismatch (1.0.0, 3.0.0) and min > server (2.1.0)
+    for (ver, min_ver) in [
+        (ProtocolVersion::new(1, 0, 0), ProtocolVersion::new(1, 0, 0)),
+        (ProtocolVersion::new(3, 0, 0), ProtocolVersion::new(3, 0, 0)),
+        (ProtocolVersion::new(2, 1, 0), ProtocolVersion::new(2, 1, 0)),
+    ] {
+        let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))
+            .expect("connect mismatch client");
+        let err = client
+            .handshake(&client_hello_with(ver, min_ver))
+            .expect_err("incompatible SemVer must fail closed");
+        assert!(
+            matches!(err, CtlError::Remote(ref obj) if obj.code == ErrorCode::UnsupportedVersion),
+            "expected UnsupportedVersion for ({ver}, {min_ver}), got {err:?}"
+        );
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    srv_thread.join().expect("join server thread");
+}
+
+#[test]
+fn owod_bridge_and_cli_client_fail_closed_on_unsupported_version() {
+    let tmp = TempTestDir::new("t2-semver-owod");
+    let owod_dir = tmp.path().join("hub");
+    let owod_sock = owod_dir.join("owod.sock");
+    let engine_dir = tmp.path().join("eng");
+    let control_sock = engine_dir.join("control.sock");
+
+    let incompatible_cfg = ServerConfig {
+        protocol_version: ProtocolVersion::new(3, 0, 0),
+        min_protocol_version: ProtocolVersion::new(3, 0, 0),
+        ..ServerConfig::default()
+    };
+
+    // 1. Mock 3.0.0 server rejects owo-engined cli (`call_socket_method`) with UnsupportedVersion
+    let cli_sock = tmp.path().join("cli-300/control.sock");
+    let cli_listener = CtlUnixListener::bind(&cli_sock).expect("bind mock 3.0.0 server");
+    let cli_cfg = incompatible_cfg.clone();
+    let cli_srv = thread::spawn(move || {
+        let (stream, peer) = cli_listener.accept_verified().expect("accept cli");
+        let mut session = CtlServerSession::new(stream, peer);
+        let err = session
+            .accept_hello(
+                &cli_cfg,
+                "ses_cli_300".into(),
+                HelloSnapshot {
+                    theme_preset: ThemePreset::OwoBrass,
+                    config_rev: 1,
+                },
+            )
+            .expect_err("3.0.0 server must reject 2.0.0 client");
+        assert_eq!(err.error_code(), ErrorCode::UnsupportedVersion);
+    });
+
+    let bin = env!("CARGO_BIN_EXE_owo-engined");
+    let cli_out = Command::new(bin)
+        .args([
+            "cli",
+            "engine",
+            "version",
+            "--socket",
+            cli_sock.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run cli version against 3.0.0 server");
+    assert!(!cli_out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(
+        combined.contains("UNSUPPORTED_VERSION"),
+        "expected UNSUPPORTED_VERSION in CLI output, got: {combined}"
+    );
+    cli_srv.join().expect("join mock 3.0.0 server");
+
+    // 2. Mock 3.0.0 owod rejects owo-engined bridge handshake; engine does not register
+    let mock_owod = CtlUnixListener::bind(&owod_sock).expect("bind mock 3.0.0 owod");
+    let owod_thread = thread::spawn(move || {
+        let (stream, peer) = mock_owod.accept_verified().expect("accept engine");
+        let mut session = CtlServerSession::new(stream, peer);
+        let err = session
+            .accept_hello(
+                &incompatible_cfg,
+                "ses_owod_300".into(),
+                HelloSnapshot {
+                    theme_preset: ThemePreset::OwoBrass,
+                    config_rev: 1,
+                },
+            )
+            .expect_err("3.0.0 owod must reject 2.0.0 engine");
+        assert_eq!(err.error_code(), ErrorCode::UnsupportedVersion);
+    });
+
+    let server = Arc::new(
+        DaemonServer::bind(DaemonOptions {
+            config: EngineConfig::default(),
+            runtime_dir: engine_dir,
+            control_socket_path: control_sock,
+            owod_socket_path: Some(owod_sock),
+            peer_policy: PeerAuthPolicy::default(),
+        })
+        .expect("bind DaemonServer"),
+    );
+    let shutdown = server.shutdown_handle();
+    let srv_thread = {
+        let srv = Arc::clone(&server);
+        thread::spawn(move || srv.run().expect("server run"))
+    };
+
+    owod_thread.join().expect("mock 3.0.0 owod completed");
+    shutdown.store(true, Ordering::SeqCst);
+    srv_thread.join().expect("join server thread");
 }

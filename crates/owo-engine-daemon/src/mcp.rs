@@ -11,8 +11,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use owo_ctl::{
-    ClientIdentity, CtlClient, CtlError, ErrorCode, ErrorObject, HelloParams, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerRole, RiskTier,
+    ClientIdentity, CtlClient, CtlError, ErrorCode, ErrorObject, HelloParams, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerRole, RiskTier,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -204,7 +204,8 @@ pub(crate) fn call_socket_method(
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: MAX_RPC_FRAME_BYTES as u32,
         role: PeerRole::Client,
         client: ClientIdentity {
@@ -215,11 +216,13 @@ pub(crate) fn call_socket_method(
         },
         capabilities: vec!["commands".into()],
     };
-    client.handshake(&hello).map_err(|err| {
-        ErrorObject::new(
+    client.handshake(&hello).map_err(|err| match err {
+        CtlError::Remote(obj) => obj,
+        CtlError::UnsupportedVersion(data) => CtlError::UnsupportedVersion(data).to_error_object(),
+        other => ErrorObject::new(
             ErrorCode::Unavailable,
-            format!("control.sock handshake failed: {err}"),
-        )
+            format!("control.sock handshake failed: {other}"),
+        ),
     })?;
 
     client.call(method, params).map_err(|err| match err {
