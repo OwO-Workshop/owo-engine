@@ -153,3 +153,21 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+// shortcut: deterministic 64-hex 4-lane FNV-1a digest without adding a blake3 crate dependency;
+// replace with blake3 once owo-config-core or owo-engine-sim exposes its blake3 hasher.
+#[cfg(unix)]
+pub(crate) fn bytes_digest_hex(bytes: &[u8]) -> String {
+    let mut h: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0x1000_0000_01b3_0001,
+        0x9e37_79b9_7f4a_7c15,
+        0xbf58_476d_1ce4_e5b9,
+    ];
+    for (idx, &b) in bytes.iter().enumerate() {
+        let lane = idx & 3;
+        h[lane] ^= u64::from(b);
+        h[lane] = h[lane].wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:016x}{:016x}{:016x}{:016x}", h[0], h[1], h[2], h[3])
+}

@@ -2,7 +2,7 @@
 //! `bin/owo engine <group> <verb>` CLI metadata for OwO Engine (`service_id = "engine"`).
 
 use owo_ctl::{AbilityManifest, CommandSpec, EventSpec, RiskTier, SurfaceSpec};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 /// Canonical OwO Engine service identifier (`share/owo/components/engine.json`).
 pub const ENGINE_SERVICE_ID: &str = "engine";
@@ -12,7 +12,6 @@ pub const ENGINE_SERVICE_ID: &str = "engine";
 pub enum ArgType {
     String { min_len: usize, max_len: usize },
     Uint { min: u64, max: u64 },
-    Int { min: i64, max: i64 },
     Bool,
     JsonObject,
 }
@@ -72,11 +71,6 @@ impl EngineToolSpec {
                     prop.insert("maxLength".into(), Value::from(max_len as u64));
                 }
                 ArgType::Uint { min, max } => {
-                    prop.insert("type".into(), Value::String("integer".into()));
-                    prop.insert("minimum".into(), Value::from(min));
-                    prop.insert("maximum".into(), Value::from(max));
-                }
-                ArgType::Int { min, max } => {
                     prop.insert("type".into(), Value::String("integer".into()));
                     prop.insert("minimum".into(), Value::from(min));
                     prop.insert("maximum".into(), Value::from(max));
@@ -1013,17 +1007,6 @@ pub fn validate_tool_arguments(
                     ));
                 }
             }
-            ArgType::Int { min, max } => {
-                let Some(n) = val.as_i64() else {
-                    return Err(format!("argument `{}` must be a signed integer", arg.key));
-                };
-                if n < min || n > max {
-                    return Err(format!(
-                        "argument `{}` value {n} out of bounds ({min}..={max})",
-                        arg.key
-                    ));
-                }
-            }
             ArgType::Bool => {
                 if !val.is_boolean() {
                     return Err(format!("argument `{}` must be a boolean", arg.key));
@@ -1140,9 +1123,6 @@ pub fn engine_ability_manifest() -> AbilityManifest {
             "Deterministic low-poly 3D game engine, scene editor, replay scrubber, and live watchable agent play."
                 .into(),
     }];
-
-    // Reference `json!` in schema helpers if needed; keep manifest clean.
-    let _ = json!(null);
 
     AbilityManifest {
         commands,

@@ -6,8 +6,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
-if [[ -n "${OWO_ENGINED_BIN:-}" && -x "${OWO_ENGINED_BIN}" ]]; then
-  exec "${OWO_ENGINED_BIN}" cli "$@"
+if [[ -n "${OWO_ENGINED_BIN:-}" ]]; then
+  if [[ -f "${OWO_ENGINED_BIN}" && -x "${OWO_ENGINED_BIN}" ]]; then
+    exec "${OWO_ENGINED_BIN}" cli "$@"
+  fi
+  printf '{"code":"UNAVAILABLE","message":"OWO_ENGINED_BIN is not an executable regular file"}\n' >&2
+  exit 127
 fi
 
 CANDIDATES=()
@@ -25,7 +29,7 @@ CANDIDATES+=(
 )
 
 for bin in "${CANDIDATES[@]}"; do
-  if [[ -x "${bin}" ]]; then
+  if [[ -f "${bin}" && -x "${bin}" ]]; then
     exec "${bin}" cli "$@"
   fi
 done

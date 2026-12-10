@@ -21,7 +21,7 @@ use crate::abilities::{
     ENGINE_SERVICE_ID, EngineToolSpec, engine_tool_specs, find_tool_by_mcp_name,
 };
 use crate::control::{DAEMON_VERSION, DaemonState, dispatch_request};
-use crate::limits::{HANDSHAKE_TIMEOUT_MS, MAX_RPC_FRAME_BYTES};
+use crate::limits::{MAX_COMMAND_TIMEOUT_MS, MAX_RPC_FRAME_BYTES};
 
 /// Pillar 5 policy mode for `services.engine` (`~/.config/owo/mcp-policy.toml`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,9 +116,17 @@ pub fn authorize_mcp_call(
             Ok(spec)
         }
         RiskTier::Privileged => {
-            // Tier-3 commands ALWAYS pass through to the daemon's Pillar 5 Micro-Approval gate
-            // (which fails closed with ApprovalRequired or Unauthorized unless a valid confirmed
-            // single-use token is supplied). `allow_unapproved_writes` can never bypass this.
+            if policy.mode == McpPolicyMode::ReadOnly {
+                return Err(ErrorObject::new(
+                    ErrorCode::Unauthorized,
+                    format!(
+                        "MCP tool `{tool_name}` requires workspace-write policy plus Pillar 5 Micro-Approval (services.engine defaults to read-only)"
+                    ),
+                ));
+            }
+            // Under WorkspaceWrite, Tier-3 commands ALWAYS pass through to the daemon's Pillar 5
+            // Micro-Approval gate (which fails closed with ApprovalRequired or Unauthorized unless
+            // a valid confirmed single-use token is supplied). `allow_unapproved_writes` can never bypass this.
             Ok(spec)
         }
         _ => Err(ErrorObject::new(
@@ -184,7 +192,7 @@ pub(crate) fn call_socket_method(
     method: &str,
     params: Map<String, Value>,
 ) -> Result<Map<String, Value>, ErrorObject> {
-    let timeout = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
+    let timeout = Duration::from_millis(MAX_COMMAND_TIMEOUT_MS);
     let mut client = CtlClient::connect(socket_path, timeout).map_err(|err| {
         ErrorObject::new(
             ErrorCode::Unavailable,

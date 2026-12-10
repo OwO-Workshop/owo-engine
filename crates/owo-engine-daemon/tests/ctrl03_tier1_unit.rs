@@ -139,17 +139,17 @@ fn mcp_policy_defaults_to_read_only_and_enforces_pillar5_boundaries() {
         assert!(authorize_mcp_call(&default_policy, &mcp).is_ok());
     }
 
-    // Workspace Write tools are blocked under default read-only policy.
-    for action in TIER2_WORKSPACE_WRITE {
+    // Workspace Write and Privileged Tier-3 tools are both blocked under default read-only policy.
+    for action in TIER2_WORKSPACE_WRITE.iter().chain(TIER3_PROMPT_USER.iter()) {
         let mcp = format!("owo_engine_{action}");
         let err = authorize_mcp_call(&default_policy, &mcp)
-            .expect_err("write tool must be blocked in read-only mode");
+            .expect_err("non-read-only tool must be blocked in read-only mode");
         assert_eq!(err.code, ErrorCode::Unauthorized);
     }
 
-    // Workspace Write policy unlocks Tier-2 tools.
+    // Workspace Write policy unlocks Tier-2 tools and allows Tier-3 to reach the Micro-Approval gate.
     let write_policy = McpPolicy::workspace_write();
-    for action in TIER2_WORKSPACE_WRITE {
+    for action in TIER2_WORKSPACE_WRITE.iter().chain(TIER3_PROMPT_USER.iter()) {
         let mcp = format!("owo_engine_{action}");
         assert!(authorize_mcp_call(&write_policy, &mcp).is_ok());
     }
@@ -210,7 +210,6 @@ fn cli_flag_parity_matches_mcp_specs_one_to_one() {
                     argv.push(sample);
                 }
                 ArgType::Uint { min, .. } => argv.push(min.to_string()),
-                ArgType::Int { min, .. } => argv.push(min.to_string()),
                 ArgType::Bool => argv.push("true".to_owned()),
                 ArgType::JsonObject => {
                     argv.push(r#"{"op":"set_scene_meta","name":"demo"}"#.to_owned())
@@ -244,6 +243,27 @@ fn cli_flag_parity_matches_mcp_specs_one_to_one() {
         let help = parse_cli_args(&help_argv).expect("action --help");
         assert!(matches!(help, CliParseOutcome::Help(text) if text.contains(spec.mcp_name)));
     }
+
+    // `--help` as a flag value must bind to the flag rather than triggering help output.
+    let help_val = parse_cli_args(&[
+        "engine".into(),
+        "baseline".into(),
+        "update".into(),
+        "--scene-id".into(),
+        "canyon".into(),
+        "--source-path".into(),
+        "captures/a.png".into(),
+        "--reason".into(),
+        "--help".into(),
+    ])
+    .expect("--help as flag value must parse");
+    let CliParseOutcome::Invoke(inv) = help_val else {
+        panic!("expected Invoke when --help is a flag value");
+    };
+    assert_eq!(inv.arguments.get("reason"), Some(&json!("--help")));
+
+    // Unknown group `--help` must fail closed instead of printing empty group help.
+    assert!(parse_cli_args(&["engine".into(), "bogus".into(), "--help".into()]).is_err());
 }
 
 #[test]

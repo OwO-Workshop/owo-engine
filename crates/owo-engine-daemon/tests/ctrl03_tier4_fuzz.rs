@@ -185,6 +185,49 @@ fn fuzzed_mcp_payloads_fail_closed_without_panics_or_root_escape() {
         }
     }
 
+    // 4b. Pillar 5 tier-bypass attempts: Tier-1/Tier-2 tools must never write into Tier-3
+    // protected prefixes (`baselines/`, `config/`) or directory targets (`.`).
+    let ro = McpPolicy::default();
+    for bad_target in ["baselines/hero.png", "config/engine.toml", ".", "captures"] {
+        let err = invoke_mcp_tool(
+            state,
+            &ro,
+            "owo_engine_viewport_capture",
+            obj(json!({ "width": 64, "height": 64, "output_path": bad_target })),
+            None,
+        )
+        .expect_err("Tier-1 viewport_capture must reject out-of-scope output_path");
+        assert_eq!(
+            err.code,
+            ErrorCode::InvalidParams,
+            "viewport_capture with `{bad_target}` must fail with InvalidParams"
+        );
+    }
+    for (tool, extra) in [
+        ("owo_engine_palette_generate", json!({ "name": "p1" })),
+        (
+            "owo_engine_mesh_generate",
+            json!({ "name": "m1", "primitive": "box" }),
+        ),
+        (
+            "owo_engine_audio_generate",
+            json!({ "name": "a1", "preset": "jump" }),
+        ),
+        ("owo_engine_tape_record_bot", json!({ "name": "t1" })),
+    ] {
+        for bad_target in ["baselines/evil.png", "config/engine.toml", "."] {
+            let mut args = obj(extra.clone());
+            args.insert("output_path".into(), json!(bad_target));
+            let err = invoke_mcp_tool(state, &rw, tool, args, None)
+                .expect_err("Tier-2 generator must reject Tier-3 or directory target");
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidParams,
+                "{tool} with `{bad_target}` must fail with InvalidParams"
+            );
+        }
+    }
+
     // 5. Deterministic PRNG fuzz loop: randomized out-of-bounds & wrong-type payloads
     let mut prng = 0x5EED_C030_F022_0001u64;
     let tools = engine_tool_specs();

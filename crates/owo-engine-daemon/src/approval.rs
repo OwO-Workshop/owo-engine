@@ -14,7 +14,7 @@ use owo_ctl::{ErrorCode, ErrorObject, is_valid_approval_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::limits::lock_unpoisoned;
+use crate::limits::{bytes_digest_hex, lock_unpoisoned};
 
 /// Maximum retained approval cards in memory.
 pub const MAX_PENDING_APPROVALS: usize = 256;
@@ -160,12 +160,6 @@ impl ApprovalStore {
         guard.order.retain(|id| id != token);
         Ok(consumed)
     }
-
-    /// Returns a snapshot of a staged approval card by ID, if present.
-    #[must_use]
-    pub fn get(&self, approval_id: &str) -> Option<ApprovalCard> {
-        lock_unpoisoned(&self.cards).by_id.get(approval_id).cloned()
-    }
 }
 
 /// Computes a deterministic 64-hex digest binding a command name and canonicalized arguments.
@@ -173,24 +167,11 @@ impl ApprovalStore {
 pub fn canonical_args_digest(command: &str, args: &Map<String, Value>) -> String {
     let canonical = canonicalize_json(&Value::Object(args.clone()));
     let payload = serde_json::to_vec(&canonical).unwrap_or_default();
-    let mut h: [u64; 4] = [
-        0xcbf2_9ce4_8422_2325,
-        0x1000_0000_01b3_0001,
-        0x9e37_79b9_7f4a_7c15,
-        0xbf58_476d_1ce4_e5b9,
-    ];
-    for (idx, &b) in command
-        .as_bytes()
-        .iter()
-        .chain(std::iter::once(&0u8))
-        .chain(payload.iter())
-        .enumerate()
-    {
-        let lane = idx & 3;
-        h[lane] ^= u64::from(b);
-        h[lane] = h[lane].wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{:016x}{:016x}{:016x}{:016x}", h[0], h[1], h[2], h[3])
+    let mut combined = Vec::with_capacity(command.len() + 1 + payload.len());
+    combined.extend_from_slice(command.as_bytes());
+    combined.push(0u8);
+    combined.extend_from_slice(&payload);
+    bytes_digest_hex(&combined)
 }
 
 fn canonicalize_json(val: &Value) -> Value {

@@ -58,19 +58,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
         };
         (s, &rest[2..])
     } else if rest.len() == 2 && matches!(rest[1].as_str(), "-h" | "--help") {
-        return Ok(CliParseOutcome::Help(render_group_help(group)));
+        if engine_tool_specs().iter().any(|s| s.cli_group == group) {
+            return Ok(CliParseOutcome::Help(render_group_help(group)));
+        }
+        return Err(format!(
+            "unknown engine group `engine {group}` (run `owo engine --help`)"
+        ));
     } else {
         return Err(format!(
             "unknown or incomplete engine action `engine {group}` (run `owo engine --help`)"
         ));
     };
-
-    if flag_tokens
-        .iter()
-        .any(|tok| matches!(tok.as_str(), "-h" | "--help"))
-    {
-        return Ok(CliParseOutcome::Help(render_tool_help(spec)));
-    }
 
     let mut arguments = Map::new();
     let mut approval_token: Option<String> = None;
@@ -79,6 +77,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
     let mut idx = 0usize;
     while idx < flag_tokens.len() {
         let token = flag_tokens[idx].as_str();
+        if matches!(token, "-h" | "--help") {
+            return Ok(CliParseOutcome::Help(render_tool_help(spec)));
+        }
         if !token.starts_with("--") {
             return Err(format!("unexpected positional argument `{token}`"));
         }
@@ -148,13 +149,6 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
                         let raw = next_val(other, inline_val, &mut idx)?;
                         let n = raw.parse::<u64>().map_err(|_| {
                             format!("flag `--{other}` expects unsigned integer, got `{raw}`")
-                        })?;
-                        Value::from(n)
-                    }
-                    ArgType::Int { .. } => {
-                        let raw = next_val(other, inline_val, &mut idx)?;
-                        let n = raw.parse::<i64>().map_err(|_| {
-                            format!("flag `--{other}` expects signed integer, got `{raw}`")
                         })?;
                         Value::from(n)
                     }

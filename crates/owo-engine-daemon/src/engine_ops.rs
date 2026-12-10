@@ -1,9 +1,9 @@
 //! Deterministic implementations of all 16 CTRL-03 `engine.*` actions across
 //! Pillar 5 Tiers 1 (Read-Only), 2 (Workspace Write), and 3 (`prompt-user` Micro-Approval).
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use owo_ctl::{ErrorCode, ErrorObject};
@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::EngineConfig;
 use crate::control::DaemonState;
-use crate::limits::{MAX_CONFIG_BYTES, lock_unpoisoned};
+use crate::limits::{MAX_CONFIG_BYTES, bytes_digest_hex, lock_unpoisoned};
 use crate::paths::DataPlaneDirs;
 
 const DEFAULT_SIM_TICKS: u64 = 600;
@@ -477,59 +477,45 @@ fn op_viewport_capture(
         _ => HeadlessBackend::Auto,
     };
 
-    let dest = resolve_artifact(&state.dirs, rel_out)?;
+    let dest = resolve_scoped_artifact(&state.dirs, rel_out, "captures")?;
 
-    let (png_bytes, backend_name, adapter_name) =
-        match CoreRenderer::init_headless_with_backend_sync(RendererConfig::default(), backend_pref)
-        {
-            Ok(mut renderer) => {
+    let gpu_result =
+        CoreRenderer::init_headless_with_backend_sync(RendererConfig::default(), backend_pref)
+            .and_then(|mut renderer| {
                 let frame = SceneFrame {
                     camera: CameraState::new(WorldVec3::ZERO, FxQuat::IDENTITY, [width, height]),
                     light: DirectionalLight::default(),
                     clear_color: [0.08, 0.10, 0.14, 1.0],
                     instances: &[],
                 };
-                match viewport_capture(&mut renderer, &frame) {
-                    Ok(cap) => {
-                        let png = cap.image.encode_png().map_err(|err| {
-                            ErrorObject::new(
-                                ErrorCode::InternalError,
-                                format!("PNG encode failed: {err}"),
-                            )
-                        })?;
-                        (png, format!("{:?}", cap.adapter_backend), cap.adapter_name)
-                    }
-                    Err(_) => {
-                        let img = deterministic_fallback_image(width, height)?;
-                        let png = img.encode_png().map_err(|err| {
-                            ErrorObject::new(
-                                ErrorCode::InternalError,
-                                format!("fallback PNG encode failed: {err}"),
-                            )
-                        })?;
-                        (
-                            png,
-                            "SoftwareFallback".into(),
-                            "owo-deterministic-sw-fallback".into(),
-                        )
-                    }
-                }
-            }
-            Err(_) => {
-                let img = deterministic_fallback_image(width, height)?;
-                let png = img.encode_png().map_err(|err| {
-                    ErrorObject::new(
-                        ErrorCode::InternalError,
-                        format!("fallback PNG encode failed: {err}"),
-                    )
-                })?;
-                (
-                    png,
-                    "SoftwareFallback".into(),
-                    "owo-deterministic-sw-fallback".into(),
+                viewport_capture(&mut renderer, &frame)
+            });
+
+    let (png_bytes, backend_name, adapter_name) = match gpu_result {
+        Ok(cap) => {
+            let png = cap.image.encode_png().map_err(|err| {
+                ErrorObject::new(
+                    ErrorCode::InternalError,
+                    format!("PNG encode failed: {err}"),
                 )
-            }
-        };
+            })?;
+            (png, format!("{:?}", cap.adapter_backend), cap.adapter_name)
+        }
+        Err(_) => {
+            let img = deterministic_fallback_image(width, height)?;
+            let png = img.encode_png().map_err(|err| {
+                ErrorObject::new(
+                    ErrorCode::InternalError,
+                    format!("fallback PNG encode failed: {err}"),
+                )
+            })?;
+            (
+                png,
+                "SoftwareFallback".into(),
+                "owo-deterministic-sw-fallback".into(),
+            )
+        }
+    };
 
     write_artifact_bytes(&dest, &png_bytes, 0o600)?;
     let digest = bytes_digest_hex(&png_bytes);
@@ -674,7 +660,7 @@ fn op_palette_generate(
         .get("output_path")
         .and_then(Value::as_str)
         .unwrap_or(&default_rel);
-    let dest = resolve_artifact(&state.dirs, rel_out)?;
+    let dest = resolve_scoped_artifact(&state.dirs, rel_out, "palettes")?;
 
     let (base_r, base_g, base_b): (u8, u8, u8) = match theme {
         "canyon" => (176, 84, 52),
@@ -734,7 +720,7 @@ fn op_mesh_generate(
         .get("output_path")
         .and_then(Value::as_str)
         .unwrap_or(&default_rel);
-    let dest = resolve_artifact(&state.dirs, rel_out)?;
+    let dest = resolve_scoped_artifact(&state.dirs, rel_out, "meshes")?;
 
     let half = i64::try_from(scale_mm / 2).unwrap_or(500);
     let (vertices, indices): (Vec<[i64; 3]>, Vec<[u16; 3]>) = match primitive {
@@ -879,7 +865,7 @@ fn op_audio_generate(
         .get("output_path")
         .and_then(Value::as_str)
         .unwrap_or(&default_rel);
-    let dest = resolve_artifact(&state.dirs, rel_out)?;
+    let dest = resolve_scoped_artifact(&state.dirs, rel_out, "audio")?;
 
     let (waveform, base_freq_hz, decay_ms): (&str, u32, u32) = match preset {
         "engine_idle" => ("sawtooth", 72, 240),
@@ -943,7 +929,7 @@ fn op_tape_record_bot(
         .get("output_path")
         .and_then(Value::as_str)
         .unwrap_or(&default_rel);
-    let dest = resolve_artifact(&state.dirs, rel_out)?;
+    let dest = resolve_scoped_artifact(&state.dirs, rel_out, "tapes")?;
 
     let tape = record_core_parity_tape(seed, CORE_PARITY_MAP_HASH, tick_rate_hz, ticks).map_err(
         |err| {
@@ -1004,7 +990,7 @@ fn op_baseline_update(
         .unwrap_or(&default_target);
 
     let source_path = resolve_artifact(&state.dirs, source_rel)?;
-    let target_path = resolve_artifact(&state.dirs, target_rel)?;
+    let target_path = resolve_scoped_artifact(&state.dirs, target_rel, "baselines")?;
 
     let bytes = read_bounded_bytes(&source_path, MAX_ASSET_FILE_BYTES)?;
     write_artifact_bytes(&target_path, &bytes, 0o600)?;
@@ -1080,7 +1066,7 @@ fn op_config_write(
         .get("output_path")
         .and_then(Value::as_str)
         .unwrap_or("config/engine.toml");
-    let dest = resolve_artifact(&state.dirs, rel_out)?;
+    let dest = resolve_scoped_artifact(&state.dirs, rel_out, "config")?;
     write_artifact_bytes(&dest, raw_toml.as_bytes(), 0o600)?;
 
     state.update_config(parsed.clone());
@@ -1138,14 +1124,32 @@ fn resolve_artifact(dirs: &DataPlaneDirs, rel: &str) -> Result<PathBuf, ErrorObj
         .map_err(|err| ErrorObject::new(ErrorCode::InvalidParams, err.to_string()))
 }
 
+/// Resolves a write target strictly inside `dirs.artifacts/<scope_dir>/...` (Pillar 5 tier
+/// confinement: prevents Tier-1/Tier-2 tools from overwriting Tier-3 `baselines/` or `config/`).
+fn resolve_scoped_artifact(
+    dirs: &DataPlaneDirs,
+    rel: &str,
+    scope_dir: &str,
+) -> Result<PathBuf, ErrorObject> {
+    let resolved = resolve_artifact(dirs, rel)?;
+    let scope_root = resolve_artifact(dirs, scope_dir)?;
+    if !resolved.starts_with(&scope_root) || resolved == scope_root {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidParams,
+            format!("output path `{rel}` must be a file inside `{scope_dir}/`"),
+        ));
+    }
+    Ok(resolved)
+}
+
 fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ErrorObject> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
+    let lmeta = fs::symlink_metadata(path).map_err(|err| {
         ErrorObject::new(
             ErrorCode::InvalidParams,
             format!("failed to access artifact `{}`: {err}", path.display()),
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(ErrorObject::new(
             ErrorCode::InvalidParams,
             "artifact target must be a regular non-symlink file",
@@ -1157,6 +1161,15 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ErrorObj
             format!("failed to open artifact `{}`: {err}", path.display()),
         )
     })?;
+    let fmeta = file
+        .metadata()
+        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
+    if !fmeta.is_file() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidParams,
+            "artifact target changed or resolved through symlink during open",
+        ));
+    }
     let mut buf = Vec::new();
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
@@ -1182,17 +1195,25 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, ErrorObjec
 
 fn write_artifact_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ErrorObject> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            "refused to overwrite symlink artifact target",
-        ));
-    }
+    let existing = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "artifact target must be a regular non-symlink file",
+                ));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(ErrorObject::new(ErrorCode::InvalidParams, err.to_string())),
+    };
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -1200,22 +1221,26 @@ fn write_artifact_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Erro
         .mode(mode)
         .open(path)
         .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
+    if !fmeta.is_file() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidParams,
+            "artifact target must be a regular file",
+        ));
+    }
+    if let Some(lmeta) = existing
+        && (fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino())
+    {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidParams,
+            "artifact target changed or resolved through symlink during write",
+        ));
+    }
+    file.set_permissions(Permissions::from_mode(mode))
+        .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     file.write_all(bytes)
         .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     Ok(())
-}
-
-fn bytes_digest_hex(bytes: &[u8]) -> String {
-    let mut h: [u64; 4] = [
-        0xcbf2_9ce4_8422_2325,
-        0x1000_0000_01b3_0001,
-        0x9e37_79b9_7f4a_7c15,
-        0xbf58_476d_1ce4_e5b9,
-    ];
-    for (idx, &b) in bytes.iter().enumerate() {
-        let lane = idx & 3;
-        h[lane] ^= u64::from(b);
-        h[lane] = h[lane].wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{:016x}{:016x}{:016x}{:016x}", h[0], h[1], h[2], h[3])
 }

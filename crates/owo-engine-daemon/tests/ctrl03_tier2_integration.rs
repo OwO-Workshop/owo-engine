@@ -460,6 +460,47 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
     .expect("confirmed build_publish_wasm succeeds");
     assert_eq!(pub_ok["output"]["published"], json!(true));
 
+    let (ok, cli_pub_err) = run_bin_owo(
+        &sock_path,
+        &[
+            "engine",
+            "build",
+            "publish-wasm",
+            "--path",
+            "dist/sxs",
+            "--game",
+            "sxs-sandbox",
+            "--dry-run",
+            "true",
+        ],
+    );
+    assert!(!ok, "unapproved cli build_publish_wasm must fail closed");
+    assert_eq!(cli_pub_err["code"], json!("APPROVAL_REQUIRED"));
+    let cli_pub_aid = cli_pub_err["approval_id"]
+        .as_str()
+        .expect("cli pub approval_id")
+        .to_owned();
+    confirm_approval_over_socket(&sock_path, &cli_pub_aid).expect("confirm cli build_publish_wasm");
+    let (ok, cli_pub_ok) = run_bin_owo(
+        &sock_path,
+        &[
+            "engine",
+            "build",
+            "publish-wasm",
+            "--path",
+            "dist/sxs",
+            "--game",
+            "sxs-sandbox",
+            "--dry-run",
+            "true",
+            "--approval-token",
+            &cli_pub_aid,
+        ],
+    );
+    assert!(ok, "confirmed cli build_publish_wasm failed: {cli_pub_ok}");
+    assert_eq!(cli_pub_ok["output"]["published"], json!(true));
+    assert_eq!(cli_pub_ok["output"]["game"], pub_ok["output"]["game"]);
+
     // 11c. config_write
     let new_toml = "schema_version = 1\nlocal_only = true\n[sim]\ntick_rate_hz = 120\n";
     let cfg_args = json!({ "toml": new_toml, "output_path": "config/engine.toml" });
@@ -485,6 +526,46 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
     assert_eq!(cfg_ok["output"]["written"], json!(true));
     assert_eq!(
         cfg_ok["output"]["config"]["sim"]["tick_rate_hz"],
+        json!(120)
+    );
+
+    let (ok, cli_cfg_err) = run_bin_owo(
+        &sock_path,
+        &[
+            "engine",
+            "config",
+            "write",
+            "--toml",
+            new_toml,
+            "--output-path",
+            "config/engine.toml",
+        ],
+    );
+    assert!(!ok, "unapproved cli config_write must fail closed");
+    assert_eq!(cli_cfg_err["code"], json!("APPROVAL_REQUIRED"));
+    let cli_cfg_aid = cli_cfg_err["approval_id"]
+        .as_str()
+        .expect("cli cfg approval_id")
+        .to_owned();
+    confirm_approval_over_socket(&sock_path, &cli_cfg_aid).expect("confirm cli config_write");
+    let (ok, cli_cfg_ok) = run_bin_owo(
+        &sock_path,
+        &[
+            "engine",
+            "config",
+            "write",
+            "--toml",
+            new_toml,
+            "--output-path",
+            "config/engine.toml",
+            "--approval-token",
+            &cli_cfg_aid,
+        ],
+    );
+    assert!(ok, "confirmed cli config_write failed: {cli_cfg_ok}");
+    assert_eq!(cli_cfg_ok["output"]["digest"], cfg_ok["output"]["digest"]);
+    assert_eq!(
+        cli_cfg_ok["output"]["config"]["sim"]["tick_rate_hz"],
         json!(120)
     );
 

@@ -38,8 +38,8 @@ use crate::error::DaemonError;
 use crate::jobs::{JobPool, JobPoolConfig};
 use crate::limits::{
     HANDSHAKE_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS, MAX_CONCURRENT_CONNECTIONS, MAX_RPC_FRAME_BYTES,
-    WRITE_TIMEOUT_MS, lock_unpoisoned, validate_command_timeout_ms, validate_event_payload,
-    validate_no_secrets_map,
+    WRITE_TIMEOUT_MS, bytes_digest_hex, lock_unpoisoned, validate_command_timeout_ms,
+    validate_event_payload, validate_no_secrets_map,
 };
 use crate::paths::{DataPlaneDirs, reject_traversal_or_control};
 
@@ -68,6 +68,7 @@ pub struct DaemonState {
     pub job_pool: Arc<JobPool>,
     pub editor_bus: Mutex<EditorBus>,
     pub approvals: ApprovalStore,
+    config_generation: AtomicU64,
     next_session_seq: AtomicU64,
 }
 
@@ -78,9 +79,16 @@ impl DaemonState {
         lock_unpoisoned(&self.config).clone()
     }
 
+    /// Returns the monotonic config generation (starts at 1, incremented on `config_write`).
+    #[must_use]
+    pub fn config_generation(&self) -> u64 {
+        self.config_generation.load(Ordering::SeqCst)
+    }
+
     /// Replaces the active validated [`EngineConfig`] after Pillar 5 `config_write` approval.
     pub fn update_config(&self, next: EngineConfig) {
         *lock_unpoisoned(&self.config) = next;
+        self.config_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn uptime_secs(&self) -> u64 {
@@ -134,6 +142,7 @@ impl DaemonServer {
             job_pool,
             editor_bus: Mutex::new(EditorBus::new(SceneIr::new("default", 0))),
             approvals: ApprovalStore::new(),
+            config_generation: AtomicU64::new(1),
             next_session_seq: AtomicU64::new(0),
         });
 
@@ -429,7 +438,7 @@ pub fn dispatch_request(
             let digest = config_digest_hex(&cfg_snapshot);
             let result = ConfigGetResult {
                 file: "engine.toml".into(),
-                generation: 1,
+                generation: state.config_generation(),
                 blake3: digest,
                 config: cfg_map,
             };
@@ -731,22 +740,9 @@ fn engine_subsystems() -> Vec<SubsystemHealth> {
     ]
 }
 
-// shortcut: deterministic 64-hex config digest without adding a blake3 crate dependency;
-// replace with blake3 once owo-config-core or owo-engine-sim exposes its blake3 hasher.
 fn config_digest_hex(config: &EngineConfig) -> String {
     let bytes = serde_json::to_vec(config).unwrap_or_default();
-    let mut h: [u64; 4] = [
-        0xcbf2_9ce4_8422_2325,
-        0x1000_0000_01b3_0001,
-        0x9e37_79b9_7f4a_7c15,
-        0xbf58_476d_1ce4_e5b9,
-    ];
-    for (idx, &b) in bytes.iter().enumerate() {
-        let lane = idx & 3;
-        h[lane] ^= u64::from(b);
-        h[lane] = h[lane].wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{:016x}{:016x}{:016x}{:016x}", h[0], h[1], h[2], h[3])
+    bytes_digest_hex(&bytes)
 }
 
 fn to_object_map<T: serde::Serialize>(val: &T) -> Result<Map<String, Value>, ErrorObject> {
