@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["."]
+members = [".", "crates/sxs-presentation"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -19,6 +19,7 @@ repository = "https://github.com/OwO-Workshop/owo-engine"
 publish = false
 
 [dependencies]
+blake3 = { version = "1", default-features = false, features = ["pure"] }
 bytemuck = { version = "1", default-features = false, features = ["derive"] }
 owo-engine-asset = { path = "../../crates/owo-engine-asset" }
 owo-engine-math = { path = "../../crates/owo-engine-math" }
