@@ -33,8 +33,8 @@ pub use error::{BakeError, EditorError, IrError};
 pub use hud::{
     EDITOR_HUD_FLAG_DOCKED_METAL_STAGE, EDITOR_HUD_FLAG_PACING_OVER_BUDGET,
     EDITOR_HUD_FLAG_STRICT_CSP_UNMODIFIED, EDITOR_HUD_FLAG_VIEWPORT_VISIBLE,
-    EDITOR_HUD_HASH_OFFSET, EDITOR_HUD_SCHEMA_VERSION, EDITOR_HUD_SLOT_COUNT,
-    EDITOR_HUD_USER_OFFSET, EditorHudSlot, EditorHudTelemetry,
+    EDITOR_HUD_HASH_OFFSET, EDITOR_HUD_SCHEMA_VERSION, EDITOR_HUD_SLOT_COUNT, EditorHudSlot,
+    EditorHudTelemetry,
 };
 pub use inspector::{
     EntityInspectorView, InspectorField, InspectorFieldKind, InspectorPatch, MAX_MODULAR_KIT_TRIS,

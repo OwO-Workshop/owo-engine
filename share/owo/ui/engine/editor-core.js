@@ -1,4 +1,4 @@
-/* OwO Engine Option C Hybrid MVP Editor Core (Strict-CSP, zero eval, zero innerHTML).
+/* OwO Engine Option C Hybrid MVP Editor Core (Strict-CSP, pure DOM/integer logic).
  * Pure integer/BigInt picking & gizmo math matching crates/owo-engine-editor-ir 1:1. */
 
 (function initOwOEngineEditorCore(root, factory) {
@@ -22,6 +22,8 @@
   const FRAME_BUDGET_120HZ_US = 8333;
   const HUD_SLOT_COUNT = 40;
   const HUD_SCHEMA_VERSION = 1;
+  const VALID_VEC3_AXES = new Set(['x_bits', 'y_bits', 'z_bits']);
+  const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
   const OWO_THEMES = Object.freeze([
     'owo_brass',
@@ -104,6 +106,18 @@
     }),
   ]);
 
+  function parseStrictBigInt(v, label) {
+    if (typeof v === 'bigint') return v;
+    if (typeof v === 'number') {
+      if (!Number.isInteger(v)) throw new Error(`${label} must be an integer`);
+      return BigInt(v);
+    }
+    if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) {
+      return BigInt(v.trim());
+    }
+    throw new Error(`${label} must be a base-10 integer`);
+  }
+
   function toBigIntSafe(v) {
     if (typeof v === 'bigint') return v;
     if (typeof v === 'number' && Number.isFinite(v)) return BigInt(Math.trunc(v));
@@ -152,7 +166,11 @@
   }
 
   function isValidIdentifier(id) {
-    return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id);
+    return (
+      typeof id === 'string' &&
+      !RESERVED_KEYS.has(id) &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)
+    );
   }
 
   function scaledHalfExtent(baseBits, scaleBits) {
@@ -164,8 +182,16 @@
   }
 
   function entityAabb(entity) {
-    const comps = entity && entity.components ? Object.values(entity.components) : [];
-    const volume = comps.find((c) => c && (c.kind === 'collider' || c.kind === 'trigger'));
+    const compObj = (entity && entity.components) || {};
+    const sortedKeys = Object.keys(compObj).sort();
+    let volume = null;
+    for (const k of sortedKeys) {
+      const c = compObj[k];
+      if (c && (c.kind === 'collider' || c.kind === 'trigger')) {
+        volume = c;
+        break;
+      }
+    }
     const base = volume && volume.half_extents
       ? volume.half_extents
       : { x_bits: 65536, y_bits: 65536, z_bits: 65536 };
@@ -200,7 +226,7 @@
     if (dx === 0n && dy === 0n && dz === 0n) return null;
 
     let tMin = 0n;
-    let tMax = (1n << 62n) - 1n;
+    let tMax = (1n << 63n) - 1n;
 
     const axes = [
       [toBigIntSafe(ray.origin.x_bits), dx, aabb.min.x_bits, aabb.max.x_bits],
@@ -265,12 +291,16 @@
       snapConfig || {}
     );
 
+    const posX = toBigIntSafe(entity.transform.position.x_bits);
+    const posY = toBigIntSafe(entity.transform.position.y_bits);
+    const posZ = toBigIntSafe(entity.transform.position.z_bits);
+
     const next = {
       yaw_bam: (entity.transform.yaw_bam >>> 0),
       position: {
-        x_bits: Number(toBigIntSafe(entity.transform.position.x_bits)),
-        y_bits: Number(toBigIntSafe(entity.transform.position.y_bits)),
-        z_bits: Number(toBigIntSafe(entity.transform.position.z_bits)),
+        x_bits: Number(clampBigInt(posX, -MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS)),
+        y_bits: Number(clampBigInt(posY, -MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS)),
+        z_bits: Number(clampBigInt(posZ, -MAX_LOCAL_COORD_BITS, MAX_LOCAL_COORD_BITS)),
       },
       scale: {
         x_bits: Math.trunc(entity.transform.scale.x_bits),
@@ -302,15 +332,15 @@
       const step = toBigIntSafe(snap.translate_grid_bits);
       const d = drag.delta_pos || { x_bits: 0, y_bits: 0, z_bits: 0 };
       if (mx) {
-        const raw = toBigIntSafe(next.position.x_bits) + toBigIntSafe(d.x_bits);
+        const raw = posX + toBigIntSafe(d.x_bits);
         next.position.x_bits = Number(clampBigInt(snapBigInt(raw, step), -limX, limX));
       }
       if (my) {
-        const raw = toBigIntSafe(next.position.y_bits) + toBigIntSafe(d.y_bits);
+        const raw = posY + toBigIntSafe(d.y_bits);
         next.position.y_bits = Number(clampBigInt(snapBigInt(raw, step), -limY, limY));
       }
       if (mz) {
-        const raw = toBigIntSafe(next.position.z_bits) + toBigIntSafe(d.z_bits);
+        const raw = posZ + toBigIntSafe(d.z_bits);
         next.position.z_bits = Number(clampBigInt(snapBigInt(raw, step), -limZ, limZ));
       }
     } else if (drag.mode === 'rotate') {
@@ -390,12 +420,29 @@
       { path: 'transform.scale.z_bits', label: 'Scale Z (I16F16)', schemaType: 'IrFixedVec3', kind: 'int', readOnly: false, min: MIN_GIZMO_SCALE_BITS, max: MAX_GIZMO_SCALE_BITS, value: entity.transform.scale.z_bits },
     ];
 
-    for (const [key, comp] of Object.entries(entity.components || {})) {
+    const compObj = entity.components || {};
+    for (const key of Object.keys(compObj).sort()) {
+      const comp = compObj[key];
+      if (!comp) continue;
       if (comp.kind === 'mesh_ref') {
         fields.push(
           { path: `components.${key}.asset_path`, label: `${key}: Mesh Asset`, schemaType: 'ComponentIr::MeshRef.asset_path', kind: 'asset_path', readOnly: false, value: comp.asset_path },
           { path: `components.${key}.palette_index`, label: `${key}: Palette Index`, schemaType: 'ComponentIr::MeshRef.palette_index', kind: 'int', readOnly: false, min: 0, max: 255, value: comp.palette_index },
           { path: `components.${key}.cast_shadow`, label: `${key}: Cast Shadow`, schemaType: 'ComponentIr::MeshRef.cast_shadow', kind: 'bool', readOnly: false, value: Boolean(comp.cast_shadow) }
+        );
+      } else if (comp.kind === 'script_ref') {
+        fields.push(
+          { path: `components.${key}.script_path`, label: `${key}: Rhai Script`, schemaType: 'ComponentIr::ScriptRef.script_path', kind: 'asset_path', readOnly: false, value: comp.script_path },
+          { path: `components.${key}.entry_hook`, label: `${key}: Entry Hook`, schemaType: 'ComponentIr::ScriptRef.entry_hook', kind: 'text', readOnly: false, value: comp.entry_hook }
+        );
+      } else if (comp.kind === 'collider') {
+        fields.push(
+          { path: `components.${key}.is_static`, label: `${key}: Static Collider`, schemaType: 'ComponentIr::Collider.is_static', kind: 'bool', readOnly: false, value: Boolean(comp.is_static) },
+          { path: `components.${key}.surface_tag`, label: `${key}: Surface Tag`, schemaType: 'ComponentIr::Collider.surface_tag', kind: 'int', readOnly: false, min: 0, max: 65535, value: comp.surface_tag }
+        );
+      } else if (comp.kind === 'trigger') {
+        fields.push(
+          { path: `components.${key}.event_name`, label: `${key}: Trigger Event`, schemaType: 'ComponentIr::Trigger.event_name', kind: 'text', readOnly: false, value: comp.event_name }
         );
       } else if (comp.kind === 'tag') {
         fields.push({ path: `components.${key}.value`, label: `${key}: Tag`, schemaType: 'ComponentIr::Tag.value', kind: 'text', readOnly: false, value: comp.value });
@@ -417,22 +464,32 @@
     if (path.startsWith('transform.')) {
       const next = JSON.parse(JSON.stringify(entity.transform));
       if (path === 'transform.yaw_bam') {
-        const n = Math.trunc(Number(rawValue));
-        if (!Number.isFinite(n) || n < 0 || n > 0xffffffff) {
+        const n = parseStrictBigInt(rawValue, 'yaw_bam');
+        if (n < 0n || n > 0xffffffffn) {
           throw new Error('yaw_bam out of u32 bounds');
         }
-        next.yaw_bam = n >>> 0;
+        next.yaw_bam = Number(n) >>> 0;
       } else if (path.startsWith('transform.position.')) {
-        const axis = path.split('.')[2];
-        const bits = toBigIntSafe(rawValue);
+        const parts = path.split('.');
+        const axis = parts[2];
+        if (parts.length !== 3 || !VALID_VEC3_AXES.has(axis)) {
+          throw new Error(`invalid position axis: ${axis}`);
+        }
+        const bits = parseStrictBigInt(rawValue, `position.${axis}`);
         if (bits < -MAX_LOCAL_COORD_BITS || bits > MAX_LOCAL_COORD_BITS) {
           throw new Error(`position ${axis} exceeds |coord| <= 16384`);
         }
         next.position[axis] = Number(bits);
       } else if (path.startsWith('transform.scale.')) {
-        const axis = path.split('.')[2];
-        const bits = clampInt(rawValue, MIN_GIZMO_SCALE_BITS, MAX_GIZMO_SCALE_BITS);
-        next.scale[axis] = bits;
+        const parts = path.split('.');
+        const axis = parts[2];
+        if (parts.length !== 3 || !VALID_VEC3_AXES.has(axis)) {
+          throw new Error(`invalid scale axis: ${axis}`);
+        }
+        const bits = parseStrictBigInt(rawValue, `scale.${axis}`);
+        next.scale[axis] = Number(
+          clampBigInt(bits, BigInt(MIN_GIZMO_SCALE_BITS), BigInt(MAX_GIZMO_SCALE_BITS))
+        );
       } else {
         throw new Error(`unknown transform field: ${path}`);
       }
@@ -442,7 +499,7 @@
       const parts = path.split('.');
       const key = parts[1];
       const prop = parts[2];
-      if (!isValidIdentifier(key) || !entity.components || !entity.components[key]) {
+      if (!isValidIdentifier(key) || !entity.components || !Object.prototype.hasOwnProperty.call(entity.components, key)) {
         throw new Error(`component '${key}' not found`);
       }
       const nextComp = JSON.parse(JSON.stringify(entity.components[key]));
@@ -452,13 +509,24 @@
         }
         nextComp[prop] = String(rawValue);
       } else if (prop === 'palette_index') {
-        const idx = Math.trunc(Number(rawValue));
-        if (!Number.isFinite(idx) || idx < 0 || idx > 255) {
+        const idx = parseStrictBigInt(rawValue, 'palette_index');
+        if (idx < 0n || idx > 255n) {
           throw new Error('palette_index must be in 0..=255');
         }
-        nextComp.palette_index = idx;
+        nextComp.palette_index = Number(idx);
+      } else if (prop === 'surface_tag') {
+        const tag = parseStrictBigInt(rawValue, 'surface_tag');
+        if (tag < 0n || tag > 65535n) {
+          throw new Error('surface_tag must be in 0..=65535');
+        }
+        nextComp.surface_tag = Number(tag);
       } else if (prop === 'cast_shadow' || prop === 'is_static') {
         nextComp[prop] = Boolean(rawValue);
+      } else if (prop === 'entry_hook' || prop === 'event_name') {
+        if (!isValidIdentifier(String(rawValue))) {
+          throw new Error(`${prop} must be a valid identifier`);
+        }
+        nextComp[prop] = String(rawValue);
       } else if (prop === 'value') {
         nextComp.value = String(rawValue).slice(0, 128);
       } else {
@@ -467,6 +535,16 @@
       return { op: 'set_component', id: entity.id, key, component: nextComp };
     }
     throw new Error(`unsupported inspector path: ${path}`);
+  }
+
+  function computeSceneDigestWord(scene) {
+    const text = JSON.stringify(scene);
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i += 1) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h | 0;
   }
 
   function createDefaultScene() {
@@ -519,6 +597,53 @@
     };
   }
 
+  function applyCommandToScene(next, cmd, depth) {
+    if (depth > 32) throw new Error('batch depth exceeded');
+    if (cmd.op === 'spawn_entity') {
+      if (!isValidIdentifier(cmd.entity.id)) throw new Error('invalid entity id');
+      if (next.entities.some((e) => e.id === cmd.entity.id)) throw new Error('duplicate entity id');
+      next.entities.push(JSON.parse(JSON.stringify(cmd.entity)));
+    } else if (cmd.op === 'despawn_entity') {
+      const idx = next.entities.findIndex((e) => e.id === cmd.id);
+      if (idx === -1) throw new Error(`entity '${cmd.id}' not found`);
+      next.entities.splice(idx, 1);
+    } else if (cmd.op === 'set_transform') {
+      const ent = next.entities.find((e) => e.id === cmd.id);
+      if (!ent) throw new Error(`entity '${cmd.id}' not found`);
+      ent.transform = JSON.parse(JSON.stringify(cmd.transform));
+    } else if (cmd.op === 'set_component') {
+      if (!isValidIdentifier(cmd.key)) throw new Error(`invalid component key '${cmd.key}'`);
+      const ent = next.entities.find((e) => e.id === cmd.id);
+      if (!ent) throw new Error(`entity '${cmd.id}' not found`);
+      ent.components[cmd.key] = JSON.parse(JSON.stringify(cmd.component));
+    } else if (cmd.op === 'remove_component') {
+      if (!isValidIdentifier(cmd.key)) throw new Error(`invalid component key '${cmd.key}'`);
+      const ent = next.entities.find((e) => e.id === cmd.id);
+      if (!ent || !Object.prototype.hasOwnProperty.call(ent.components, cmd.key)) {
+        throw new Error(`component '${cmd.key}' not found`);
+      }
+      delete ent.components[cmd.key];
+    } else if (cmd.op === 'set_entity_enabled') {
+      const ent = next.entities.find((e) => e.id === cmd.id);
+      if (!ent) throw new Error(`entity '${cmd.id}' not found`);
+      ent.enabled = Boolean(cmd.enabled);
+    } else if (cmd.op === 'set_scene_meta') {
+      if (typeof cmd.name === 'string') next.name = cmd.name;
+      if (cmd.world_seed !== undefined && cmd.world_seed !== null) {
+        next.world_seed = Number(parseStrictBigInt(cmd.world_seed, 'world_seed'));
+      }
+    } else if (cmd.op === 'batch') {
+      if (!Array.isArray(cmd.commands) || cmd.commands.length === 0) {
+        throw new Error('batch command must be non-empty');
+      }
+      for (const sub of cmd.commands) {
+        applyCommandToScene(next, sub, depth + 1);
+      }
+    } else {
+      throw new Error(`unsupported EditorCommand op: ${cmd.op}`);
+    }
+  }
+
   function createEditorSession(options) {
     const opts = options || {};
     const rpcCall = typeof opts.rpcCall === 'function' ? opts.rpcCall : null;
@@ -526,6 +651,8 @@
     hudBuffer[0] = HUD_SCHEMA_VERSION;
     hudBuffer[7] = 120;
     hudBuffer[15] = FRAME_BUDGET_120HZ_US;
+
+    let tickCount64 = 0n;
 
     const state = {
       scene: opts.initialScene ? JSON.parse(JSON.stringify(opts.initialScene)) : createDefaultScene(),
@@ -553,69 +680,55 @@
       hud: hudBuffer,
     };
 
-    function applyLocalCommand(cmd) {
+    function applyLocalCommand(cmd, serverRevision) {
       const prev = JSON.stringify(state.scene);
       const next = JSON.parse(prev);
-      if (cmd.op === 'spawn_entity') {
-        if (!isValidIdentifier(cmd.entity.id)) throw new Error('invalid entity id');
-        if (next.entities.some((e) => e.id === cmd.entity.id)) throw new Error('duplicate entity id');
-        next.entities.push(JSON.parse(JSON.stringify(cmd.entity)));
-      } else if (cmd.op === 'despawn_entity') {
-        const idx = next.entities.findIndex((e) => e.id === cmd.id);
-        if (idx === -1) throw new Error(`entity '${cmd.id}' not found`);
-        next.entities.splice(idx, 1);
-      } else if (cmd.op === 'set_transform') {
-        const ent = next.entities.find((e) => e.id === cmd.id);
-        if (!ent) throw new Error(`entity '${cmd.id}' not found`);
-        ent.transform = JSON.parse(JSON.stringify(cmd.transform));
-      } else if (cmd.op === 'set_component') {
-        const ent = next.entities.find((e) => e.id === cmd.id);
-        if (!ent) throw new Error(`entity '${cmd.id}' not found`);
-        ent.components[cmd.key] = JSON.parse(JSON.stringify(cmd.component));
-      } else if (cmd.op === 'set_entity_enabled') {
-        const ent = next.entities.find((e) => e.id === cmd.id);
-        if (!ent) throw new Error(`entity '${cmd.id}' not found`);
-        ent.enabled = Boolean(cmd.enabled);
-      } else {
-        throw new Error(`unsupported EditorCommand op: ${cmd.op}`);
-      }
+      applyCommandToScene(next, cmd, 0);
       next.entities.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       state.undoStack.push(prev);
       if (state.undoStack.length > 256) state.undoStack.shift();
       state.redoStack.length = 0;
       state.scene = next;
-      state.revision += 1;
+      state.revision =
+        typeof serverRevision === 'number' && Number.isInteger(serverRevision)
+          ? serverRevision
+          : state.revision + 1;
       syncHudSlots(0);
       return state.revision;
     }
 
     async function dispatchCommand(cmd) {
+      let resp = null;
       if (rpcCall) {
-        await rpcCall('/api/svc/engine/owo_engine_scene_mutate', { command: cmd });
+        resp = await rpcCall('/api/svc/engine/owo_engine_scene_mutate', { command: cmd });
       }
-      return applyLocalCommand(cmd);
+      return applyLocalCommand(cmd, resp && resp.revision);
     }
 
     async function undo() {
       if (state.undoStack.length === 0) return false;
+      let resp = null;
       if (rpcCall) {
-        await rpcCall('/api/svc/engine/owo_engine_scene_mutate', { undo: true });
+        resp = await rpcCall('/api/svc/engine/owo_engine_scene_mutate', { undo: true });
       }
       state.redoStack.push(JSON.stringify(state.scene));
       state.scene = JSON.parse(state.undoStack.pop());
-      state.revision += 1;
+      state.revision =
+        resp && typeof resp.revision === 'number' ? resp.revision : state.revision + 1;
       syncHudSlots(0);
       return true;
     }
 
     async function redo() {
       if (state.redoStack.length === 0) return false;
+      let resp = null;
       if (rpcCall) {
-        await rpcCall('/api/svc/engine/owo_engine_scene_mutate', { redo: true });
+        resp = await rpcCall('/api/svc/engine/owo_engine_scene_mutate', { redo: true });
       }
       state.undoStack.push(JSON.stringify(state.scene));
       state.scene = JSON.parse(state.redoStack.pop());
-      state.revision += 1;
+      state.revision =
+        resp && typeof resp.revision === 'number' ? resp.revision : state.revision + 1;
       syncHudSlots(0);
       return true;
     }
@@ -628,6 +741,8 @@
         state.scene.entities = JSON.parse(JSON.stringify(snapshot.entities)).sort((a, b) =>
           a.id < b.id ? -1 : a.id > b.id ? 1 : 0
         );
+        state.undoStack.length = 0;
+        state.redoStack.length = 0;
       }
       state.revision = incomingRev;
       if (
@@ -643,7 +758,7 @@
     function applyStageRect(snap) {
       if (!snap || typeof snap !== 'object') return false;
       const seq = Math.trunc(Number(snap.seq) || 0);
-      if (state.stageRect.seq !== 0 && seq <= state.stageRect.seq) return false;
+      if (seq <= 0 || seq <= state.stageRect.seq) return false;
       state.stageRect = {
         seq,
         x_px: Math.trunc(Number(snap.x_px) || 0),
@@ -654,7 +769,7 @@
         visible: Boolean(snap.visible),
         mux_frontmost: Boolean(snap.mux_frontmost),
       };
-      syncHudSlots(state.hud[9]);
+      syncHudSlots(0);
       return true;
     }
 
@@ -663,17 +778,23 @@
       state.hud[0] = HUD_SCHEMA_VERSION;
       state.hud[3] = state.scene.entities.length;
       state.hud[4] = enabledCount;
-      state.hud[5] = state.revision & 0xffffffff;
+      const rev64 = BigInt(Math.max(0, state.revision));
+      state.hud[5] = Number(rev64 & 0xffffffffn) | 0;
+      state.hud[6] = Number((rev64 >> 32n) & 0xffffffffn) | 0;
       state.hud[7] = state.viewportPath === 'docked_metal_stage' ? 120 : 60;
       const budget = state.viewportPath === 'docked_metal_stage'
         ? FRAME_BUDGET_120HZ_US
         : FRAME_BUDGET_60HZ_US;
       state.hud[15] = budget;
       if (frameUs > 0) {
-        state.hud[1] = (state.hud[1] + 1) | 0;
+        tickCount64 += 1n;
+        state.hud[1] = Number(tickCount64 & 0xffffffffn) | 0;
+        state.hud[2] = Number((tickCount64 >> 32n) & 0xffffffffn) | 0;
         state.hud[9] = clampInt(frameUs, 0, 0x7fffffff);
         if (state.hud[9] > state.hud[10]) state.hud[10] = state.hud[9];
-        if (state.hud[9] > budget) state.hud[11] = (state.hud[11] + 1) | 0;
+        if (state.hud[9] > budget && state.hud[11] < 0x7fffffff) {
+          state.hud[11] += 1;
+        }
       }
       state.hud[12] = Math.trunc((state.stageRect.width_px * state.stageRect.backing_scale_milli) / 1000);
       state.hud[13] = Math.trunc((state.stageRect.height_px * state.stageRect.backing_scale_milli) / 1000);
@@ -683,6 +804,7 @@
       if (state.stageRect.visible) flags |= (1 << 9);
       if (state.hud[9] > budget) flags |= (1 << 10);
       state.hud[8] = flags;
+      state.hud[16] = computeSceneDigestWord(state.scene);
     }
 
     syncHudSlots(0);
@@ -702,23 +824,11 @@
   }
 
   return Object.freeze({
-    FIXED_SCALE,
-    MAX_LOCAL_COORD_BITS,
     DEFAULT_TRANSLATE_SNAP_BITS,
     DEFAULT_ROTATE_SNAP_BAM,
     DEFAULT_SCALE_SNAP_BITS,
-    MIN_GIZMO_SCALE_BITS,
-    MAX_GIZMO_SCALE_BITS,
-    FRAME_BUDGET_60HZ_US,
-    FRAME_BUDGET_120HZ_US,
-    HUD_SLOT_COUNT,
-    HUD_SCHEMA_VERSION,
     OWO_THEMES,
     MODULAR_KIT,
-    snapBigInt,
-    snapBam,
-    isSafeRelativeAssetPath,
-    isValidIdentifier,
     raycastPickScene,
     quantizeGizmoDrag,
     generatePalette256,

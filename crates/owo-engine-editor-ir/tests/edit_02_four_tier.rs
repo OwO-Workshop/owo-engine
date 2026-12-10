@@ -113,6 +113,13 @@ fn tier1_integer_raycast_picking_selects_nearest_and_breaks_ties_deterministical
     );
     assert!(raycast_pick_scene(&scene, &zero_ray).is_none());
 
+    // Extreme ray origin with dir == -1 must never panic on i64::MIN / -1 signed overflow.
+    let extreme_ray = IntRay::new(
+        IrWorldVec3::from_bits(i64::MAX, 0, 0),
+        IrFixedVec3::from_bits(-1, 0, 0),
+    );
+    let _ = raycast_pick_scene(&scene, &extreme_ray);
+
     // Exact distance tie breaks by lexicographical entity ID regardless of Vec order.
     let mut tie_scene = SceneIr::new("tie_test", 1);
     tie_scene
@@ -151,7 +158,7 @@ fn tier1_fixed_point_gizmo_quantization_snaps_and_clamps() {
         delta_yaw_bam: 0,
         delta_scale: IrFixedVec3::from_bits(0, 0, 0),
     };
-    let cmd = quantize_gizmo_drag(&entity, &drag_t, &snap).expect("translate cmd");
+    let cmd = quantize_gizmo_drag(&entity, &drag_t, &snap);
     match cmd {
         EditorCommand::SetTransform { id, transform } => {
             assert_eq!(id, "hero_sxs");
@@ -170,7 +177,7 @@ fn tier1_fixed_point_gizmo_quantization_snaps_and_clamps() {
         delta_yaw_bam: 0,
         delta_scale: IrFixedVec3::from_bits(0, 0, 0),
     };
-    let clamped_cmd = quantize_gizmo_drag(&entity, &extreme_drag, &snap).expect("clamped cmd");
+    let clamped_cmd = quantize_gizmo_drag(&entity, &extreme_drag, &snap);
     if let EditorCommand::SetTransform { transform, .. } = clamped_cmd {
         assert_eq!(transform.position.x_bits, MAX_LOCAL_COORD_BITS - (1 << 16));
         assert_eq!(
@@ -189,7 +196,7 @@ fn tier1_fixed_point_gizmo_quantization_snaps_and_clamps() {
         delta_yaw_bam: i64::from(DEFAULT_ROTATE_SNAP_BAM) + 500,
         delta_scale: IrFixedVec3::from_bits(0, 0, 0),
     };
-    let rot_cmd = quantize_gizmo_drag(&entity, &drag_r, &snap).expect("rotate cmd");
+    let rot_cmd = quantize_gizmo_drag(&entity, &drag_r, &snap);
     if let EditorCommand::SetTransform { transform, .. } = rot_cmd {
         assert_eq!(transform.yaw_bam, DEFAULT_ROTATE_SNAP_BAM);
     } else {
@@ -204,7 +211,7 @@ fn tier1_fixed_point_gizmo_quantization_snaps_and_clamps() {
         delta_yaw_bam: 0,
         delta_scale: IrFixedVec3::from_bits(-500_000, 50_000_000, 16_384),
     };
-    let scale_cmd = quantize_gizmo_drag(&entity, &drag_s, &snap).expect("scale cmd");
+    let scale_cmd = quantize_gizmo_drag(&entity, &drag_s, &snap);
     if let EditorCommand::SetTransform { transform, .. } = scale_cmd {
         assert_eq!(transform.scale.x_bits, MIN_GIZMO_SCALE_BITS);
         assert_eq!(transform.scale.y_bits, MAX_GIZMO_SCALE_BITS);
@@ -249,6 +256,35 @@ fn tier1_schemars_inspector_binding_and_256_palette_and_modular_kit() {
     assert!(matches!(
         build_inspector_command(&entity, oob_patch),
         Err(EditorError::CoordOutOfBounds { .. })
+    ));
+
+    // Reject non-positive collider half_extents and empty trigger event_name.
+    assert!(matches!(
+        build_inspector_command(
+            &entity,
+            InspectorPatch::SetComponent {
+                key: "collider".to_string(),
+                component: ComponentIr::Collider {
+                    is_static: true,
+                    surface_tag: 1,
+                    half_extents: IrFixedVec3::from_bits(0, 65_536, 65_536),
+                },
+            }
+        ),
+        Err(EditorError::InvalidComponentKey { .. })
+    ));
+    assert!(matches!(
+        build_inspector_command(
+            &entity,
+            InspectorPatch::SetComponent {
+                key: "zone".to_string(),
+                component: ComponentIr::Trigger {
+                    event_name: String::new(),
+                    half_extents: IrFixedVec3::one(),
+                },
+            }
+        ),
+        Err(EditorError::InvalidComponentKey { .. })
     ));
 
     // All 5 palette presets produce deterministic 256-entry LUTs with distinct digests.
@@ -317,8 +353,7 @@ fn tier2_pick_gizmo_inspector_round_trip_and_rebake_cleanly() {
             delta_scale: IrFixedVec3::from_bits(0, 0, 0),
         },
         &GizmoSnapConfig::default(),
-    )
-    .expect("drag cmd");
+    );
     bus.apply(drag_cmd).expect("apply drag");
 
     // 3. Apply schemars inspector palette update through EditorBus.
@@ -520,7 +555,7 @@ fn tier4_fuzz_rapid_gizmo_drags_inspector_edges_and_concurrent_mcp_mutations() {
                         ((r >> 32) as i32) % 131_072,
                     ),
                 };
-                let cmd = quantize_gizmo_drag(&entity, &drag, &snap).expect("gizmo cmd");
+                let cmd = quantize_gizmo_drag(&entity, &drag, &snap);
                 bus.apply(cmd)
                     .expect("gizmo drag always produces valid bounds");
             }

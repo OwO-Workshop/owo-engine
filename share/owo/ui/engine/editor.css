@@ -289,24 +289,16 @@
   color: var(--owo-text-secondary);
 }
 
-.owo-palette-grid {
-  display: grid;
-  grid-template-columns: repeat(16, 1fr);
-  gap: 2px;
-  margin-top: 6px;
-}
-
-.owo-palette-swatch {
+.owo-palette-canvas {
+  display: block;
+  width: 100%;
+  max-width: 256px;
   aspect-ratio: 1 / 1;
+  margin-top: 6px;
   border: 1px solid var(--owo-border-subtle);
-  border-radius: 2px;
-  padding: 0;
-  cursor: pointer;
-}
-
-.owo-palette-swatch.is-selected {
-  outline: 2px solid var(--owo-border-accent);
-  outline-offset: 1px;
+  border-radius: 4px;
+  image-rendering: pixelated;
+  cursor: crosshair;
 }
 
 .owo-stage-column {

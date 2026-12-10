@@ -97,6 +97,8 @@ test('tier2: strict OWO_UI_STRICT_CSP static audit on share/owo/ui/engine bundle
     assert.doesNotMatch(src, /\beval\s*\(/, `${name}: eval forbidden`);
     assert.doesNotMatch(src, /\bnew\s+Function\b/, `${name}: new Function forbidden`);
     assert.doesNotMatch(src, /\.innerHTML\b/, `${name}: innerHTML forbidden`);
+    assert.doesNotMatch(src, /\.style\./, `${name}: inline .style mutation forbidden under strict CSP`);
+    assert.doesNotMatch(src, /setAttribute\s*\(\s*['"]style['"]/, `${name}: style attribute forbidden`);
     assert.doesNotMatch(src, /https?:\/\//i, `${name}: external URLs forbidden`);
   }
 });
@@ -195,7 +197,14 @@ test('tier3: zero-copy 60 Hz HUD Int32Array telemetry and ADR-0001 120 Hz pacing
   assert.equal(session.state.hud[0], 1);
   assert.equal(session.state.hud[1], 600);
   assert.equal(session.state.hud[11], 0); // 0 over-budget frames at 120 Hz
+  assert.notEqual(session.state.hud[16], 0); // live scene digest populated
   assert.equal(JSON.stringify(session.state.scene), sceneBefore);
+
+  // StageRect resize must never double-count ticks or drops, and seq <= 0 must fail closed.
+  assert.equal(session.applyStageRect({ seq: 0, width_px: 800, height_px: 600 }), false);
+  assert.equal(session.applyStageRect({ seq: 1, width_px: 1024, height_px: 768, backing_scale_milli: 2000, visible: true, mux_frontmost: true }), true);
+  assert.equal(session.state.hud[1], 600);
+  assert.equal(session.state.hud[11], 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -244,8 +253,17 @@ test('tier4: fuzz rapid gizmo drags, 9-theme switches, inspector edges, and conc
       assert.throws(() =>
         core.buildInspectorCommand(ent, 'transform.position.x_bits', 999999999999)
       );
+      assert.throws(() =>
+        core.buildInspectorCommand(ent, 'transform.position.x_bits', '')
+      );
+      assert.throws(() =>
+        core.buildInspectorCommand(ent, 'transform.position.x_bits', 'abc')
+      );
+      assert.throws(() =>
+        core.buildInspectorCommand(ent, 'transform.position.__proto__', 0)
+      );
     } else if (kind === 3) {
-      // Concurrent MCP scene_mutate update with newer revision
+      // Concurrent MCP scene_mutate update with newer revision clears stale undo stack
       const nextRev = session.state.revision + 1;
       const accepted = session.applyConcurrentMcpSnapshot({
         revision: nextRev,
@@ -253,6 +271,7 @@ test('tier4: fuzz rapid gizmo drags, 9-theme switches, inspector edges, and conc
       });
       assert.equal(accepted, true);
       assert.equal(session.state.revision, nextRev);
+      assert.equal(session.state.undoStack.length, 0);
     } else {
       // StageRect resize + stale sequence rejection
       session.applyStageRect({

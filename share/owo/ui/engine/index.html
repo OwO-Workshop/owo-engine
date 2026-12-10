@@ -99,7 +99,15 @@
             </select>
             <span id="palette-selected-readout" class="owo-mono-chip">Idx 24</span>
           </div>
-          <div id="palette-lut-grid" class="owo-palette-grid" role="grid" aria-label="256-entry Palette LUT"></div>
+          <canvas
+            id="palette-lut-canvas"
+            class="owo-palette-canvas"
+            width="256"
+            height="256"
+            role="img"
+            tabindex="0"
+            aria-label="256-entry Palette LUT grid (click to pick palette index)"
+          ></canvas>
         </div>
       </section>
     </aside>

@@ -359,13 +359,31 @@ pub fn build_inspector_command(
                         reason: "mesh asset_path failed relative path guard",
                     });
                 }
-                ComponentIr::ScriptRef { script_path, .. }
-                    if !is_safe_relative_asset_path(script_path) =>
-                {
-                    return Err(EditorError::InvalidComponentKey {
-                        key,
-                        reason: "script_path failed relative path guard",
-                    });
+                ComponentIr::ScriptRef {
+                    script_path,
+                    entry_hook,
+                } => {
+                    if !is_safe_relative_asset_path(script_path) {
+                        return Err(EditorError::InvalidComponentKey {
+                            key,
+                            reason: "script_path failed relative path guard",
+                        });
+                    }
+                    if let Err(reason) = check_identifier(entry_hook) {
+                        return Err(EditorError::InvalidComponentKey { key, reason });
+                    }
+                }
+                ComponentIr::Collider { half_extents, .. } => {
+                    validate_half_extents(&key, *half_extents)?;
+                }
+                ComponentIr::Trigger {
+                    event_name,
+                    half_extents,
+                } => {
+                    if let Err(reason) = check_identifier(event_name) {
+                        return Err(EditorError::InvalidComponentKey { key, reason });
+                    }
+                    validate_half_extents(&key, *half_extents)?;
                 }
                 _ => {}
             }
@@ -409,16 +427,18 @@ impl PalettePreset {
         Self::Glacier,
         Self::Retro,
     ];
+}
 
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Canyon => "canyon",
-            Self::Dunes => "dunes",
-            Self::Alpine => "alpine",
-            Self::Glacier => "glacier",
-            Self::Retro => "retro",
+fn validate_half_extents(key: &str, h: IrFixedVec3) -> Result<(), EditorError> {
+    for bits in [h.x_bits, h.y_bits, h.z_bits] {
+        if !(1..=MAX_GIZMO_SCALE_BITS).contains(&bits) {
+            return Err(EditorError::InvalidComponentKey {
+                key: key.to_string(),
+                reason: "half_extents must be in 1..=MAX_GIZMO_SCALE_BITS",
+            });
         }
     }
+    Ok(())
 }
 
 /// Single RGB color entry in the 256-entry 1D Palette LUT.

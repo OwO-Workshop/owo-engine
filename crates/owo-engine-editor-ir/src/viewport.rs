@@ -5,7 +5,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::bus::EditorCommand;
-use crate::error::EditorError;
 use crate::ir::{
     ComponentIr, EntityIr, IrFixedVec3, IrWorldVec3, MAX_LOCAL_COORD_BITS, SceneIr, TransformIr,
 };
@@ -161,6 +160,9 @@ fn scaled_half_extent(base_bits: i32, scale_bits: i32) -> i64 {
 /// Computes `(delta << 16) / dir` in pure `i64` without overflow or `i128`.
 fn fixed_div_i48f16(delta: i64, dir: i64) -> i64 {
     debug_assert!(dir != 0);
+    if delta == i64::MIN && dir == -1 {
+        return i64::MAX;
+    }
     // Split `delta = q * dir + r` so `(delta << 16) / dir = (q << 16) + ((r << 16) / dir)`.
     // Because `|r| < |dir| <= i32::MAX`, `r << 16` fits in `i64` with zero overflow.
     let q = delta / dir;
@@ -345,7 +347,7 @@ pub fn quantize_gizmo_drag(
     entity: &EntityIr,
     drag: &GizmoDragInput,
     snap: &GizmoSnapConfig,
-) -> Result<EditorCommand, EditorError> {
+) -> EditorCommand {
     let mut next: TransformIr = entity.transform;
     let (mx, my, mz) = drag.axis.mask();
 
@@ -407,10 +409,10 @@ pub fn quantize_gizmo_drag(
         }
     }
 
-    Ok(EditorCommand::SetTransform {
+    EditorCommand::SetTransform {
         id: entity.id.clone(),
         transform: next,
-    })
+    }
 }
 
 /// Locked ADR-0001 viewport delivery path.
@@ -504,14 +506,14 @@ impl ViewportState {
         }
     }
 
-    /// Apply a `watch_stage` snapshot; stale/out-of-order sequences (`seq <= current`) are ignored.
+    /// Apply a `watch_stage` snapshot; non-monotonic sequences (`seq == 0` or `seq <= current`) are ignored.
     /// Returns `true` if the snapshot was accepted and applied.
     pub fn apply_stage_rect(&mut self, mut snap: StageRectSnapshot) -> bool {
-        if snap.seq <= self.stage_rect.seq && self.stage_rect.seq != 0 {
+        if snap.seq == 0 || snap.seq <= self.stage_rect.seq {
             return false;
         }
-        snap.width_px = snap.width_px.min(MAX_VIEWPORT_DIM_PX);
-        snap.height_px = snap.height_px.min(MAX_VIEWPORT_DIM_PX);
+        snap.width_px = snap.width_px.clamp(1, MAX_VIEWPORT_DIM_PX);
+        snap.height_px = snap.height_px.clamp(1, MAX_VIEWPORT_DIM_PX);
         snap.backing_scale_milli = snap
             .backing_scale_milli
             .clamp(MIN_BACKING_SCALE_MILLI, MAX_BACKING_SCALE_MILLI);

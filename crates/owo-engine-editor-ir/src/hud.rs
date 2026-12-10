@@ -14,8 +14,6 @@ pub const EDITOR_HUD_SCHEMA_VERSION: i32 = 1;
 pub const EDITOR_HUD_SLOT_COUNT: usize = 40;
 /// First slot of the 8-word (`32`-byte) little-endian `state_hash` block.
 pub const EDITOR_HUD_HASH_OFFSET: usize = 16;
-/// First slot of the 16 editor/user telemetry slots (`24..40`).
-pub const EDITOR_HUD_USER_OFFSET: usize = 24;
 
 /// Bitflags in slot `8` (`Flags`), aligned with `owo-engine-web` + editor path flags.
 pub const EDITOR_HUD_FLAG_DOCKED_METAL_STAGE: i32 = 1 << 7;
