@@ -1,14 +1,79 @@
 // Strict-CSP external boot entry for OwO Engine dual-WASM web shell.
 import { bootOwoEngine } from "./loader.js";
 
-bootOwoEngine().catch((err) => {
-  const status = document.getElementById("owo-boot-status");
-  if (status) {
-    const detail =
-      err && typeof err.message === "string" && err.message
-        ? err.message
-        : "WASM module unavailable";
-    status.textContent = `OwO Engine — Unable to start WebAssembly runtime (${detail}). Build the WASM bundle before opening.`;
-    status.hidden = false;
+function initWebTabs() {
+  const docEl = document.documentElement;
+  const params = new URLSearchParams(location.search);
+  const embeddedFlag = params.get("embedded");
+  if (
+    docEl.getAttribute("data-owo-embedded") === "true" ||
+    embeddedFlag === "1" ||
+    embeddedFlag === "true" ||
+    location.protocol === "owo-ui:"
+  ) {
+    docEl.setAttribute("data-owo-embedded", "true");
   }
-});
+
+  const tabs = Array.from(document.querySelectorAll("[data-web-tab]"));
+  const panels = Array.from(document.querySelectorAll("[data-web-panel]"));
+  const pill = document.getElementById("owo-tab-pill");
+
+  const setTab = (tabId) => {
+    const valid = tabs.some((t) => t.getAttribute("data-web-tab") === tabId) ? tabId : "viewport";
+    for (const t of tabs) {
+      const active = t.getAttribute("data-web-tab") === valid;
+      t.classList.toggle("is-active", active);
+      t.setAttribute("aria-selected", String(active));
+      t.setAttribute("tabindex", active ? "0" : "-1");
+    }
+    for (const p of panels) {
+      p.hidden = p.getAttribute("data-web-panel") !== valid;
+    }
+    if (pill) {
+      pill.textContent =
+        valid === "viewport" ? "60.0 FPS · PS1/N64" :
+        valid === "scripts" ? "Rhai (no_float)" :
+        valid === "shaders" ? "WGSL · 15-BIT" : "WASM · Dual";
+    }
+  };
+
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => setTab(tab.getAttribute("data-web-tab")));
+    tab.addEventListener("keydown", (evt) => {
+      const idx = tabs.indexOf(tab);
+      let next = null;
+      if (evt.key === "ArrowRight") next = (idx + 1) % tabs.length;
+      else if (evt.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      if (next === null) return;
+      evt.preventDefault();
+      setTab(tabs[next].getAttribute("data-web-tab"));
+      tabs[next].focus();
+    });
+  }
+  setTab(params.get("tab") || "viewport");
+}
+
+initWebTabs();
+
+bootOwoEngine()
+  .then((res) => {
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = String(val);
+    };
+    setText("wasm-backend", res.backend);
+    setText("wasm-url", res.wasmUrl);
+    setText("wasm-state-hash", res.api.stateHashHex().slice(0, 16));
+    setText("wasm-chain-hash", res.api.chainHashHex().slice(0, 16));
+  })
+  .catch((err) => {
+    const status = document.getElementById("owo-boot-status");
+    if (status) {
+      const detail =
+        err && typeof err.message === "string" && err.message
+          ? err.message
+          : "WASM module unavailable";
+      status.textContent = `OwO Engine — Unable to start WebAssembly runtime (${detail}). Build the WASM bundle before opening.`;
+      status.hidden = false;
+    }
+  });

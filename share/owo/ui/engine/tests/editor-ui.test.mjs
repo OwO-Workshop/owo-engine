@@ -114,15 +114,10 @@ test('tier2: all 9 OwO themes pass layout token and WCAG AA contrast checks', ()
   assert.equal(themesJson.presets.length, 9);
   assert.equal(core.OWO_THEMES.length, 9);
 
-  // Every theme in themes.json is selectable in index.html and passes AA contrast (>= 4.5:1)
+  // Every theme in themes.json is registered in core.OWO_THEMES and passes AA contrast (>= 4.5:1)
   // for primary text on window, panel, and surface backgrounds.
   for (const preset of themesJson.presets) {
     assert.ok(core.OWO_THEMES.includes(preset.id), `missing preset ${preset.id} in OWO_THEMES`);
-    assert.match(
-      html,
-      new RegExp(`value="${preset.id}"`),
-      `theme selector missing option for ${preset.id}`
-    );
 
     const c = preset.colors;
     for (const bgKey of ['bg_window', 'bg_panel', 'bg_surface']) {
@@ -695,10 +690,10 @@ test('tier1: UI-STD static hygiene for editor UI and WASM boot shell', () => {
   assert.doesNotMatch(webHtml, /<style\b/i, 'WASM index.html must have zero inline <style>');
   assert.match(webHtml, /<meta\s+name="color-scheme"\s+content="dark"/i);
   assert.match(webHtml, /id="owo-canvas"[^>]*aria-label="OwO Engine Viewport"/);
-  assert.match(webCss, /background:\s*#101113/i);
+  assert.match(webCss, /background:\s*var\(--bg-window,\s*var\(--owo-bg-window,\s*#101113\)\)/i);
   assert.match(webBoot, /import\s*\{\s*bootOwoEngine\s*\}\s*from\s*["']\.\/loader\.js["']/);
 
-  // Canonical top-right product badge & zero UI-kit collisions
+  // Canonical product badge & zero UI-kit collisions
   assert.doesNotMatch(editorHtml, /owo-brand-mark/, 'legacy .owo-brand-mark must be removed');
   assert.doesNotMatch(editorCss, /\.owo-brand-mark\b/, 'legacy .owo-brand-mark CSS must be removed');
   assert.doesNotMatch(editorCss, /\.owo-approval-actions\b/, '.owo-approval-actions must not collide with owo-ui.css');
@@ -706,8 +701,35 @@ test('tier1: UI-STD static hygiene for editor UI and WASM boot shell', () => {
   assert.match(editorHtml, /class="owo-product-badge"/);
   assert.match(editorHtml, /src="\.\/assets\/product-icons\/svg\/owo-engine\.svg"/);
   assert.match(editorHtml, /class="owo-gate-triggers"/);
-  assert.match(editorHtml, /class="owo-segmented"/);
-  assert.match(editorHtml, /class="owo-stage-overlay-bottom"/);
+
+  // UI-OVERHAUL (#113): embedded chrome contract, single 32px 4-tab bar, no Hierarchy/Inspector/double tabs
+  assert.match(editorHtml, /<header\s+class="owo-topbar"/);
+  assert.match(editorCss, /html\[data-owo-embedded="true"\]\s+\.owo-topbar\s*\{[^}]*display:\s*none/);
+  assert.match(editorCss, /\.owo-subnav\s*\{[^}]*height:\s*32px/);
+  assert.match(editorHtml, /role="tablist"/);
+  assert.equal((editorHtml.match(/role="tablist"/g) || []).length, 1, 'exactly one tablist (no double tab bar)');
+  for (const label of ['3D Viewport', 'Scripts', 'Shaders', 'WASM']) {
+    assert.ok(editorHtml.includes(label), `editor index.html missing tab label: ${label}`);
+    assert.ok(webHtml.includes(label), `web index.html missing tab label: ${label}`);
+  }
+  for (const forbidden of [
+    'owo-panel-hierarchy',
+    'hierarchy-list',
+    'owo-panel-inspector',
+    'inspector-fields',
+    'owo-tab-row',
+    'data-browser-tab',
+    'id="theme-select"',
+  ]) {
+    assert.ok(!editorHtml.includes(forbidden), `editor index.html must not contain legacy ${forbidden}`);
+  }
+
+  assert.match(webHtml, /<header\s+class="owo-topbar"/);
+  assert.match(webCss, /html\[data-owo-embedded="true"\]\s+\.owo-topbar\s*\{[^}]*display:\s*none/);
+  assert.match(webCss, /\.owo-subnav\s*\{[^}]*height:\s*32px/);
+  assert.equal((webHtml.match(/role="tablist"/g) || []).length, 1, 'web shell must have exactly one tablist');
+  assert.ok(!webHtml.includes('owo-panel-hierarchy'), 'web shell must not contain Hierarchy pane');
+  assert.ok(!webHtml.includes('owo-panel-inspector'), 'web shell must not contain Inspector pane');
 
   // Active button hover contrast >= 4.5:1 across all 9 themes in themes.css
   const themesCss = fs.readFileSync(path.join(REPO_ROOT, '.owo-spec/themes/themes.css'), 'utf8');
