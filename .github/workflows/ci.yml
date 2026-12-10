@@ -81,6 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fetch --locked --target wasm32-unknown-unknown
+          cargo fetch --manifest-path games/sxs-sandbox/Cargo.toml --locked --target wasm32-unknown-unknown
       - name: Run root CI orchestrator (./ci.sh)
         run: |
           set -euo pipefail
@@ -125,6 +126,46 @@ jobs:
           name: phys06-soak-${{ matrix.target }}
           path: phys06-soak-${{ matrix.target }}.json
           retention-days: 1
+      - name: Build and validate dual-WASM static web-only bundle (GAME-05/GAME-06)
+        run: |
+          set -euo pipefail
+          ./scripts/build-sxs-web-dist.sh "sxs-web-dist-${{ matrix.target }}"
+          rm -rf "sxs-web-dist-${{ matrix.target }}"
+      - name: Verify frozen 4-biome golden .tape corpus on native target (GAME-06)
+        env:
+          TARGET: ${{ matrix.target }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path games/sxs-sandbox/Cargo.toml --locked --release --bin sxs_golden -- \
+            --verify-dir tests/golden/sxs \
+            --target "$TARGET" \
+            --backend "$BACKEND" \
+            --out "game06-golden-${TARGET}.json"
+      - name: Record 1M-tick autonomous SxS agent fuzzing soak payload on native target (GAME-06)
+        env:
+          TARGET: ${{ matrix.target }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path games/sxs-sandbox/Cargo.toml --locked --release --bin sxs_golden -- \
+            --soak \
+            --ticks 1000000 \
+            --target "$TARGET" \
+            --backend "$BACKEND" \
+            --out "game06-soak-${TARGET}.json"
+      - name: Upload 4-biome golden .tape parity artifact (GAME-06)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: game06-golden-${{ matrix.target }}
+          path: game06-golden-${{ matrix.target }}.json
+          retention-days: 1
+      - name: Upload 1M-tick autonomous SxS soak parity artifact (GAME-06)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: game06-soak-${{ matrix.target }}
+          path: game06-soak-${{ matrix.target }}.json
+          retention-days: 1
 
   wasm32-wasmtime-parity:
     name: CI (wasm32 + wasmtime bit-exact parity)
@@ -143,6 +184,8 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo fetch --locked --target wasm32-unknown-unknown
+          cargo fetch --manifest-path games/sxs-sandbox/Cargo.toml --locked
+          cargo fetch --manifest-path games/sxs-sandbox/Cargo.toml --locked --target wasm32-unknown-unknown
       - name: Download host target parity artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -154,6 +197,18 @@ jobs:
         with:
           pattern: phys06-soak-*
           path: phys06-soak-artifacts
+          merge-multiple: true
+      - name: Download 4-biome golden .tape parity artifacts (GAME-06)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: game06-golden-*
+          path: game06-golden-artifacts
+          merge-multiple: true
+      - name: Download 1M-tick autonomous SxS soak parity artifacts (GAME-06)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: game06-soak-*
+          path: game06-soak-artifacts
           merge-multiple: true
       - name: Execute shipped .wasm in wasmtime and assert bit-exact parity across aarch64-macos, x86_64-linux, and wasm32
         run: |
@@ -173,3 +228,13 @@ jobs:
             --soak \
             --ticks 1000000 \
             --compare-artifacts phys06-soak-artifacts
+      - name: Execute GAME-06 4-biome golden .tape corpus & 1M-tick autonomous SxS soak in wasmtime (3-way bit-exact parity)
+        run: |
+          set -euo pipefail
+          python3 scripts/run-game06-verification.py \
+            --runtime wasmtime \
+            --offline \
+            --golden-dir tests/golden/sxs \
+            --soak-ticks 1000000 \
+            --compare-golden-artifacts game06-golden-artifacts \
+            --compare-soak-artifacts game06-soak-artifacts
