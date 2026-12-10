@@ -688,9 +688,12 @@ impl SxsSandboxSession {
             populate_sxs_query_view_with_target(w, first_cp, b);
         });
         let init_report = runtime.dispatch_hook(&HookInvocation::Init, &init_query)?;
+        let mut init_faults: u32 = 0;
         for stamped in init_report.commands.iter() {
-            if stamped.command.kind == CMD_SET_TUNING {
-                let _ = apply_sxs_tuning_payload(&stamped.command.payload, &mut config);
+            if stamped.command.kind == CMD_SET_TUNING
+                && !apply_sxs_tuning_payload(&stamped.command.payload, &mut config)
+            {
+                init_faults = init_faults.saturating_add(1);
             }
         }
         world.apply_command_batch(&init_report.commands);
@@ -713,7 +716,7 @@ impl SxsSandboxSession {
         };
 
         let driver = SimDriver::new(world, initial_input)?;
-        let hud = SxsHudTelemetry::from_committed(driver.world(), driver.chain_hash(), 0);
+        let hud = SxsHudTelemetry::from_committed(driver.world(), driver.chain_hash(), init_faults);
 
         Ok(Self {
             driver,
@@ -724,7 +727,7 @@ impl SxsSandboxSession {
             pending_mode: None,
             pending_init_commands: CommandBatch::default(),
             pending_checkpoint_event: None,
-            cumulative_script_faults: 0,
+            cumulative_script_faults: init_faults,
             hud,
         })
     }
@@ -1004,8 +1007,10 @@ impl SxsSandboxSession {
 
     fn apply_tuning_commands(&mut self, batch: &CommandBatch) {
         for stamped in batch.iter() {
-            if stamped.command.kind == CMD_SET_TUNING {
-                let _ = apply_sxs_tuning_payload(&stamped.command.payload, &mut self.config);
+            if stamped.command.kind == CMD_SET_TUNING
+                && !apply_sxs_tuning_payload(&stamped.command.payload, &mut self.config)
+            {
+                self.cumulative_script_faults = self.cumulative_script_faults.saturating_add(1);
             }
         }
     }

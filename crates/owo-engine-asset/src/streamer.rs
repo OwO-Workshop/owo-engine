@@ -561,16 +561,14 @@ impl AssetStreamer {
             })
             .collect();
 
+        let mut active_in_flight = 0usize;
         for (id, handle, failures) in in_flight_ids {
-            let _ = self.poll_fetch_entry(id, handle, failures, now_us, fetcher, &mut report);
+            if self.poll_fetch_entry(id, handle, failures, now_us, fetcher, &mut report) {
+                active_in_flight += 1;
+            }
         }
 
         // 3. Dispatch new fetches in strict priority order up to `max_in_flight`.
-        let mut active_in_flight = self
-            .entries
-            .values()
-            .filter(|e| matches!(e, ChunkEntry::InFlight { .. }))
-            .count();
 
         if active_in_flight < self.config.max_in_flight {
             let mut candidates: Vec<ChunkPriority> = self

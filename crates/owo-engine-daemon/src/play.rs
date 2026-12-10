@@ -329,14 +329,16 @@ impl PlaySessionStore {
         let mut guard = lock_unpoisoned(&self.inner);
         let drained = std::mem::take(&mut guard.sessions);
         for (id, s) in drained {
-            let _ = guard.emit_event(
+            if let Err(err) = guard.emit_event(
                 &id,
                 PlayEventKind::SessionClosed,
                 s.driver.tick_count(),
                 s.driver.state_hash(),
                 s.driver.chain_hash(),
                 Some("daemon_shutdown".into()),
-            );
+            ) {
+                eprintln!("owo-engined: SessionClosed emit failed for {id}: {err:?}");
+            }
         }
     }
 }
@@ -776,7 +778,7 @@ pub(crate) fn op_play_rewind(
         state_hash,
         chain_hash,
         rewind_count,
-        event_seq,
+        mut event_seq,
         maybe_tape,
     ) = {
         let mut guard = lock_unpoisoned(&state.play_sessions.inner);
@@ -911,14 +913,13 @@ pub(crate) fn op_play_rewind(
         "chain_hash".into(),
         Value::String(hex_encode_32(&chain_hash)),
     );
-    out.insert("event_seq".into(), Value::from(event_seq));
 
     if let Some(tape) = maybe_tape {
         let dest_pair = resolved_tape_dest.as_ref().map(|(r, p)| (*r, p.as_path()));
         let export_info = export_tape_payload(&tape, dest_pair, false, state_hash, chain_hash)?;
         if let Some((rel, _)) = resolved_tape_dest {
             let mut guard = lock_unpoisoned(&state.play_sessions.inner);
-            let _ = guard.emit_event(
+            event_seq = guard.emit_event(
                 session_id,
                 PlayEventKind::TapeExported,
                 to_tick,
@@ -929,6 +930,7 @@ pub(crate) fn op_play_rewind(
         }
         out.insert("tape_export".into(), export_info);
     }
+    out.insert("event_seq".into(), Value::from(event_seq));
 
     Ok(out)
 }
@@ -948,18 +950,13 @@ fn export_tape_payload(
     })?;
     let digest = bytes_digest_hex(&encoded);
 
-    let mut info = Map::new();
-    info.insert("ticks".into(), Value::from(tape.header().total_ticks));
-    info.insert("tape_bytes".into(), Value::from(encoded.len() as u64));
-    info.insert("digest".into(), Value::String(digest));
-    info.insert(
-        "state_hash".into(),
-        Value::String(hex_encode_32(&state_hash)),
-    );
-    info.insert(
-        "chain_hash".into(),
-        Value::String(hex_encode_32(&chain_hash)),
-    );
+    let mut info = Map::from_iter([
+        ("ticks".into(), Value::from(tape.header().total_ticks)),
+        ("tape_bytes".into(), Value::from(encoded.len() as u64)),
+        ("digest".into(), Value::String(digest)),
+        ("state_hash".into(), hex_encode_32(&state_hash).into()),
+        ("chain_hash".into(), hex_encode_32(&chain_hash).into()),
+    ]);
 
     if let Some((rel, dest)) = dest_pair {
         write_artifact_bytes(dest, &encoded, 0o600)?;

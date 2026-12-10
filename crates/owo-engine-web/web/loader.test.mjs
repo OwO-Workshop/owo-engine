@@ -188,4 +188,23 @@ function createMockWasmInstance() {
   assert.equal(result.wasmUrl, "./game_webgl.wasm");
 }
 
-console.log("loader.test.mjs: PASS (4/4 dual-WASM direct-instantiate scenarios)");
+// 5. Fail-closed WASM import allowlist: unexpected import triggers LinkError
+{
+  // Minimal valid WASM module: (module (import "evil" "fn" (func)))
+  const rogueWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x02, 0x0b, 0x01, 0x04, 0x65, 0x76, 0x69, 0x6c, 0x02, 0x66, 0x6e, 0x00, 0x00,
+  ]);
+  await assert.rejects(
+    () =>
+      bootOwoEngine({
+        navigator: {},
+        location: {},
+        fetch: async () => ({ ok: true, arrayBuffer: async () => rogueWasm.buffer }),
+      }),
+    (err) => err instanceof TypeError || err instanceof WebAssembly.LinkError,
+  );
+}
+
+console.log("loader.test.mjs: PASS (5/5 dual-WASM direct-instantiate scenarios)");
