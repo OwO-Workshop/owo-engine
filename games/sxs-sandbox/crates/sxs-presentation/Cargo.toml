@@ -12,6 +12,7 @@ owo-engine-asset = { path = "../../../../crates/owo-engine-asset" }
 owo-engine-audio = { path = "../../../../crates/owo-engine-audio" }
 owo-engine-math = { path = "../../../../crates/owo-engine-math" }
 owo-engine-render = { path = "../../../../crates/owo-engine-render" }
+owo-engine-web = { path = "../../../../crates/owo-engine-web" }
 sxs-sandbox = { path = "../.." }
 
 [dev-dependencies]
