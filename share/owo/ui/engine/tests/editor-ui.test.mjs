@@ -383,9 +383,10 @@ test('tier2 (EDIT-03): Live Agent Mirror edits, play_* ticks, Cmd+Z undo, and se
   assert.equal(session.state.mirror.agentCamera.position_bits[0], 3 * 65536);
   assert.equal(session.selectedEntity().transform.position.x_bits, 3 * 65536);
 
-  // Human Cmd+Z reverts agent edit cleanly.
+  // Human Cmd+Z reverts agent edit cleanly and refreshes agent_camera.
   assert.equal(await session.undo(), true);
   assert.equal(session.selectedEntity().transform.position.x_bits, origX);
+  assert.equal(session.state.mirror.agentCamera.position_bits[0], origX);
 
   // Agent drives via play_* -> instant human takeover hands off InputSnapshot seamlessly.
   session.releaseToAgent('agent_driver');
@@ -436,6 +437,9 @@ test('tier3 (EDIT-03): PIE stop restores exact pre-play hash in <1 ms and Edit-a
   assert.equal(parity.matches, true);
   assert.equal(parity.final_state_hash, resim.final_state_hash);
   assert.equal(parity.final_chain_hash, resim.final_chain_hash);
+  // Cursor parity also holds when seeked mid-timeline.
+  scrubber.seek(15);
+  assert.equal(scrubber.verifyHeadlessParity().matches, true);
 });
 
 test('tier4 (EDIT-03): fuzz concurrent takeover, Cmd+Z undo, scrubber scrubbing, and live MCP mutations', async () => {
@@ -481,7 +485,10 @@ test('tier4 (EDIT-03): fuzz concurrent takeover, Cmd+Z undo, scrubber scrubbing,
       if (session.state.mirror.owner.owner === 'human') {
         assert.throws(() => session.applyAgentPlayTick('agent_fuzz', playTick, inp, 'd'.repeat(64)));
       } else {
-        session.applyAgentPlayTick('agent_fuzz', playTick, inp, 'd'.repeat(64));
+        const cam = (r & 16) !== 0
+          ? { entity_id: (r & 32) !== 0 ? 'nonexistent_entity' : 'hero_sxs', position_bits: [0, 0, 0], yaw_bam: 0 }
+          : null;
+        session.applyAgentPlayTick('agent_fuzz', playTick, inp, 'd'.repeat(64), cam);
         assert.equal(session.state.mirror.playTick, playTick);
       }
     } else {

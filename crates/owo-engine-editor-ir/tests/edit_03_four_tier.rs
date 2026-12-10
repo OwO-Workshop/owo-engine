@@ -195,6 +195,11 @@ fn tier1_pie_state_machine_and_plus_minus_tick_stepping() {
     assert_eq!(restore.restored_tick, 0);
     assert_eq!(restore.restored_state_hash, summary.pre_play_state_hash);
     assert_eq!(restore.ticks_elapsed_before_stop, 2);
+
+    // Post-stop operations must fail closed with NotInPie.
+    assert_eq!(pie.step_forward(inp1), Err(DeterminismError::NotInPie));
+    assert_eq!(pie.step_backward(), Err(DeterminismError::NotInPie));
+    assert_eq!(pie.stop_and_restore(), Err(DeterminismError::NotInPie));
 }
 
 #[test]
@@ -383,7 +388,7 @@ fn tier2_live_agent_mirror_edits_play_cmd_z_undo_and_seamless_takeover() {
         moved_transform
     );
 
-    // 2. Human Cmd+Z reverts agent edit cleanly to exact pre-edit transform.
+    // 2. Human Cmd+Z reverts agent edit cleanly to exact pre-edit transform and refreshes agent_camera.
     mirror.human_undo().expect("human Cmd+Z undo");
     let restored = mirror
         .scene()
@@ -394,6 +399,8 @@ fn tier2_live_agent_mirror_edits_play_cmd_z_undo_and_seamless_takeover() {
     assert_eq!(restored.transform.position.x_bits, 0);
     assert_eq!(restored.transform.position.z_bits, 0);
     assert_eq!(restored.transform.yaw_bam, 0);
+    assert_eq!(mirror.agent_camera().position_bits, [0, 0, 0]);
+    assert_eq!(mirror.agent_camera().yaw_bam, 0);
 
     // 3. Agent drives via play_* -> mirrored live until instant human takeover.
     mirror
@@ -571,7 +578,20 @@ fn tier4_fuzz_concurrent_takeover_undo_scrubber_and_mcp_mutations() {
                     ((r >> 24) as i16).clamp(-32_767, 32_767),
                 );
                 let hash = [(step & 0xFF) as u8; 32];
-                let res = mirror.apply_agent_play_tick("agent_fuzz", play_tick, inp, hash, None);
+                let cam = if (r & 16) != 0 {
+                    Some(AgentCameraFocus {
+                        entity_id: Some(if (r & 32) != 0 {
+                            "nonexistent_entity".to_string()
+                        } else {
+                            "hero_sxs".to_string()
+                        }),
+                        position_bits: [0, 0, 0],
+                        yaw_bam: 0,
+                    })
+                } else {
+                    None
+                };
+                let res = mirror.apply_agent_play_tick("agent_fuzz", play_tick, inp, hash, cam);
                 match mirror.owner() {
                     ControlOwner::Human => assert_eq!(res, Err(MirrorError::HumanHasControl)),
                     ControlOwner::Agent { .. } => {

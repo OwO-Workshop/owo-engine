@@ -209,7 +209,6 @@ pub struct PieSession {
     snapshot_capacity: usize,
     pre_play_snapshot: Option<Snapshot<BakedWorld>>,
     pre_play_state_hash: Option<[u8; 32]>,
-    map_hash: [u8; 32],
     driver: Option<SimDriver<BakedWorld>>,
     snapshots: SnapshotRing<BakedWorld>,
     inputs: Vec<BakedInput>,
@@ -224,7 +223,6 @@ impl PieSession {
             snapshot_capacity,
             pre_play_snapshot: None,
             pre_play_state_hash: None,
-            map_hash: [0u8; 32],
             driver: None,
             snapshots,
             inputs: Vec::new(),
@@ -289,7 +287,6 @@ impl PieSession {
         self.snapshots.push(pre_snap)?;
         self.pre_play_snapshot = Some(pre_snap);
         self.pre_play_state_hash = Some(pre_hash);
-        self.map_hash = baked.map_hash;
         self.driver = Some(driver);
         self.inputs.clear();
         self.mode = PieMode::Playing;
@@ -321,6 +318,9 @@ impl PieSession {
 
     /// Advance PIE by `+1` deterministic tick and record its snapshot for `-1` stepping.
     pub fn step_forward(&mut self, input: BakedInput) -> Result<TickReceipt, DeterminismError> {
+        if self.mode == PieMode::Stopped {
+            return Err(DeterminismError::NotInPie);
+        }
         let Some(driver) = self.driver.as_mut() else {
             return Err(DeterminismError::NotInPie);
         };
@@ -339,6 +339,9 @@ impl PieSession {
 
     /// Rewind PIE by `-1` tick using the bounded `SnapshotRing`, truncating the future tick.
     pub fn step_backward(&mut self) -> Result<TickReceipt, DeterminismError> {
+        if self.mode == PieMode::Stopped {
+            return Err(DeterminismError::NotInPie);
+        }
         let Some(driver) = self.driver.as_mut() else {
             return Err(DeterminismError::NotInPie);
         };
@@ -373,6 +376,9 @@ impl PieSession {
 
     /// Stop PIE and restore the exact pre-play POD `BakedWorld` snapshot (`<1 ms`).
     pub fn stop_and_restore(&mut self) -> Result<PieRestoreReport, DeterminismError> {
+        if self.mode == PieMode::Stopped {
+            return Err(DeterminismError::NotInPie);
+        }
         let Some(driver) = self.driver.as_mut() else {
             return Err(DeterminismError::NotInPie);
         };
@@ -697,6 +703,62 @@ impl WorldDiff for BakedWorld {
                             field: "yaw_bam",
                             expected: le.yaw_bam.to_string(),
                             actual: re.yaw_bam.to_string(),
+                        });
+                    }
+                    if le.scale_x != re.scale_x {
+                        out.push(FieldDiff {
+                            system: "transform",
+                            field: "scale_x",
+                            expected: le.scale_x.to_string(),
+                            actual: re.scale_x.to_string(),
+                        });
+                    }
+                    if le.scale_y != re.scale_y {
+                        out.push(FieldDiff {
+                            system: "transform",
+                            field: "scale_y",
+                            expected: le.scale_y.to_string(),
+                            actual: re.scale_y.to_string(),
+                        });
+                    }
+                    if le.scale_z != re.scale_z {
+                        out.push(FieldDiff {
+                            system: "transform",
+                            field: "scale_z",
+                            expected: le.scale_z.to_string(),
+                            actual: re.scale_z.to_string(),
+                        });
+                    }
+                    if le.collider_half_extents != re.collider_half_extents {
+                        out.push(FieldDiff {
+                            system: "collider",
+                            field: "half_extents",
+                            expected: format!("{:?}", le.collider_half_extents),
+                            actual: format!("{:?}", re.collider_half_extents),
+                        });
+                    }
+                    if le.id_hash != re.id_hash {
+                        out.push(FieldDiff {
+                            system: "entity",
+                            field: "id_hash",
+                            expected: hex_encode_32(&le.id_hash),
+                            actual: hex_encode_32(&re.id_hash),
+                        });
+                    }
+                    if le.mesh_hash != re.mesh_hash {
+                        out.push(FieldDiff {
+                            system: "mesh",
+                            field: "mesh_hash",
+                            expected: hex_encode_32(&le.mesh_hash),
+                            actual: hex_encode_32(&re.mesh_hash),
+                        });
+                    }
+                    if le.script_hash != re.script_hash {
+                        out.push(FieldDiff {
+                            system: "script",
+                            field: "script_hash",
+                            expected: hex_encode_32(&le.script_hash),
+                            actual: hex_encode_32(&re.script_hash),
                         });
                     }
                     if le.flags != re.flags {

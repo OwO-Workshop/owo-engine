@@ -235,7 +235,8 @@ impl AgentMirrorSession {
     }
 
     fn refresh_agent_selection(&mut self, hinted_entity: Option<String>) {
-        if let Some(id) = hinted_entity
+        let target_id = hinted_entity.or_else(|| self.agent_selected_entity.clone());
+        if let Some(id) = target_id
             && let Some(ent) = self.bus.scene().entities.iter().find(|e| e.id == id)
         {
             self.agent_selected_entity = Some(id.clone());
@@ -250,13 +251,8 @@ impl AgentMirrorSession {
             };
             return;
         }
-        // Clear stale selection if the entity was despawned or undone.
-        if let Some(ref cur) = self.agent_selected_entity
-            && !self.bus.scene().entities.iter().any(|e| &e.id == cur)
-        {
-            self.agent_selected_entity = None;
-            self.agent_camera.entity_id = None;
-        }
+        self.agent_selected_entity = None;
+        self.agent_camera.entity_id = None;
     }
 
     /// Apply a live MCP agent scene edit through the shared [`EditorBus`] so human `Cmd+Z`
@@ -393,10 +389,14 @@ impl AgentMirrorSession {
         self.play_tick = tick;
         self.last_input = input;
         self.play_state_hash = state_hash;
-        if let Some(cam) = camera {
-            if let Some(ref eid) = cam.entity_id {
-                self.agent_selected_entity = Some(eid.clone());
-            }
+        if let Some(mut cam) = camera {
+            let valid_id = cam
+                .entity_id
+                .as_ref()
+                .filter(|eid| self.bus.scene().entities.iter().any(|e| &e.id == *eid))
+                .cloned();
+            cam.entity_id = valid_id.clone();
+            self.agent_selected_entity = valid_id;
             self.agent_camera = cam;
         }
         let seq = self.record_activity(

@@ -807,6 +807,9 @@
 
     function stepForward(input) {
       if (pie.mode === 'stopped') throw new Error('PIE session not active');
+      if (pie.inputs.length >= MAX_SCRUBBER_TICKS) {
+        throw new Error(`PIE timeline exceeds ${MAX_SCRUBBER_TICKS} ticks`);
+      }
       const normalized = {
         move_x: Math.trunc(Number(input && input.move_x) || 0),
         move_z: Math.trunc(Number(input && input.move_z) || 0),
@@ -863,6 +866,7 @@
       pie.tick = 0;
       pie.currentScene = restoredScene;
       pie.currentHash = restoredHash;
+      pie.chainHash = chainStepHash('0'.repeat(64), 0, restoredHash);
       pie.snapshots = [];
       pie.inputs = [];
       if (typeof applyScene === 'function') applyScene(restoredScene);
@@ -937,6 +941,8 @@
       state.currentScene = cur;
       state.stateHash = h;
       state.chainHash = c;
+      state.finalStateHash = h;
+      state.finalChainHash = c;
     }
 
     simulateAll();
@@ -1013,18 +1019,24 @@
       let cur = JSON.parse(baseJson);
       let h = baseHash;
       let c = baseChain;
+      let cursorH = state.cursorTick === 0 ? h : null;
+      let cursorC = state.cursorTick === 0 ? c : null;
       for (let i = 0; i < state.inputs.length; i += 1) {
         cur = stepSceneDeterministic(cur, state.inputs[i]);
         h = computeSceneHashHex(cur);
         c = chainStepHash(c, i + 1, h);
+        if (i + 1 === state.cursorTick) {
+          cursorH = h;
+          cursorC = c;
+        }
       }
+      const finalMatches = h === state.finalStateHash && c === state.finalChainHash;
+      const cursorMatches = cursorH === state.stateHash && cursorC === state.chainHash;
       return {
         ticks_verified: state.inputs.length,
         final_state_hash: h,
         final_chain_hash: c,
-        matches:
-          state.cursorTick !== state.totalTicks ||
-          (h === state.stateHash && c === state.chainHash),
+        matches: finalMatches && cursorMatches,
       };
     }
 
@@ -1276,8 +1288,9 @@
     }
 
     function refreshAgentSelection(hintedEntityId) {
-      if (hintedEntityId) {
-        const ent = state.scene.entities.find((e) => e.id === hintedEntityId);
+      const targetId = hintedEntityId || state.mirror.agentSelectedEntityId;
+      if (targetId) {
+        const ent = state.scene.entities.find((e) => e.id === targetId);
         if (ent) {
           state.mirror.agentSelectedEntityId = ent.id;
           state.mirror.agentCamera = {
@@ -1292,13 +1305,8 @@
           return;
         }
       }
-      if (
-        state.mirror.agentSelectedEntityId &&
-        !state.scene.entities.some((e) => e.id === state.mirror.agentSelectedEntityId)
-      ) {
-        state.mirror.agentSelectedEntityId = null;
-        state.mirror.agentCamera.entity_id = null;
-      }
+      state.mirror.agentSelectedEntityId = null;
+      state.mirror.agentCamera.entity_id = null;
     }
 
     function applyLocalCommand(cmd, serverRevision) {
@@ -1372,9 +1380,13 @@
         state.mirror.playStateHash = stateHash;
       }
       if (camera && typeof camera === 'object') {
-        if (camera.entity_id) state.mirror.agentSelectedEntityId = camera.entity_id;
+        const validEntity =
+          camera.entity_id && state.scene.entities.some((e) => e.id === camera.entity_id)
+            ? camera.entity_id
+            : null;
+        state.mirror.agentSelectedEntityId = validEntity;
         state.mirror.agentCamera = {
-          entity_id: camera.entity_id || null,
+          entity_id: validEntity,
           position_bits: Array.isArray(camera.position_bits)
             ? camera.position_bits.slice(0, 3).map((v) => Math.trunc(Number(v) || 0))
             : [0, 0, 0],

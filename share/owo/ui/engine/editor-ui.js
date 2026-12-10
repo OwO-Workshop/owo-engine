@@ -34,6 +34,7 @@
       gizmoReadout: document.getElementById('gizmo-readout'),
       inspectorFields: document.getElementById('inspector-fields'),
       inspectorSchemaRef: document.getElementById('inspector-schema-ref'),
+      approvalModalHost: document.getElementById('approval-modal-host'),
       approvalHost: document.getElementById('approval-card-host'),
       hudTick: document.getElementById('hud-tick'),
       hudEntities: document.getElementById('hud-entities'),
@@ -61,7 +62,9 @@
       });
     }
     const scrubber = core.createReplayScrubber(session.state.scene, defaultTimeline);
+    let cachedParity = scrubber.verifyHeadlessParity();
     let lastBisectView = null;
+    let activeModalApprovalId = null;
 
     function notify(msg, kind) {
       if (owoUI && typeof owoUI.toast === 'function') {
@@ -311,9 +314,8 @@
         el.scrubberTickReadout.textContent = `${scrubber.state.cursorTick} / ${scrubber.state.totalTicks}`;
       }
       if (el.scrubberParityChip) {
-        const parity = scrubber.verifyHeadlessParity();
-        el.scrubberParityChip.textContent = parity.matches
-          ? `Parity: exact (${parity.final_chain_hash.slice(0, 8)})`
+        el.scrubberParityChip.textContent = cachedParity.matches
+          ? `Parity: exact (${cachedParity.final_chain_hash.slice(0, 8)})`
           : 'Parity: diverged';
       }
       if (el.bisectDiffView) {
@@ -322,24 +324,30 @@
           const hint = document.createElement('span');
           hint.textContent = 'Run Bisect to localize earliest divergent tick and field diffs.';
           el.bisectDiffView.appendChild(hint);
-        } else if (!lastBisectView.diverged) {
-          const ok = document.createElement('span');
-          ok.textContent = `Identical across ${lastBisectView.total_ticks} ticks (${lastBisectView.probes}/${lastBisectView.max_probes} probes).`;
-          el.bisectDiffView.appendChild(ok);
         } else {
-          const hdr = document.createElement('span');
-          hdr.textContent = `Diverged @ tick ${lastBisectView.divergent_tick} (${lastBisectView.probes}/${lastBisectView.max_probes} probes)`;
-          el.bisectDiffView.appendChild(hdr);
-          for (const d of lastBisectView.diffs) {
-            const row = document.createElement('div');
-            row.className = 'owo-bisect-row';
-            const left = document.createElement('span');
-            left.textContent = `${d.system}.${d.field}`;
-            const right = document.createElement('span');
-            right.textContent = `${d.expected} -> ${d.actual}`;
-            row.appendChild(left);
-            row.appendChild(right);
-            el.bisectDiffView.appendChild(row);
+          const isDiverged =
+            typeof lastBisectView.diverged === 'boolean'
+              ? lastBisectView.diverged
+              : lastBisectView.outcome === 'diverged';
+          if (!isDiverged) {
+            const ok = document.createElement('span');
+            ok.textContent = `Identical across ${lastBisectView.total_ticks} ticks (${lastBisectView.probes}/${lastBisectView.max_probes} probes).`;
+            el.bisectDiffView.appendChild(ok);
+          } else {
+            const hdr = document.createElement('span');
+            hdr.textContent = `Diverged @ tick ${lastBisectView.divergent_tick} (${lastBisectView.probes}/${lastBisectView.max_probes} probes)`;
+            el.bisectDiffView.appendChild(hdr);
+            for (const d of lastBisectView.diffs || []) {
+              const row = document.createElement('div');
+              row.className = 'owo-bisect-row';
+              const left = document.createElement('span');
+              left.textContent = `${d.system}.${d.field}`;
+              const right = document.createElement('span');
+              right.textContent = `${d.expected} -> ${d.actual}`;
+              row.appendChild(left);
+              row.appendChild(right);
+              el.bisectDiffView.appendChild(row);
+            }
           }
         }
       }
@@ -390,7 +398,7 @@
           meta.textContent = `${card.approval_id.slice(0, 18)} · ${card.scope}`;
           box.appendChild(title);
           box.appendChild(meta);
-          if (card.status === 'pending') {
+          if (card.status === 'pending' && card.approval_id !== activeModalApprovalId) {
             const actions = document.createElement('div');
             actions.className = 'owo-approval-card-actions';
             const approveBtn = document.createElement('button');
@@ -399,18 +407,19 @@
             approveBtn.textContent = 'Approve';
             approveBtn.addEventListener('click', async () => {
               try {
-                session.approvals.approve(card.approval_id);
-                session.approvals.consume(card.approval_id, card.action);
                 if (rpcCall) {
                   await rpcCall(`/api/svc/engine/owo_engine_${card.action}`, {
                     approved: true,
                     approval_id: card.approval_id,
                   });
                 }
+                session.approvals.approve(card.approval_id);
+                session.approvals.consume(card.approval_id, card.action);
                 notify(`Approved ${card.action}`, 'ok');
-                renderMirrorAndApprovals();
               } catch (err) {
                 notify(err.message, 'error');
+              } finally {
+                renderMirrorAndApprovals();
               }
             });
             const denyBtn = document.createElement('button');
@@ -640,32 +649,38 @@
             [`+ invoke owo_engine_${action} (requires human approval)`],
             JSON.stringify({ action })
           );
-          renderMirrorAndApprovals();
           if (owoUI && typeof owoUI.confirmApproval === 'function') {
-            const ok = await owoUI.confirmApproval({
-              title: `Approve owo_engine_${action}`,
-              badge: 'Pillar 5 prompt-user',
-              summary: card.summary,
-              scope: card.scope,
-              diffLines: card.diff_lines,
-              danger: card.danger,
-              container: el.approvalHost,
-            });
-            if (ok) {
-              session.approvals.approve(card.approval_id);
-              session.approvals.consume(card.approval_id, action);
-              if (rpcCall) {
-                await rpcCall(`/api/svc/engine/owo_engine_${action}`, {
-                  approved: true,
-                  approval_id: card.approval_id,
-                });
-              }
-            } else {
-              session.approvals.deny(card.approval_id);
-            }
+            activeModalApprovalId = card.approval_id;
             renderMirrorAndApprovals();
-            notify(ok ? `Approved ${action}` : `Denied ${action}`, ok ? 'ok' : 'warn');
+            try {
+              const ok = await owoUI.confirmApproval({
+                title: `Approve owo_engine_${action}`,
+                badge: 'Pillar 5 prompt-user',
+                summary: card.summary,
+                scope: card.scope,
+                diffLines: card.diff_lines,
+                danger: card.danger,
+                container: el.approvalModalHost || el.approvalHost,
+              });
+              if (ok) {
+                if (rpcCall) {
+                  await rpcCall(`/api/svc/engine/owo_engine_${action}`, {
+                    approved: true,
+                    approval_id: card.approval_id,
+                  });
+                }
+                session.approvals.approve(card.approval_id);
+                session.approvals.consume(card.approval_id, action);
+              } else {
+                session.approvals.deny(card.approval_id);
+              }
+              notify(ok ? `Approved ${action}` : `Denied ${action}`, ok ? 'ok' : 'warn');
+            } finally {
+              activeModalApprovalId = null;
+              renderMirrorAndApprovals();
+            }
           } else {
+            renderMirrorAndApprovals();
             notify(`Staged Pillar 5 card for ${action}`, 'ok');
           }
         } catch (err) {
@@ -760,6 +775,7 @@
         try {
           const idx = Math.min(scrubber.state.totalTicks - 1, Math.max(0, scrubber.state.cursorTick));
           scrubber.editInputAndResimulate(idx, { move_x: 16384, move_z: -8192, buttons: 1 });
+          cachedParity = scrubber.verifyHeadlessParity();
           notify(`Edited tick ${idx} and re-simulated timeline`, 'ok');
           renderPieAndScrubber();
         } catch (err) {
@@ -770,14 +786,10 @@
 
     const bisectBtn = document.getElementById('btn-run-bisect');
     if (bisectBtn) {
-      bisectBtn.addEventListener('click', async () => {
+      bisectBtn.addEventListener('click', () => {
         try {
-          if (rpcCall) {
-            lastBisectView = await rpcCall('/api/svc/engine/owo_engine_replay_bisect', {});
-          } else {
-            const faultTick = Math.max(1, Math.min(scrubber.state.totalTicks, scrubber.state.cursorTick || 24));
-            lastBisectView = scrubber.runBisect(faultTick);
-          }
+          const faultTick = Math.max(1, Math.min(scrubber.state.totalTicks, scrubber.state.cursorTick || 24));
+          lastBisectView = scrubber.runBisect(faultTick);
           renderPieAndScrubber();
         } catch (err) {
           notify(err.message, 'error');
