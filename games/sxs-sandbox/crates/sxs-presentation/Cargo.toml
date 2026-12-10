@@ -1,0 +1,18 @@
+[package]
+name = "sxs-presentation"
+description = "One-way SIM -> GPU (RNDR-02) and SIM -> Audio (RNDR-06) bridge for sxs-sandbox"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/OwO-Workshop/owo-engine"
+publish = false
+
+[dependencies]
+owo-engine-audio = { path = "../../../../crates/owo-engine-audio" }
+owo-engine-math = { path = "../../../../crates/owo-engine-math" }
+owo-engine-render = { path = "../../../../crates/owo-engine-render" }
+owo-engine-sim = { path = "../../../../crates/owo-engine-sim" }
+sxs-sandbox = { path = "../.." }
+
+[lints]
+workspace = true
