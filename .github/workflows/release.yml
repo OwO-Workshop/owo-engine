@@ -124,7 +124,12 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin, wasm32-unknown-unknown
+
+      - name: Prefetch locked wasm32-unknown-unknown crates for offline parity probes
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target wasm32-unknown-unknown
 
       - name: Run workspace tests
         run: |
