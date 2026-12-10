@@ -6,7 +6,8 @@
 //! - Bit-exact ghost `.tape` export compatible with `engine.replay_verify` and `wasm32` parity.
 //! - Live `<= 4 KiB` metadata-only `engine.play.tick` event streaming for `owo ui engine` mirroring.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Mutex, mpsc};
 
 use owo_ctl::{ErrorCode, ErrorObject};
@@ -21,7 +22,6 @@ use serde_json::{Map, Value, json};
 use crate::control::DaemonState;
 use crate::engine_ops::{capture_viewport_artifact, resolve_scoped_artifact, write_artifact_bytes};
 use crate::limits::{bytes_digest_hex, lock_unpoisoned, validate_event_payload};
-use crate::paths::DataPlaneDirs;
 
 /// Canonical `owo-ctl/v1` event topic for live play session mirroring in `owo ui engine`.
 pub const PLAY_EVENT_TOPIC: &str = "engine.play.tick";
@@ -38,9 +38,6 @@ pub const MAX_ACT_TICKS: u64 = 10_000;
 /// Maximum snapshot ring capacity per play session.
 pub const MAX_SNAPSHOT_CAPACITY: usize = 4_096;
 
-/// Maximum retained `engine.play.tick` events in the in-memory ring buffer.
-pub const MAX_RETAINED_PLAY_EVENTS: usize = 256;
-
 /// Maximum base64url inline `.tape` string length returned in `play_observe` responses.
 const MAX_INLINE_TAPE_B64_BYTES: usize = 196_608;
 
@@ -50,41 +47,6 @@ pub const MIN_AXIS_VALUE: i64 = -32_767;
 /// Maximum allowed signed stick axis value (`32767`, symmetric around `0`).
 pub const MAX_AXIS_VALUE: i64 = 32_767;
 
-/// Encodes a canonical [`InputSnapshot`] into its exact 8-byte little-endian wire layout.
-#[must_use]
-pub const fn encode_input_snapshot(snap: InputSnapshot) -> [u8; 8] {
-    let b = snap.buttons.to_le_bytes();
-    let x = snap.move_x.to_le_bytes();
-    let z = snap.move_z.to_le_bytes();
-    [b[0], b[1], b[2], b[3], x[0], x[1], z[0], z[1]]
-}
-
-/// Decodes a canonical 8-byte little-endian [`InputSnapshot`], failing closed on wrong length
-/// or out-of-range `i16::MIN` axis values.
-pub fn decode_input_snapshot(bytes: &[u8]) -> Result<InputSnapshot, ErrorObject> {
-    if bytes.len() != 8 {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            format!(
-                "canonical InputSnapshot requires exactly 8 bytes, got {}",
-                bytes.len()
-            ),
-        ));
-    }
-    let buttons = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let move_x = i16::from_le_bytes([bytes[4], bytes[5]]);
-    let move_z = i16::from_le_bytes([bytes[6], bytes[7]]);
-    if i64::from(move_x) < MIN_AXIS_VALUE || i64::from(move_z) < MIN_AXIS_VALUE {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            format!(
-                "InputSnapshot axes must be in {MIN_AXIS_VALUE}..={MAX_AXIS_VALUE} (got move_x={move_x}, move_z={move_z})"
-            ),
-        ));
-    }
-    Ok(InputSnapshot::new(buttons, move_x, move_z))
-}
-
 /// Converts a canonical [`InputSnapshot`] into the bit-identical 8-byte [`CoreParityInput`].
 #[must_use]
 pub const fn input_snapshot_to_core_parity(snap: InputSnapshot) -> CoreParityInput {
@@ -93,6 +55,12 @@ pub const fn input_snapshot_to_core_parity(snap: InputSnapshot) -> CoreParityInp
         move_x: snap.move_x,
         move_y: snap.move_z,
     }
+}
+
+/// Encodes a canonical [`InputSnapshot`] into its exact 8-byte little-endian wire layout.
+#[must_use]
+pub fn encode_input_snapshot(snap: InputSnapshot) -> [u8; 8] {
+    input_snapshot_to_core_parity(snap).to_le_bytes()
 }
 
 /// Parses and validates an [`InputSnapshot`] from `play_act` arguments (either top-level
@@ -217,7 +185,6 @@ impl PlayEventEnvelope {
 /// Single active deterministic play session backed by `SimDriver<CoreParityWorld>` and `SnapshotRing`.
 #[derive(Debug)]
 struct PlaySession {
-    session_id: String,
     seed: u64,
     map_hash: [u8; 32],
     tick_rate_hz: u16,
@@ -291,7 +258,6 @@ struct PlayStoreInner {
     sessions: BTreeMap<String, PlaySession>,
     next_session_seq: u64,
     next_event_seq: u64,
-    recent_events: VecDeque<PlayEventEnvelope>,
     subscribers: Vec<mpsc::SyncSender<PlayEventEnvelope>>,
 }
 
@@ -305,8 +271,7 @@ impl PlayStoreInner {
         chain_hash: [u8; 32],
         detail: Option<String>,
     ) -> Result<u64, ErrorObject> {
-        self.next_event_seq = self.next_event_seq.saturating_add(1);
-        let seq = self.next_event_seq;
+        let seq = self.next_event_seq.saturating_add(1);
         let env = PlayEventEnvelope {
             topic: PLAY_EVENT_TOPIC.to_owned(),
             seq,
@@ -317,13 +282,9 @@ impl PlayStoreInner {
             chain_hash: hex_encode_32(&chain_hash),
             detail,
         };
-        // Validate <= 4 KiB & zero-secret guard before storing or broadcasting.
+        // Validate <= 4 KiB & zero-secret guard before committing sequence or broadcasting.
         let _ = env.to_validated_json()?;
-
-        if self.recent_events.len() == MAX_RETAINED_PLAY_EVENTS {
-            let _ = self.recent_events.pop_front();
-        }
-        self.recent_events.push_back(env.clone());
+        self.next_event_seq = seq;
 
         self.subscribers
             .retain(|tx| match tx.try_send(env.clone()) {
@@ -357,24 +318,6 @@ impl PlaySessionStore {
         rx
     }
 
-    /// Returns retained `engine.play.tick` events with `seq > after_seq`, optionally filtered by `session_id`.
-    #[must_use]
-    pub fn recent_events(
-        &self,
-        session_id: Option<&str>,
-        after_seq: u64,
-        limit: usize,
-    ) -> Vec<PlayEventEnvelope> {
-        let guard = lock_unpoisoned(&self.inner);
-        guard
-            .recent_events
-            .iter()
-            .filter(|ev| ev.seq > after_seq && session_id.is_none_or(|id| ev.session_id == id))
-            .take(limit)
-            .cloned()
-            .collect()
-    }
-
     /// Returns the count of currently open play sessions.
     #[must_use]
     pub fn active_session_count(&self) -> usize {
@@ -384,26 +327,14 @@ impl PlaySessionStore {
     /// Closes and drops all active play sessions (invoked on clean daemon shutdown).
     pub fn close_all(&self) {
         let mut guard = lock_unpoisoned(&self.inner);
-        let ids: Vec<(String, u64, [u8; 32], [u8; 32])> = guard
-            .sessions
-            .values()
-            .map(|s| {
-                (
-                    s.session_id.clone(),
-                    s.driver.tick_count(),
-                    s.driver.state_hash(),
-                    s.driver.chain_hash(),
-                )
-            })
-            .collect();
-        guard.sessions.clear();
-        for (id, tick, sh, ch) in ids {
+        let drained = std::mem::take(&mut guard.sessions);
+        for (id, s) in drained {
             let _ = guard.emit_event(
                 &id,
                 PlayEventKind::SessionClosed,
-                tick,
-                sh,
-                ch,
+                s.driver.tick_count(),
+                s.driver.state_hash(),
+                s.driver.chain_hash(),
                 Some("daemon_shutdown".into()),
             );
         }
@@ -487,22 +418,9 @@ pub(crate) fn op_play_session_start(
             ),
         ));
     }
-    guard.next_session_seq = guard.next_session_seq.saturating_add(1);
-    let session_id = format!("play_{:08x}", guard.next_session_seq);
+    let next_seq = guard.next_session_seq.saturating_add(1);
+    let session_id = format!("play_{next_seq:08x}");
 
-    let session = PlaySession {
-        session_id: session_id.clone(),
-        seed,
-        map_hash,
-        tick_rate_hz,
-        driver,
-        snapshots,
-        history: Vec::new(),
-        rewind_count: 0,
-        branch_count: 0,
-        just_rewound: false,
-    };
-    guard.sessions.insert(session_id.clone(), session);
     let event_seq = guard.emit_event(
         &session_id,
         PlayEventKind::SessionStarted,
@@ -513,6 +431,21 @@ pub(crate) fn op_play_session_start(
             "seed={seed} hz={tick_rate_hz} cap={snapshot_capacity}"
         )),
     )?;
+    guard.next_session_seq = next_seq;
+    guard.sessions.insert(
+        session_id.clone(),
+        PlaySession {
+            seed,
+            map_hash,
+            tick_rate_hz,
+            driver,
+            snapshots,
+            history: Vec::new(),
+            rewind_count: 0,
+            branch_count: 0,
+            just_rewound: false,
+        },
+    );
 
     let mut out = Map::new();
     out.insert("session_id".into(), Value::String(session_id));
@@ -553,6 +486,12 @@ pub(crate) fn op_play_observe(
         .unwrap_or(false);
     let close = args.get("close").and_then(Value::as_bool).unwrap_or(false);
 
+    // Pre-validate scoped tape destination before reading or mutating any session state.
+    let resolved_tape_dest = match export_tape_path {
+        Some(rel) => Some((rel, resolve_scoped_artifact(&state.dirs, rel, "tapes")?)),
+        None => None,
+    };
+
     // Phase 1: snapshot session data under lock, build ghost tape if requested.
     let (
         tick,
@@ -575,7 +514,7 @@ pub(crate) fn op_play_observe(
                 format!("unknown or closed play session `{session_id}`"),
             )
         })?;
-        let tape = if export_tape_path.is_some() || include_tape_b64 {
+        let tape = if resolved_tape_dest.is_some() || include_tape_b64 {
             Some(session.build_ghost_tape()?)
         } else {
             None
@@ -600,15 +539,10 @@ pub(crate) fn op_play_observe(
     let mut tape_export_val: Option<Value> = None;
     let mut exported_rel: Option<String> = None;
     if let Some(tape) = maybe_tape {
-        let export_info = export_tape_payload(
-            &tape,
-            export_tape_path,
-            include_tape_b64,
-            &state.dirs,
-            state_hash,
-            chain_hash,
-        )?;
-        if let Some(rel) = export_tape_path {
+        let dest_pair = resolved_tape_dest.as_ref().map(|(r, p)| (*r, p.as_path()));
+        let export_info =
+            export_tape_payload(&tape, dest_pair, include_tape_b64, state_hash, chain_hash)?;
+        if let Some((rel, _)) = resolved_tape_dest {
             exported_rel = Some(rel.to_owned());
         }
         tape_export_val = Some(export_info);
@@ -622,7 +556,7 @@ pub(crate) fn op_play_observe(
         None
     };
 
-    // Phase 3: emit tape_exported and/or close session cleanly.
+    // Phase 3: emit tape_exported and/or close session cleanly (guarding against concurrent close).
     let mut event_seq = 0u64;
     {
         let mut guard = lock_unpoisoned(&state.play_sessions.inner);
@@ -636,14 +570,13 @@ pub(crate) fn op_play_observe(
                 Some(format!("path={rel} ticks={history_ticks}")),
             )?;
         }
-        if close {
-            let _ = guard.sessions.remove(session_id);
+        if close && let Some(removed) = guard.sessions.remove(session_id) {
             event_seq = guard.emit_event(
                 session_id,
                 PlayEventKind::SessionClosed,
-                tick,
-                state_hash,
-                chain_hash,
+                removed.driver.tick_count(),
+                removed.driver.state_hash(),
+                removed.driver.chain_hash(),
                 Some("closed_by_observe".into()),
             )?;
         }
@@ -698,7 +631,7 @@ pub(crate) fn op_play_act(
     let expected_tick = args.get("expected_tick").and_then(Value::as_u64);
 
     let encoded_bytes = encode_input_snapshot(input);
-    let encoded_hex = hex_encode_bytes(&encoded_bytes);
+    let encoded_hex = format!("{:016x}", u64::from_be_bytes(encoded_bytes));
     let core_input = input_snapshot_to_core_parity(input);
 
     let mut guard = lock_unpoisoned(&state.play_sessions.inner);
@@ -735,30 +668,47 @@ pub(crate) fn op_play_act(
         ));
     }
 
-    if session.just_rewound {
-        session.branch_count = session.branch_count.saturating_add(1);
-        session.just_rewound = false;
-    }
-
-    session.driver.set_input(core_input);
-    for _ in 0..ticks {
-        session.driver.try_tick().map_err(|err| {
+    // Step a staging clone so any mid-batch error leaves session driver/snapshots/history untouched.
+    let mut staged_driver = session.driver.clone();
+    staged_driver.set_input(core_input);
+    let ring_cap = session.snapshots.capacity();
+    let keep_from = ticks.saturating_sub(ring_cap as u64);
+    let mut staged_snaps =
+        Vec::with_capacity(usize::try_from(ticks).unwrap_or(ring_cap).min(ring_cap));
+    for step_idx in 0..ticks {
+        staged_driver.try_tick().map_err(|err| {
             ErrorObject::new(
                 ErrorCode::InternalError,
                 format!("play_act simulation step failed: {err}"),
             )
         })?;
-        session
-            .snapshots
-            .push(session.driver.snapshot())
-            .map_err(|err| {
-                ErrorObject::new(
-                    ErrorCode::InternalError,
-                    format!("play_act snapshot ring push failed: {err}"),
-                )
-            })?;
-        session.history.push(input);
+        if step_idx >= keep_from {
+            staged_snaps.push(staged_driver.snapshot());
+        }
     }
+
+    let mut staged_ring = session.snapshots.clone();
+    for snap in staged_snaps {
+        staged_ring.push(snap).map_err(|err| {
+            ErrorObject::new(
+                ErrorCode::InternalError,
+                format!("play_act snapshot ring push failed: {err}"),
+            )
+        })?;
+    }
+
+    // All steps & snapshots validated: commit atomically.
+    if session.just_rewound {
+        session.branch_count = session.branch_count.saturating_add(1);
+        session.just_rewound = false;
+    }
+    session.driver = staged_driver;
+    session.snapshots = staged_ring;
+    let extra_len = usize::try_from(ticks)
+        .map_err(|_| ErrorObject::new(ErrorCode::InternalError, "ticks exceeds platform usize"))?;
+    session
+        .history
+        .resize(session.history.len() + extra_len, input);
 
     let to_tick = session.driver.tick_count();
     let state_hash = session.driver.state_hash();
@@ -813,18 +763,11 @@ pub(crate) fn op_play_rewind(
     let ticks_back_arg = args.get("ticks_back").and_then(Value::as_u64);
     let export_tape_path = args.get("export_tape_path").and_then(Value::as_str);
 
-    if target_tick_arg.is_some() && ticks_back_arg.is_some() {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            "provide either `target_tick` or `ticks_back`, not both",
-        ));
-    }
-    if target_tick_arg.is_none() && ticks_back_arg.is_none() {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            "play_rewind requires either `target_tick` or `ticks_back`",
-        ));
-    }
+    // Pre-validate scoped tape destination BEFORE mutating any session state (fail-closed).
+    let resolved_tape_dest = match export_tape_path {
+        Some(rel) => Some((rel, resolve_scoped_artifact(&state.dirs, rel, "tapes")?)),
+        None => None,
+    };
 
     let (
         from_tick,
@@ -846,6 +789,18 @@ pub(crate) fn op_play_rewind(
 
         let current_tick = session.driver.tick_count();
         let target_tick = match (target_tick_arg, ticks_back_arg) {
+            (Some(_), Some(_)) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "provide either `target_tick` or `ticks_back`, not both",
+                ));
+            }
+            (None, None) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "play_rewind requires either `target_tick` or `ticks_back`",
+                ));
+            }
             (Some(t), None) => {
                 if t > current_tick {
                     return Err(ErrorObject::new(
@@ -868,12 +823,6 @@ pub(crate) fn op_play_rewind(
                 }
                 current_tick - back
             }
-            _ => {
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    "invalid rewind target arguments",
-                ));
-            }
         };
 
         let oldest_tick = session.snapshots.oldest().map_or(0, |s| s.tick);
@@ -892,6 +841,12 @@ pub(crate) fn op_play_rewind(
                 format!("exact snapshot for target_tick {target_tick} not found in SnapshotRing"),
             )
         })?;
+        let keep_len = usize::try_from(target_tick).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::InternalError,
+                "target_tick exceeds platform usize",
+            )
+        })?;
 
         session.driver.restore(&snapshot).map_err(|err| {
             ErrorObject::new(
@@ -900,15 +855,16 @@ pub(crate) fn op_play_rewind(
             )
         })?;
         let dropped = session.snapshots.truncate_after(target_tick) as u64;
-        let keep_len = usize::try_from(target_tick).unwrap_or(0);
         session.history.truncate(keep_len);
-        session.rewind_count = session.rewind_count.saturating_add(1);
-        session.just_rewound = true;
+        if target_tick < current_tick {
+            session.rewind_count = session.rewind_count.saturating_add(1);
+            session.just_rewound = true;
+        }
 
         let state_hash = session.driver.state_hash();
         let chain_hash = session.driver.chain_hash();
         let rewind_count = session.rewind_count;
-        let maybe_tape = if export_tape_path.is_some() {
+        let maybe_tape = if resolved_tape_dest.is_some() {
             Some(session.build_ghost_tape()?)
         } else {
             None
@@ -958,14 +914,19 @@ pub(crate) fn op_play_rewind(
     out.insert("event_seq".into(), Value::from(event_seq));
 
     if let Some(tape) = maybe_tape {
-        let export_info = export_tape_payload(
-            &tape,
-            export_tape_path,
-            false,
-            &state.dirs,
-            state_hash,
-            chain_hash,
-        )?;
+        let dest_pair = resolved_tape_dest.as_ref().map(|(r, p)| (*r, p.as_path()));
+        let export_info = export_tape_payload(&tape, dest_pair, false, state_hash, chain_hash)?;
+        if let Some((rel, _)) = resolved_tape_dest {
+            let mut guard = lock_unpoisoned(&state.play_sessions.inner);
+            let _ = guard.emit_event(
+                session_id,
+                PlayEventKind::TapeExported,
+                to_tick,
+                state_hash,
+                chain_hash,
+                Some(format!("path={rel} ticks={to_tick}")),
+            )?;
+        }
         out.insert("tape_export".into(), export_info);
     }
 
@@ -974,9 +935,8 @@ pub(crate) fn op_play_rewind(
 
 fn export_tape_payload(
     tape: &Tape,
-    rel_path: Option<&str>,
+    dest_pair: Option<(&str, &Path)>,
     include_tape_b64: bool,
-    dirs: &DataPlaneDirs,
     state_hash: [u8; 32],
     chain_hash: [u8; 32],
 ) -> Result<Value, ErrorObject> {
@@ -1001,9 +961,8 @@ fn export_tape_payload(
         Value::String(hex_encode_32(&chain_hash)),
     );
 
-    if let Some(rel) = rel_path {
-        let dest = resolve_scoped_artifact(dirs, rel, "tapes")?;
-        write_artifact_bytes(&dest, &encoded, 0o600)?;
+    if let Some((rel, dest)) = dest_pair {
+        write_artifact_bytes(dest, &encoded, 0o600)?;
         info.insert("output_path".into(), Value::String(rel.to_owned()));
     }
     if include_tape_b64 {
@@ -1050,14 +1009,4 @@ fn req_session_id(args: &Map<String, Value>) -> Result<&str, ErrorObject> {
         ));
     }
     Ok(id)
-}
-
-fn hex_encode_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
-    }
-    out
 }

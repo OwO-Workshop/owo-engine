@@ -214,6 +214,66 @@ fn fuzz_invalid_sessions_out_of_order_act_rewind_and_clean_teardown() {
                     .expect_err("unsafe export_tape_path must fail");
                     assert_eq!(err.code, ErrorCode::InvalidParams);
                 }
+                // Regression ratchet: out-of-scope export_tape_path on play_rewind must fail closed
+                // without mutating session tick, history, or rewind_count.
+                if expected_tick > 0 {
+                    let before = invoke_mcp_tool(
+                        state,
+                        &ro,
+                        "owo_engine_play_observe",
+                        obj(json!({ "session_id": sid })),
+                        None,
+                    )
+                    .expect("observe before bad rewind export");
+                    let err = invoke_mcp_tool(
+                        state,
+                        &ro,
+                        "owo_engine_play_rewind",
+                        obj(json!({
+                            "session_id": sid,
+                            "ticks_back": 1,
+                            "export_tape_path": "baselines/overwrite.tape",
+                        })),
+                        None,
+                    )
+                    .expect_err("out-of-scope rewind export_tape_path must fail closed");
+                    assert_eq!(err.code, ErrorCode::InvalidParams);
+                    let after = invoke_mcp_tool(
+                        state,
+                        &ro,
+                        "owo_engine_play_observe",
+                        obj(json!({ "session_id": sid })),
+                        None,
+                    )
+                    .expect("observe after bad rewind export");
+                    assert_eq!(after["output"]["tick"], before["output"]["tick"]);
+                    assert_eq!(
+                        after["output"]["rewind_count"],
+                        before["output"]["rewind_count"]
+                    );
+                }
+                // No-op rewind to current_tick must not inflate rewind_count.
+                let before_noop = invoke_mcp_tool(
+                    state,
+                    &ro,
+                    "owo_engine_play_observe",
+                    obj(json!({ "session_id": sid })),
+                    None,
+                )
+                .expect("observe before noop rewind");
+                let noop = invoke_mcp_tool(
+                    state,
+                    &ro,
+                    "owo_engine_play_rewind",
+                    obj(json!({ "session_id": sid, "target_tick": expected_tick })),
+                    None,
+                )
+                .expect("noop rewind succeeds");
+                assert_eq!(noop["output"]["ticks_rewound"], json!(0));
+                assert_eq!(
+                    noop["output"]["rewind_count"],
+                    before_noop["output"]["rewind_count"]
+                );
             }
             _ => {
                 // Observe always matches tracked expected_tick (no state corruption after errors).

@@ -23,10 +23,9 @@ use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
 use owo_engine_daemon::mcp::{McpPolicy, authorize_mcp_call, invoke_mcp_tool, list_mcp_tools};
 use owo_engine_daemon::play::{
-    decode_input_snapshot, encode_input_snapshot, input_snapshot_to_core_parity,
-    parse_input_snapshot_args,
+    encode_input_snapshot, input_snapshot_to_core_parity, parse_input_snapshot_args,
 };
-use owo_engine_sim::{InputSnapshot, Tape, verify_core_parity_tape};
+use owo_engine_sim::{CoreParityInput, InputSnapshot, Tape, verify_core_parity_tape};
 use serde_json::{Map, Value, json};
 
 fn obj(val: Value) -> Map<String, Value> {
@@ -42,35 +41,14 @@ fn canonical_input_snapshot_encoding_and_validation_hold() {
     );
     let encoded = encode_input_snapshot(snap);
     assert_eq!(encoded.len(), 8);
-    let decoded = decode_input_snapshot(&encoded).expect("decode canonical 8-byte InputSnapshot");
-    assert_eq!(decoded, snap);
-
     let core = input_snapshot_to_core_parity(snap);
     assert_eq!(core.to_le_bytes(), encoded);
-
-    // Wrong length fails closed.
     assert_eq!(
-        decode_input_snapshot(&[0u8; 7])
-            .expect_err("short slice")
-            .code,
-        ErrorCode::InvalidParams
+        CoreParityInput::from_le_bytes(&encoded).expect("decode canonical 8-byte InputSnapshot"),
+        core
     );
-    assert_eq!(
-        decode_input_snapshot(&[0u8; 9])
-            .expect_err("long slice")
-            .code,
-        ErrorCode::InvalidParams
-    );
-
-    // i16::MIN (-32768) fails closed.
-    let mut bad_min = [0u8; 8];
-    bad_min[4..6].copy_from_slice(&i16::MIN.to_le_bytes());
-    assert_eq!(
-        decode_input_snapshot(&bad_min)
-            .expect_err("i16::MIN rejected")
-            .code,
-        ErrorCode::InvalidParams
-    );
+    assert!(CoreParityInput::from_le_bytes(&[0u8; 7]).is_err());
+    assert!(CoreParityInput::from_le_bytes(&[0u8; 9]).is_err());
 
     // Argument parsing: direct flags vs `input` object vs mutual exclusion.
     let from_direct = parse_input_snapshot_args(&obj(json!({
