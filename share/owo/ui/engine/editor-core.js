@@ -1663,16 +1663,23 @@
           danger: card.danger,
         });
         if (ok) {
-          const retryPayload = Object.assign({}, payload, {
+          await rpcCall('/api/svc/engine/approval.confirm', {
+            approval_id: card.approval_id,
+          });
+          const result = await rpcCall('/api/svc/engine/command.invoke', {
+            command: `engine.${action}`,
+            arguments: payload,
             approval_token: card.approval_id,
           });
-          const result = await rpcCall(`/api/svc/engine/owo_engine_${action}`, retryPayload);
           if (approvals) {
             approvals.approve(card.approval_id);
             approvals.consume(card.approval_id, action);
           }
           return { status: 'approved', card, result };
         }
+        await rpcCall('/api/svc/engine/approval.deny', {
+          approval_id: card.approval_id,
+        });
         if (approvals) {
           approvals.deny(card.approval_id);
         }

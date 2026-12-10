@@ -24,6 +24,8 @@ pub mod jobs;
 #[cfg(unix)]
 pub mod mcp;
 #[cfg(unix)]
+pub mod parity_ops;
+#[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]
 pub mod play;

@@ -1010,3 +1010,33 @@ fn req_session_id(args: &Map<String, Value>) -> Result<&str, ErrorObject> {
     }
     Ok(id)
 }
+
+/// Lists all active deterministic play sessions held in `PlaySessionStore` (`GAP-09`).
+pub(crate) fn op_play_session_list(state: &DaemonState) -> Result<Map<String, Value>, ErrorObject> {
+    let guard = lock_unpoisoned(&state.play_sessions.inner);
+    let sessions: Vec<Value> = guard
+        .sessions
+        .iter()
+        .map(|(session_id, session)| {
+            json!({
+                "session_id": session_id,
+                "seed": session.seed,
+                "map_hash": hex_encode_32(&session.map_hash),
+                "tick_rate_hz": session.tick_rate_hz,
+                "tick": session.driver.tick_count(),
+                "state_hash": hex_encode_32(&session.driver.state_hash()),
+                "chain_hash": hex_encode_32(&session.driver.chain_hash()),
+                "history_ticks": session.history.len() as u64,
+                "rewind_count": session.rewind_count,
+                "branch_count": session.branch_count,
+                "snapshots": session.snapshot_window_json(),
+            })
+        })
+        .collect();
+
+    let mut out = Map::new();
+    out.insert("count".into(), Value::from(sessions.len() as u64));
+    out.insert("max_sessions".into(), Value::from(MAX_PLAY_SESSIONS as u64));
+    out.insert("sessions".into(), Value::Array(sessions));
+    Ok(out)
+}

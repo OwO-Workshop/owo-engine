@@ -4,6 +4,7 @@
 //! - Fail-closed request dispatcher enforcing `256 KiB` / `4 KiB` / `30 s` caps, path guards,
 //!   `RULE-036` secret rejection, and Pillar 5 approval gates.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -25,7 +26,10 @@ use owo_ctl::{
     UpdatePrepareResult, VerifiedPeer, event_topic_matches_service, is_valid_command_name,
     wait_ready,
 };
-use owo_engine_editor_ir::{EditorBus, SceneIr};
+use owo_engine_editor_ir::{
+    AgentMirrorSession, EditorBus, PIE_DEFAULT_SNAPSHOT_CAPACITY, PieSession, ReplayScrubber,
+    SceneIr,
+};
 use serde_json::{Map, Value};
 
 use crate::abilities::{
@@ -43,8 +47,9 @@ use crate::limits::{
     validate_event_payload, validate_no_secrets_map,
 };
 use crate::mcp::{McpPolicy, PolicyDecision};
-use crate::paths::{DataPlaneDirs, reject_traversal_or_control};
+use crate::paths::{DataPlaneDirs, default_config_path, reject_traversal_or_control};
 use crate::play::PlaySessionStore;
+use crate::watcher::{WorkspaceWatcher, WorkspaceWatcherConfig};
 
 /// Daemon version string reported in `hello`, `register`, and `engine.version`.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,9 +66,9 @@ pub struct DaemonOptions {
 }
 
 /// Shared state across control-plane connections, editor bus, and opt-in Pillar 5 approval cards.
-#[derive(Debug)]
 pub struct DaemonState {
     pub config: Mutex<EngineConfig>,
+    pub config_path: Mutex<Option<PathBuf>>,
     pub mcp_policy: Mutex<McpPolicy>,
     pub dirs: DataPlaneDirs,
     pub control_socket_path: PathBuf,
@@ -71,11 +76,26 @@ pub struct DaemonState {
     pub shutdown: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicUsize>,
     pub job_pool: Arc<JobPool>,
-    pub editor_bus: Mutex<EditorBus>,
+    pub editor_bus: Arc<Mutex<EditorBus>>,
+    pub pie_session: Mutex<PieSession>,
+    pub replay_scrubber: Mutex<Option<ReplayScrubber>>,
+    pub mirror: Mutex<AgentMirrorSession>,
+    pub watcher: Mutex<Option<WorkspaceWatcher>>,
+    pub script_lkg: Mutex<BTreeMap<String, String>>,
     pub approvals: ApprovalStore,
     pub play_sessions: PlaySessionStore,
     config_generation: AtomicU64,
     next_session_seq: AtomicU64,
+}
+
+impl std::fmt::Debug for DaemonState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonState")
+            .field("control_socket_path", &self.control_socket_path)
+            .field("dirs", &self.dirs)
+            .field("config_generation", &self.config_generation())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DaemonState {
@@ -83,6 +103,17 @@ impl DaemonState {
     #[must_use]
     pub fn config_snapshot(&self) -> EngineConfig {
         lock_unpoisoned(&self.config).clone()
+    }
+
+    /// Sets the host `engine.toml` path used when `engine.config_write` targets `user_config`.
+    pub fn set_config_path(&self, path: PathBuf) {
+        *lock_unpoisoned(&self.config_path) = Some(path);
+    }
+
+    /// Returns the configured host `engine.toml` path, if resolved.
+    #[must_use]
+    pub fn config_path_snapshot(&self) -> Option<PathBuf> {
+        lock_unpoisoned(&self.config_path).clone()
     }
 
     /// Returns a cloned snapshot of the active [`McpPolicy`].
@@ -143,9 +174,23 @@ impl DaemonServer {
         listener.set_nonblocking(true)?;
 
         let job_pool = Arc::new(JobPool::new(JobPoolConfig::default())?);
+        let pie_session = PieSession::new(PIE_DEFAULT_SNAPSHOT_CAPACITY)
+            .map_err(|err| DaemonError::ConfigParse(format!("initialize PIE session: {err}")))?;
+
+        let editor_bus = Arc::new(Mutex::new(EditorBus::new(SceneIr::new("default", 0))));
+        let initial_watcher = WorkspaceWatcher::start(
+            WorkspaceWatcherConfig {
+                workspace_root: dirs.artifacts.clone(),
+                watched_scene_rel: None,
+                debounce_ms: 50,
+            },
+            Arc::clone(&editor_bus),
+        )
+        .ok();
 
         let state = Arc::new(DaemonState {
             config: Mutex::new(options.config),
+            config_path: Mutex::new(default_config_path(None).ok()),
             mcp_policy: Mutex::new(options.mcp_policy),
             dirs,
             control_socket_path: options.control_socket_path,
@@ -153,7 +198,12 @@ impl DaemonServer {
             shutdown: Arc::new(AtomicBool::new(false)),
             active_connections: Arc::new(AtomicUsize::new(0)),
             job_pool,
-            editor_bus: Mutex::new(EditorBus::new(SceneIr::new("default", 0))),
+            editor_bus,
+            pie_session: Mutex::new(pie_session),
+            replay_scrubber: Mutex::new(None),
+            mirror: Mutex::new(AgentMirrorSession::new(SceneIr::new("default", 0))),
+            watcher: Mutex::new(initial_watcher),
+            script_lkg: Mutex::new(BTreeMap::new()),
             approvals: ApprovalStore::new(),
             play_sessions: PlaySessionStore::new(),
             config_generation: AtomicU64::new(1),
@@ -266,6 +316,9 @@ impl DaemonServer {
 
         if let Some(handle) = bridge_handle {
             let _ = handle.join();
+        }
+        if let Some(watcher) = lock_unpoisoned(&self.state.watcher).take() {
+            watcher.shutdown();
         }
         self.state.play_sessions.close_all();
         self.state.job_pool.shutdown();
@@ -488,6 +541,8 @@ pub fn dispatch_request(
             let card = state.approvals.confirm(approval_id)?;
             to_object_map(&card)
         }
+        "approval.deny" => crate::parity_ops::op_approval_deny(&params, state),
+        "approval.list" => crate::parity_ops::op_approval_list(state),
         "event.emit" => {
             let bytes = validate_event_emit(params)?;
             let mut out = Map::new();
@@ -775,7 +830,9 @@ fn config_digest_hex(config: &EngineConfig) -> String {
     bytes_digest_hex(&bytes)
 }
 
-fn to_object_map<T: serde::Serialize>(val: &T) -> Result<Map<String, Value>, ErrorObject> {
+pub(crate) fn to_object_map<T: serde::Serialize>(
+    val: &T,
+) -> Result<Map<String, Value>, ErrorObject> {
     let json_val = serde_json::to_value(val)
         .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     match json_val {
@@ -999,6 +1056,7 @@ mod tests {
         let cfg = EngineConfig::default();
         let state = DaemonState {
             config: Mutex::new(cfg),
+            config_path: Mutex::new(None),
             mcp_policy: Mutex::new(McpPolicy::default()),
             dirs,
             control_socket_path: base.join("control.sock"),
@@ -1006,7 +1064,14 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             active_connections: Arc::new(AtomicUsize::new(0)),
             job_pool: Arc::new(JobPool::new(JobPoolConfig::default()).expect("init job pool")),
-            editor_bus: Mutex::new(EditorBus::new(SceneIr::default())),
+            editor_bus: Arc::new(Mutex::new(EditorBus::new(SceneIr::default()))),
+            pie_session: Mutex::new(
+                PieSession::new(PIE_DEFAULT_SNAPSHOT_CAPACITY).expect("init pie"),
+            ),
+            replay_scrubber: Mutex::new(None),
+            mirror: Mutex::new(AgentMirrorSession::new(SceneIr::default())),
+            watcher: Mutex::new(None),
+            script_lkg: Mutex::new(BTreeMap::new()),
             approvals: ApprovalStore::new(),
             play_sessions: PlaySessionStore::new(),
             config_generation: AtomicU64::new(1),

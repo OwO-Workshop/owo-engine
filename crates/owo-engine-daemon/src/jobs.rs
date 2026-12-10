@@ -459,6 +459,18 @@ impl JobPool {
             .cloned()
     }
 
+    /// Returns all retained job records in deterministic `job_id` order, optionally filtered by status.
+    #[must_use]
+    pub fn list(&self, status_filter: Option<JobStatus>) -> Vec<JobRecord> {
+        let guard = lock_unpoisoned(&self.inner.state);
+        guard
+            .records
+            .values()
+            .filter(|rec| status_filter.is_none_or(|want| rec.status == want))
+            .cloned()
+            .collect()
+    }
+
     /// Returns current bounded resource and throughput statistics.
     #[must_use]
     pub fn stats(&self) -> JobPoolStats {

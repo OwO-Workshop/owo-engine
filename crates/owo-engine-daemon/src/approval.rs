@@ -104,6 +104,36 @@ impl ApprovalStore {
         Ok(card.clone())
     }
 
+    /// Denies and removes an existing staged Micro-Approval Card so its token cannot be used.
+    pub fn deny(&self, approval_id: &str) -> Result<ApprovalCard, ErrorObject> {
+        if !is_valid_approval_id(approval_id) {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "invalid approval_id format",
+            ));
+        }
+        let mut guard = lock_unpoisoned(&self.cards);
+        let Some(card) = guard.by_id.remove(approval_id) else {
+            return Err(ErrorObject::new(
+                ErrorCode::Unauthorized,
+                "unknown or expired approval_id",
+            ));
+        };
+        guard.order.retain(|id| id != approval_id);
+        Ok(card)
+    }
+
+    /// Returns all currently retained Micro-Approval Cards in deterministic FIFO staging order.
+    #[must_use]
+    pub fn list(&self) -> Vec<ApprovalCard> {
+        let guard = lock_unpoisoned(&self.cards);
+        guard
+            .order
+            .iter()
+            .filter_map(|id| guard.by_id.get(id).cloned())
+            .collect()
+    }
+
     /// Verifies and consumes a single-use approval token for `(command, args)`.
     ///
     /// Fails closed on:

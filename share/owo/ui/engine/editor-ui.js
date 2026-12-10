@@ -408,7 +408,20 @@
             approveBtn.addEventListener('click', async () => {
               try {
                 if (rpcCall) {
-                  await rpcCall(`/api/svc/engine/owo_engine_${card.action}`, {
+                  let parsedArgs = {};
+                  if (typeof card.payload_json === 'string' && card.payload_json.length > 0) {
+                    const decoded = JSON.parse(card.payload_json);
+                    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+                      throw new Error('Approval card payload must be a JSON object');
+                    }
+                    parsedArgs = decoded;
+                  }
+                  await rpcCall('/api/svc/engine/approval.confirm', {
+                    approval_id: card.approval_id,
+                  });
+                  await rpcCall('/api/svc/engine/command.invoke', {
+                    command: `engine.${card.action}`,
+                    arguments: parsedArgs,
                     approval_token: card.approval_id,
                   });
                 }
@@ -425,13 +438,19 @@
             denyBtn.type = 'button';
             denyBtn.className = 'owo-btn';
             denyBtn.textContent = 'Deny';
-            denyBtn.addEventListener('click', () => {
+            denyBtn.addEventListener('click', async () => {
               try {
+                if (rpcCall) {
+                  await rpcCall('/api/svc/engine/approval.deny', {
+                    approval_id: card.approval_id,
+                  });
+                }
                 session.approvals.deny(card.approval_id);
                 notify(`Denied ${card.action}`, 'warn');
-                renderMirrorAndApprovals();
               } catch (err) {
                 notify(err.message, 'error');
+              } finally {
+                renderMirrorAndApprovals();
               }
             });
             actions.appendChild(approveBtn);
