@@ -58,6 +58,7 @@ fn sim_run_replay_verify_and_replay_bisect_match_cli_and_sim_bit_for_bit() {
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir,
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,
@@ -72,7 +73,7 @@ fn sim_run_replay_verify_and_replay_bisect_match_cli_and_sim_bit_for_bit() {
     };
 
     let ro = McpPolicy::default();
-    let rw = McpPolicy::workspace_write();
+    let rw = McpPolicy::default();
 
     for &(seed, ticks, fault_tick) in &[(1u64, 600u64, 137u64), (0xCAFE_BABE, 1_200, 999)] {
         // Direct in-process owo-engine-sim baseline

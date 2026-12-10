@@ -2,24 +2,33 @@
 //!
 //! Verifies:
 //! - All 16 CTRL-03 MCP tools are registered with strict `additionalProperties: false` schemas.
-//! - Exact Pillar 5 tier classification (8 Read-Only, 5 Workspace Write, 3 `prompt-user` Privileged).
-//! - Default `services.engine` policy is `read-only` and blocks Workspace Write tools fail-closed.
+//! - Exact Pillar 5 tier classification (8 Read-Only, 5 Workspace Write, 3 Privileged).
+//! - Start-Free Default `services.engine` policy is `allow`, with opt-in `prompt-user`,
+//!   `read-only`, `deny`/`off`, `tool_overrides`, and `tool_denylist` via `mcp-policy.toml`.
+//! - Fail-closed on malformed, symlinked, secret-bearing, or group/world-accessible `mcp-policy.toml`.
 //! - 1:1 `bin/owo engine <group> <verb>` CLI flag parity with every MCP tool schema.
 //! - Single-use, command+args-bound `ApprovalStore` rejects forged, unconfirmed, mismatched, and replayed tokens.
 
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_ctl::{ErrorCode, RiskTier};
 use owo_engine_daemon::abilities::{
-    ArgType, command_requires_approval, command_risk_tier, engine_ability_manifest,
-    engine_tool_specs, find_tool_by_cli, find_tool_by_command, find_tool_by_mcp_name,
-    validate_tool_arguments,
+    ArgType, command_requires_approval, command_requires_approval_for_policy, command_risk_tier,
+    engine_ability_manifest, engine_ability_manifest_for_policy, engine_tool_specs,
+    find_tool_by_cli, find_tool_by_command, find_tool_by_mcp_name, validate_tool_arguments,
 };
 use owo_engine_daemon::approval::ApprovalStore;
 use owo_engine_daemon::cli::{CliParseOutcome, parse_cli_args};
-use owo_engine_daemon::mcp::{McpPolicy, McpPolicyMode, authorize_mcp_call, list_mcp_tools};
+use owo_engine_daemon::mcp::{
+    McpPolicy, McpPolicyMode, PolicyDecision, evaluate_mcp_tool, list_mcp_tools,
+    list_mcp_tools_for_policy,
+};
 use serde_json::{Map, Value, json};
 
 const TIER1_READ_ONLY: &[&str] = &[
@@ -93,16 +102,37 @@ fn pillar5_tier_classification_and_strict_schemas_hold_for_all_16_tools() {
         let spec = find_tool_by_command(&cmd).expect("tier3 spec registered");
         assert_eq!(spec.mcp_name, mcp);
         assert_eq!(command_risk_tier(&cmd), Some(RiskTier::Privileged));
-        assert!(command_requires_approval(&cmd));
+        assert!(!command_requires_approval(&cmd));
         assert!(
             manifest.commands.iter().any(|c| c.name == cmd
                 && c.risk_tier == RiskTier::Privileged
-                && c.requires_approval)
+                && !c.requires_approval)
         );
         assert!(
             mcp_tools.iter().any(|t| t.name == mcp
                 && t.risk_tier == RiskTier::Privileged
-                && t.requires_approval)
+                && !t.requires_approval)
+        );
+    }
+
+    // Opt-in prompt-user policy flips requires_approval = true dynamically.
+    let prompt_policy = McpPolicy::with_mode(McpPolicyMode::PromptUser);
+    let prompt_manifest = engine_ability_manifest_for_policy(&prompt_policy);
+    let prompt_mcp_tools = list_mcp_tools_for_policy(&prompt_policy);
+    for action in TIER3_PROMPT_USER {
+        let cmd = format!("engine.{action}");
+        let mcp = format!("owo_engine_{action}");
+        assert!(command_requires_approval_for_policy(&prompt_policy, &cmd));
+        assert!(
+            prompt_manifest
+                .commands
+                .iter()
+                .any(|c| c.name == cmd && c.requires_approval)
+        );
+        assert!(
+            prompt_mcp_tools
+                .iter()
+                .any(|t| t.name == mcp && t.requires_approval)
         );
     }
 
@@ -128,36 +158,176 @@ fn pillar5_tier_classification_and_strict_schemas_hold_for_all_16_tools() {
 }
 
 #[test]
-fn mcp_policy_defaults_to_read_only_and_enforces_pillar5_boundaries() {
+fn mcp_policy_defaults_to_allow_and_enforces_precedence_and_modes() {
     let default_policy = McpPolicy::default();
-    assert_eq!(default_policy.mode, McpPolicyMode::ReadOnly);
-    assert!(!default_policy.allow_unapproved_writes);
+    assert_eq!(default_policy.mode, McpPolicyMode::Allow);
 
-    // Read-Only tools are allowed under default policy.
+    // Default Start-Free Allow permits all 23 registered tools (ReadOnly, Write, Privileged).
+    for spec in engine_tool_specs() {
+        assert_eq!(default_policy.evaluate(spec), PolicyDecision::Allow);
+    }
+
+    // Opt-in ReadOnly allows ReadOnly tools and denies Write + Privileged.
+    let ro_policy = McpPolicy::with_mode(McpPolicyMode::ReadOnly);
     for action in TIER1_READ_ONLY {
         let mcp = format!("owo_engine_{action}");
-        assert!(authorize_mcp_call(&default_policy, &mcp).is_ok());
+        let (_, decision) = evaluate_mcp_tool(&ro_policy, &mcp).expect("known tool");
+        assert_eq!(decision, PolicyDecision::Allow);
     }
-
-    // Workspace Write and Privileged Tier-3 tools are both blocked under default read-only policy.
     for action in TIER2_WORKSPACE_WRITE.iter().chain(TIER3_PROMPT_USER.iter()) {
         let mcp = format!("owo_engine_{action}");
-        let err = authorize_mcp_call(&default_policy, &mcp)
-            .expect_err("non-read-only tool must be blocked in read-only mode");
-        assert_eq!(err.code, ErrorCode::Unauthorized);
+        let (_, decision) = evaluate_mcp_tool(&ro_policy, &mcp).expect("known tool");
+        assert!(
+            matches!(decision, PolicyDecision::Deny(_)),
+            "non-read-only tool {mcp} must be denied in read-only mode"
+        );
     }
 
-    // Workspace Write policy unlocks Tier-2 tools and allows Tier-3 to reach the Micro-Approval gate.
-    let write_policy = McpPolicy::workspace_write();
-    for action in TIER2_WORKSPACE_WRITE.iter().chain(TIER3_PROMPT_USER.iter()) {
-        let mcp = format!("owo_engine_{action}");
-        assert!(authorize_mcp_call(&write_policy, &mcp).is_ok());
+    // Opt-in Deny blocks all tools; PromptUser prompts all tools.
+    let deny_policy = McpPolicy::with_mode(McpPolicyMode::Deny);
+    let prompt_policy = McpPolicy::with_mode(McpPolicyMode::PromptUser);
+    for spec in engine_tool_specs() {
+        assert!(matches!(
+            deny_policy.evaluate(spec),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(prompt_policy.evaluate(spec), PolicyDecision::PromptUser);
     }
+
+    // Precedence: tool_denylist > tool_overrides > mode.
+    let mut overrides = BTreeMap::new();
+    overrides.insert("owo_engine_config_write".to_owned(), McpPolicyMode::Allow);
+    overrides.insert(
+        "owo_engine_baseline_update".to_owned(),
+        McpPolicyMode::PromptUser,
+    );
+    let mut denylist = BTreeSet::new();
+    denylist.insert("owo_engine_config_write".to_owned());
+
+    let layered = McpPolicy {
+        mode: McpPolicyMode::Allow,
+        tool_overrides: overrides,
+        tool_denylist: denylist,
+    };
+    assert!(matches!(
+        layered.evaluate(find_tool_by_command("engine.config_write").expect("spec")),
+        PolicyDecision::Deny(_)
+    ));
+    assert_eq!(
+        layered.evaluate(find_tool_by_command("engine.baseline_update").expect("spec")),
+        PolicyDecision::PromptUser
+    );
+    assert_eq!(
+        layered.evaluate(find_tool_by_command("engine.scene_mutate").expect("spec")),
+        PolicyDecision::Allow
+    );
 
     // Unknown tool fails closed with MethodNotFound.
-    let unknown = authorize_mcp_call(&write_policy, "owo_engine_nonexistent")
-        .expect_err("unknown tool must fail");
+    let unknown =
+        evaluate_mcp_tool(&default_policy, "owo_engine_nonexistent").expect_err("unknown tool");
     assert_eq!(unknown.code, ErrorCode::MethodNotFound);
+}
+
+#[test]
+fn mcp_policy_load_or_default_parses_toml_and_fails_closed_on_insecure_or_malformed_files() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir().join(format!(
+        "owo-engine-policy-t1-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&base).expect("create temp dir");
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    // 1. Missing file returns default Allow policy.
+    let missing = base.join("does-not-exist.toml");
+    let loaded_default = McpPolicy::load_or_default(&missing).expect("missing returns default");
+    assert_eq!(loaded_default, McpPolicy::default());
+
+    // 2. Valid 0600 mcp-policy.toml with mode, actions, tool_overrides, tool_denylist, and `off` alias.
+    let valid_path = base.join("mcp-policy.toml");
+    let valid_toml = r#"
+schema_version = 1
+default_action = "allow"
+fail_closed_on_invalid = true
+
+[services.engine]
+mode = "prompt-user"
+tool_denylist = ["owo_engine_config_write"]
+
+[services.engine.actions]
+scene_query = "allow"
+baseline_update = "off"
+
+[actions]
+owo_engine_build_publish_wasm = "deny"
+"#;
+    fs::write(&valid_path, valid_toml).expect("write valid policy");
+    fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let loaded = McpPolicy::load_or_default(&valid_path).expect("load valid policy");
+    assert_eq!(loaded.mode, McpPolicyMode::PromptUser);
+    assert_eq!(
+        loaded.evaluate(find_tool_by_command("engine.scene_query").expect("spec")),
+        PolicyDecision::Allow
+    );
+    assert!(matches!(
+        loaded.evaluate(find_tool_by_command("engine.baseline_update").expect("spec")),
+        PolicyDecision::Deny(_)
+    ));
+    assert!(matches!(
+        loaded.evaluate(find_tool_by_command("engine.build_publish_wasm").expect("spec")),
+        PolicyDecision::Deny(_)
+    ));
+    assert!(matches!(
+        loaded.evaluate(find_tool_by_command("engine.config_write").expect("spec")),
+        PolicyDecision::Deny(_)
+    ));
+    assert_eq!(
+        loaded.evaluate(find_tool_by_command("engine.scene_mutate").expect("spec")),
+        PolicyDecision::PromptUser
+    );
+
+    // 3. World-writable / group-readable policy file fails closed.
+    fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    assert!(
+        McpPolicy::load_or_default(&valid_path).is_err(),
+        "0644 mcp-policy.toml must fail closed"
+    );
+    fs::set_permissions(&valid_path, fs::Permissions::from_mode(0o600)).expect("restore 0600");
+
+    // 4. Symlink fails closed.
+    let link_path = base.join("link-policy.toml");
+    symlink(&valid_path, &link_path).expect("create symlink");
+    assert!(
+        McpPolicy::load_or_default(&link_path).is_err(),
+        "symlinked mcp-policy.toml must fail closed"
+    );
+
+    // 5. Malformed TOML, wrong schema_version, fail_closed_on_invalid = false, or RULE-036 secret fails closed.
+    let secret_payload = format!(
+        "schema_version = 1\n# {}\n",
+        ["ghp_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat()
+    );
+    for (name, bad) in [
+        ("malformed", "schema_version = [unclosed"),
+        ("bad_version", "schema_version = 99\n"),
+        (
+            "disable_fail_closed",
+            "schema_version = 1\nfail_closed_on_invalid = false\n",
+        ),
+        ("unknown_key", "schema_version = 1\nunknown_field = true\n"),
+        ("secret", secret_payload.as_str()),
+    ] {
+        let p: PathBuf = base.join(format!("bad-{name}.toml"));
+        fs::write(&p, bad).expect("write bad policy");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert!(
+            McpPolicy::load_or_default(&p).is_err(),
+            "bad policy `{name}` must fail closed"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

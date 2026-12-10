@@ -193,6 +193,11 @@ pub fn default_config_path(home: Option<&Path>) -> Result<PathBuf, DaemonError> 
     resolve_tilde_path("~/.config/owo/engine.toml", home)
 }
 
+/// Resolves the default `~/.config/owo/mcp-policy.toml` path.
+pub fn default_mcp_policy_path(home: Option<&Path>) -> Result<PathBuf, DaemonError> {
+    resolve_tilde_path("~/.config/owo/mcp-policy.toml", home)
+}
+
 /// Validates and canonicalizes a non-symlink workspace root directory.
 pub(crate) fn validate_workspace_root(workspace_root: &Path) -> Result<PathBuf, DaemonError> {
     reject_traversal_or_control(workspace_root)?;

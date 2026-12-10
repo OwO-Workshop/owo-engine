@@ -25,7 +25,7 @@
   const MAX_ACTIVITY_FEED = 256;
   const MAX_APPROVAL_CARDS = 128;
   const MAX_SCRUBBER_TICKS = 100000;
-  const PILLAR5_ACTIONS = new Set(['baseline_update', 'build_publish_wasm', 'config_write']);
+  const VALID_ACTION_RE = /^[a-z][a-z0-9_]{0,63}$/;
   const VALID_VEC3_AXES = new Set(['x_bits', 'y_bits', 'z_bits']);
   const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -1126,13 +1126,16 @@
     const byId = new Map();
     const order = [];
 
-    function stage(action, summary, diffLines, argsCanonical) {
-      if (!PILLAR5_ACTIONS.has(action)) {
-        throw new Error(`unsupported Pillar 5 approval action: ${action}`);
+    function stage(action, summary, diffLines, argsCanonical, daemonApprovalId) {
+      if (typeof action !== 'string' || !VALID_ACTION_RE.test(action)) {
+        throw new Error(`invalid engine approval action: ${String(action)}`);
       }
       nextSeq += 1;
       const argsDigest = computeHashHex(`${action}\0${String(argsCanonical || '{}')}`);
-      const approvalId = `apr_${nextSeq.toString(16).padStart(16, '0')}${argsDigest.slice(0, 16)}`;
+      const approvalId =
+        typeof daemonApprovalId === 'string' && daemonApprovalId.length > 0
+          ? daemonApprovalId
+          : `apr_${nextSeq.toString(16).padStart(16, '0')}${argsDigest.slice(0, 16)}`;
       const card = {
         approval_id: approvalId,
         action,
@@ -1592,6 +1595,90 @@
     };
   }
 
+  function isApprovalRequiredError(err) {
+    if (!err) return false;
+    const code = err.code || (err.error && err.error.code) || '';
+    if (code === 'APPROVAL_REQUIRED' || code === 'ApprovalRequired') return true;
+    const msg = typeof err.message === 'string' ? err.message : '';
+    return msg.includes('APPROVAL_REQUIRED');
+  }
+
+  async function invokeEngineActionWithApproval(action, args, opts) {
+    if (typeof action !== 'string' || !VALID_ACTION_RE.test(action)) {
+      throw new Error(`invalid engine action: ${String(action)}`);
+    }
+    const options = opts || {};
+    const rpcCall = options.rpcCall || null;
+    const confirmApproval = options.confirmApproval || null;
+    const approvals = options.approvals || null;
+    const onModalState = options.onModalState || null;
+    const payload = args && typeof args === 'object' ? Object.assign({}, args) : {};
+
+    if (!rpcCall) {
+      return { status: 'executed', result: { action, offline: true } };
+    }
+
+    try {
+      const result = await rpcCall(`/api/svc/engine/owo_engine_${action}`, payload);
+      return { status: 'executed', result };
+    } catch (err) {
+      if (!isApprovalRequiredError(err)) {
+        throw err;
+      }
+      const daemonApprovalId =
+        err.approval_id || (err.error && err.error.approval_id) || (err.data && err.data.approval_id) || null;
+      const card = approvals
+        ? approvals.stage(
+            action,
+            `Confirm OwO Engine action: ${action}`,
+            [`+ invoke owo_engine_${action} (opt-in prompt-user policy)`],
+            JSON.stringify(payload),
+            daemonApprovalId
+          )
+        : {
+            approval_id: daemonApprovalId || `apr_${action}`,
+            action,
+            scope: `services.engine.${action}`,
+            summary: `Confirm OwO Engine action: ${action}`,
+            diff_lines: [`+ invoke owo_engine_${action} (opt-in prompt-user policy)`],
+            danger: action === 'config_write',
+          };
+
+      if (typeof confirmApproval !== 'function') {
+        return { status: 'staged', card };
+      }
+
+      if (onModalState) onModalState(card.approval_id);
+      try {
+        const ok = await confirmApproval({
+          title: `Approve owo_engine_${action}`,
+          badge: 'opt-in prompt-user',
+          summary: card.summary,
+          scope: card.scope,
+          diffLines: card.diff_lines,
+          danger: card.danger,
+        });
+        if (ok) {
+          const retryPayload = Object.assign({}, payload, {
+            approval_token: card.approval_id,
+          });
+          const result = await rpcCall(`/api/svc/engine/owo_engine_${action}`, retryPayload);
+          if (approvals) {
+            approvals.approve(card.approval_id);
+            approvals.consume(card.approval_id, action);
+          }
+          return { status: 'approved', card, result };
+        }
+        if (approvals) {
+          approvals.deny(card.approval_id);
+        }
+        return { status: 'denied', card };
+      } finally {
+        if (onModalState) onModalState(null);
+      }
+    }
+  }
+
   return Object.freeze({
     DEFAULT_TRANSLATE_SNAP_BITS,
     DEFAULT_ROTATE_SNAP_BAM,
@@ -1610,5 +1697,7 @@
     createApprovalQueue,
     createDefaultScene,
     createEditorSession,
+    isApprovalRequiredError,
+    invokeEngineActionWithApproval,
   });
 });

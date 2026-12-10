@@ -40,6 +40,7 @@ fn fuzz_invalid_sessions_out_of_order_act_rewind_and_clean_teardown() {
     let sock_path = runtime_dir.join("control.sock");
     let server = DaemonServer::bind(DaemonOptions {
         config: EngineConfig::default(),
+        mcp_policy: McpPolicy::default(),
         runtime_dir,
         control_socket_path: sock_path,
         owod_socket_path: None,

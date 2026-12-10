@@ -4,6 +4,8 @@
 use owo_ctl::{AbilityManifest, CommandSpec, EventSpec, RiskTier, SurfaceSpec};
 use serde_json::{Map, Value};
 
+use crate::mcp::{McpPolicy, PolicyDecision};
+
 /// Canonical OwO Engine service identifier (`share/owo/components/engine.json`).
 pub const ENGINE_SERVICE_ID: &str = "engine";
 
@@ -1089,15 +1091,15 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         requires_approval: false,
         args: ARGS_TAPE_RECORD_BOT,
     },
-    // Pillar 5 Tier 3: prompt-user Micro-Approval Card (3 CTRL-03 tools)
+    // Pillar 5 Tier 3: Privileged / opt-in prompt-user Micro-Approval Card (3 CTRL-03 tools)
     EngineToolSpec {
         command: "engine.baseline_update",
         mcp_name: "owo_engine_baseline_update",
         cli_group: "baseline",
         cli_verb: "update",
-        description: "Stage a human-confirmed Micro-Approval Card to update golden visual/sim baselines.",
+        description: "Update golden visual/sim baselines (opt-in Micro-Approval Card under prompt-user).",
         risk_tier: RiskTier::Privileged,
-        requires_approval: true,
+        requires_approval: false,
         args: ARGS_BASELINE_UPDATE,
     },
     EngineToolSpec {
@@ -1105,9 +1107,9 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         mcp_name: "owo_engine_build_publish_wasm",
         cli_group: "build",
         cli_verb: "publish-wasm",
-        description: "Stage a human-confirmed Micro-Approval Card to publish a wasm32 web bundle.",
+        description: "Publish a wasm32 web bundle (opt-in Micro-Approval Card under prompt-user).",
         risk_tier: RiskTier::Privileged,
-        requires_approval: true,
+        requires_approval: false,
         args: ARGS_BUILD_PUBLISH_WASM,
     },
     EngineToolSpec {
@@ -1115,9 +1117,9 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         mcp_name: "owo_engine_config_write",
         cli_group: "config",
         cli_verb: "write",
-        description: "Stage a human-confirmed Micro-Approval Card to modify ~/.config/owo/engine.toml.",
+        description: "Modify ~/.config/owo/engine.toml (opt-in Micro-Approval Card under prompt-user).",
         risk_tier: RiskTier::Privileged,
-        requires_approval: true,
+        requires_approval: false,
         args: ARGS_CONFIG_WRITE,
     },
     // Pillar 5 Tier 1: Read-Only / Session (4 CTRL-04 Agent Play tools)
@@ -1318,10 +1320,16 @@ fn cmd(
     }
 }
 
-/// Builds the normative `engine` `AbilityManifest` aligned with `.owo-spec/products/owo-engine.md` §5
-/// and `share/owo/components/engine.json`.
+/// Builds the normative `engine` `AbilityManifest` under the default Start-Free (`Allow`) policy.
 #[must_use]
 pub fn engine_ability_manifest() -> AbilityManifest {
+    engine_ability_manifest_for_policy(&McpPolicy::default())
+}
+
+/// Builds the normative `engine` `AbilityManifest` with `requires_approval` computed dynamically
+/// from `policy` (`true` strictly for commands evaluating to [`PolicyDecision::PromptUser`]).
+#[must_use]
+pub fn engine_ability_manifest_for_policy(policy: &McpPolicy) -> AbilityManifest {
     let commands: Vec<CommandSpec> = ENGINE_TOOL_SPECS
         .iter()
         .map(|spec| {
@@ -1330,7 +1338,7 @@ pub fn engine_ability_manifest() -> AbilityManifest {
                 spec.description,
                 spec.input_schema(),
                 spec.risk_tier,
-                spec.requires_approval,
+                matches!(policy.evaluate(spec), PolicyDecision::PromptUser),
             )
         })
         .collect();
@@ -1374,8 +1382,15 @@ pub fn engine_ability_manifest() -> AbilityManifest {
     }
 }
 
-/// Returns `true` if `command` is a Pillar 5 privileged action requiring explicit human approval.
+/// Returns `true` if `command` requires human approval under the default policy (`false` under Start-Free `Allow`).
 #[must_use]
 pub fn command_requires_approval(command: &str) -> bool {
-    find_tool_by_command(command).is_some_and(|spec| spec.requires_approval)
+    command_requires_approval_for_policy(&McpPolicy::default(), command)
+}
+
+/// Returns `true` if `command` evaluates to [`PolicyDecision::PromptUser`] under `policy`.
+#[must_use]
+pub fn command_requires_approval_for_policy(policy: &McpPolicy, command: &str) -> bool {
+    find_tool_by_command(command)
+        .is_some_and(|spec| matches!(policy.evaluate(spec), PolicyDecision::PromptUser))
 }

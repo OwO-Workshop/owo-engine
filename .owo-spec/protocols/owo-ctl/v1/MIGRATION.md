@@ -115,7 +115,7 @@ Both flagship apps migrate in parallel against `owod`, proving live `theme.set` 
   - [ ] Register full `AbilityManifest` (`open_session`, `open_ui_surface`, `version`, `health`, surfaces, events).
   - [ ] Handle live `theme.set`, `config.changed`, `update.drain`, `health.report`, and `speak.*` subscription.
   - [ ] Warm `ui.sock` attachment with cold fallback; verify `tests/control.rs` + `tests/bridges.rs` pass with `owod` both running and stopped.
-- **Compatibility Invariant:** Standalone `OwO Mux` boots and passes all 8,000+ lines of `control.rs` / `bridges.rs` tests with `owod` absent; PTY descendants remain fail-closed blocked (`PTY_ANCESTRY_DENIED`) whether calling `control.sock` directly or via `owod`.
+- **Compatibility Invariant:** Standalone `OwO Mux` boots and passes all 8,000+ lines of `control.rs` / `bridges.rs` tests with `owod` absent; PTY descendants are tagged `CallerOrigin::PtyDescendant` and fail closed (`PTY_ANCESTRY_DENIED`) when `deny_pty_descendants = true` is opted into in `mcp-policy.toml` whether calling `control.sock` directly or via `owod`.
 - **Rollback / Fallback:** Disable outbound `owod` dial (or stop `owod`); Mux falls back to local `kqueue` config watching, direct `control.sock`, and `bridges.rs` Speak polling.
 
 #### 3B. `OwO-Workshop/owo-speak`

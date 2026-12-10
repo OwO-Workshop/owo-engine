@@ -175,10 +175,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
         idx += 1;
     }
 
-    // Validate types/bounds/unknown fields; defer required-field errors on Tier-3 without token
-    // so the daemon can stage a Pillar 5 Micro-Approval Card and return ApprovalRequired.
-    let check_required = !spec.requires_approval || approval_token.is_some();
-    validate_tool_arguments(spec, &arguments, check_required)?;
+    // Validate all arguments (types, bounds, unknown fields, and required fields) directly.
+    validate_tool_arguments(spec, &arguments, true)?;
 
     Ok(CliParseOutcome::Invoke(ParsedCliInvocation {
         spec,

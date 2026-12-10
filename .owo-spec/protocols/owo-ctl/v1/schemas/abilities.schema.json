@@ -63,7 +63,7 @@
         "risk_tier": { "$ref": "#/$defs/riskTier" },
         "requires_approval": {
           "type": "boolean",
-          "description": "True if invocation requires a Pillar 5 Micro-Approval Card by default."
+          "description": "Advisory UI metadata indicating a mutating or high-impact command (e.g., for badges or opt-in policy presets). Does NOT force prompts or override mcp-policy.toml (which defaults to 'allow')."
         }
       }
     },

@@ -22,6 +22,7 @@ use owo_ctl::{
 };
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
+use owo_engine_daemon::mcp::McpPolicy;
 use serde_json::{Map, json};
 
 #[test]
@@ -66,6 +67,7 @@ local_only = true
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: baseline_cfg,
+            mcp_policy: McpPolicy::default(),
             runtime_dir,
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,

@@ -643,45 +643,32 @@
       approvalBtn.addEventListener('click', async () => {
         const action = approvalBtn.getAttribute('data-approval-action');
         try {
-          const card = session.approvals.stage(
-            action,
-            `Confirm privileged OwO Engine action: ${action}`,
-            [`+ invoke owo_engine_${action} (requires human approval)`],
-            JSON.stringify({ action })
-          );
-          if (owoUI && typeof owoUI.confirmApproval === 'function') {
-            activeModalApprovalId = card.approval_id;
-            renderMirrorAndApprovals();
-            try {
-              const ok = await owoUI.confirmApproval({
-                title: `Approve owo_engine_${action}`,
-                badge: 'Pillar 5 prompt-user',
-                summary: card.summary,
-                scope: card.scope,
-                diffLines: card.diff_lines,
-                danger: card.danger,
-                container: el.approvalModalHost || el.approvalHost,
-              });
-              if (ok) {
-                if (rpcCall) {
-                  await rpcCall(`/api/svc/engine/owo_engine_${action}`, {
-                    approved: true,
-                    approval_id: card.approval_id,
-                  });
-                }
-                session.approvals.approve(card.approval_id);
-                session.approvals.consume(card.approval_id, action);
-              } else {
-                session.approvals.deny(card.approval_id);
-              }
-              notify(ok ? `Approved ${action}` : `Denied ${action}`, ok ? 'ok' : 'warn');
-            } finally {
-              activeModalApprovalId = null;
+          const outcome = await core.invokeEngineActionWithApproval(action, {}, {
+            rpcCall,
+            approvals: session.approvals,
+            confirmApproval:
+              owoUI && typeof owoUI.confirmApproval === 'function'
+                ? (modalOpts) =>
+                    owoUI.confirmApproval(
+                      Object.assign({}, modalOpts, {
+                        container: el.approvalModalHost || el.approvalHost,
+                      })
+                    )
+                : null,
+            onModalState: (modalId) => {
+              activeModalApprovalId = modalId;
               renderMirrorAndApprovals();
-            }
+            },
+          });
+          renderMirrorAndApprovals();
+          if (outcome.status === 'executed') {
+            notify(`Executed ${action}`, 'ok');
+          } else if (outcome.status === 'approved') {
+            notify(`Approved ${action}`, 'ok');
+          } else if (outcome.status === 'denied') {
+            notify(`Denied ${action}`, 'warn');
           } else {
-            renderMirrorAndApprovals();
-            notify(`Staged Pillar 5 card for ${action}`, 'ok');
+            notify(`Staged approval card for ${action}`, 'ok');
           }
         } catch (err) {
           notify(err.message, 'error');

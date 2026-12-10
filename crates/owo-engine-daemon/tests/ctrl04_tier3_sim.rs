@@ -41,6 +41,7 @@ fn exported_ghost_tape_replays_bit_exact_across_native_and_wasm32() {
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir,
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,

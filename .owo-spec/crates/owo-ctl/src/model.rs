@@ -680,6 +680,8 @@ pub struct CommandSpec {
     pub input_schema: Map<String, Value>,
     pub output_schema: Map<String, Value>,
     pub risk_tier: RiskTier,
+    /// Advisory UI metadata indicating a mutating or high-impact command.
+    /// Does NOT block execution or override `~/.config/owo/mcp-policy.toml` (which defaults to `allow`).
     pub requires_approval: bool,
 }
 
