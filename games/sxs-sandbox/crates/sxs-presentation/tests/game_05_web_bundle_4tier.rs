@@ -114,7 +114,49 @@ fn tier1_and_tier2_static_web_dist_bundle_assembly_and_fail_closed_gates() {
     ));
     fs::write(dist.join(LOADER_JS_FILENAME), orig_loader).expect("restore loader");
 
-    // Fail-closed 4: corrupting game_webgl.wasm magic is rejected.
+    // Fail-closed 4: tampering with index.html or emptying bundle-manifest.json is rejected.
+    let orig_index = fs::read_to_string(dist.join(INDEX_HTML_FILENAME)).expect("read index");
+    fs::write(
+        dist.join(INDEX_HTML_FILENAME),
+        format!("{orig_index}<script>/* game logic */</script>"),
+    )
+    .expect("tamper index");
+    assert!(matches!(
+        validate_static_web_dist(&dist),
+        Err(WebBundleError::ProhibitedArtifact(_))
+    ));
+    fs::write(dist.join(INDEX_HTML_FILENAME), orig_index).expect("restore index");
+
+    let orig_manifest =
+        fs::read_to_string(dist.join(BUNDLE_MANIFEST_FILENAME)).expect("read manifest");
+    fs::write(dist.join(BUNDLE_MANIFEST_FILENAME), b"").expect("empty manifest");
+    assert!(matches!(
+        validate_static_web_dist(&dist),
+        Err(WebBundleError::ProhibitedArtifact(_))
+    ));
+    fs::write(dist.join(BUNDLE_MANIFEST_FILENAME), orig_manifest).expect("restore manifest");
+
+    // Fail-closed 5: '..' path traversal in dist path is rejected.
+    let traversal_path = dist.join("..").join("escaped");
+    assert!(matches!(
+        validate_static_web_dist(&traversal_path),
+        Err(WebBundleError::ProhibitedArtifact(_))
+    ));
+
+    // Fail-closed 6: symlinked dist_dir is rejected (Unix).
+    #[cfg(unix)]
+    {
+        let symlink_path = scratch_dist("symlink_dist");
+        let _ = fs::remove_file(&symlink_path);
+        std::os::unix::fs::symlink(&dist, &symlink_path).expect("create symlink");
+        assert!(matches!(
+            validate_static_web_dist(&symlink_path),
+            Err(WebBundleError::ProhibitedArtifact(_))
+        ));
+        let _ = fs::remove_file(&symlink_path);
+    }
+
+    // Fail-closed 7: corrupting game_webgl.wasm magic is rejected.
     fs::write(dist.join(WEBGL_WASM_FILENAME), b"NOT_WASM_BYTES").expect("corrupt webgl wasm");
     assert!(matches!(
         validate_static_web_dist(&dist),
@@ -152,5 +194,8 @@ fn tier2_ghost_draw_instances_and_hud_flag_sync() {
     hud.sync(session.hud());
     assert!(!hud.hud().has_flag(SXS_HUD_FLAG_GHOST_ACTIVE));
     hud.set_ghost_active(true);
+    assert!(hud.hud().has_flag(SXS_HUD_FLAG_GHOST_ACTIVE));
+    // Ratchet: subsequent sync() must not clobber the ghost-active flag.
+    hud.sync(session.hud());
     assert!(hud.hud().has_flag(SXS_HUD_FLAG_GHOST_ACTIVE));
 }

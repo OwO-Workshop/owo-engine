@@ -53,8 +53,8 @@ pub use play_bridge::{
 };
 pub use sandbox::{
     DRIVER_BOT_RHAI, DUNE_RUNNER_RHAI, ROCK_CRAWLER_RHAI, SandboxCheckpoint, SandboxMode,
-    SandboxModeState, SxsPreset, SxsSandboxError, SxsSandboxSession, SxsSandboxStepInput,
-    SxsSandboxTickReport, SxsSandboxWorld, default_sandbox_checkpoints,
+    SandboxModeState, SxsPreset, SxsRewindMeta, SxsSandboxError, SxsSandboxSession,
+    SxsSandboxStepInput, SxsSandboxTickReport, SxsSandboxWorld, default_sandbox_checkpoints,
     four_biome_loop_checkpoints,
 };
 pub use script_api::{

@@ -45,10 +45,6 @@ impl SxsHudBridge {
             SXS_HUD_FLAG_SCRIPT_FAULT,
             (flags & SXS_HUD_FLAG_SCRIPT_FAULT) != 0,
         );
-        self.inner.set_flag(
-            SXS_HUD_FLAG_GHOST_ACTIVE,
-            (flags & SXS_HUD_FLAG_GHOST_ACTIVE) != 0,
-        );
 
         let raw = telemetry.as_slice();
         for (i, &val) in raw

@@ -92,14 +92,7 @@ const fn clamp_i16(v: i16, min: i16, max: i16) -> i16 {
 /// Convert milli-units clamped to `[min, 1000]` into `I16F16` via exact integer ratio.
 #[inline]
 const fn milli_to_fixed(milli: i16, min: i16) -> Fixed {
-    let clamped = if milli < min {
-        min
-    } else if milli > 1_000 {
-        1_000
-    } else {
-        milli
-    };
-    Fixed::saturating_from_ratio(clamped as i32, 1_000)
+    Fixed::saturating_from_ratio(clamp_i16(milli, min, 1_000) as i32, 1_000)
 }
 
 /// 296-byte zero-padding `#[repr(C)]` POD SxS simulation world with [`SimHeader`] at byte offset `0`.

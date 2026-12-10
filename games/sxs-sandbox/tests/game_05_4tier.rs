@@ -331,6 +331,37 @@ fn tier2_live_watchable_agent_driving_via_owo_engine_play_surface() {
         ghost_race.ghost().expect("ghost").driver().chain_hash(),
         expected_chain
     );
+
+    // Ratchet: rewinding to tick 0 preserves SandboxMode::Checkpoint and replays bit-exact.
+    let mut rewind0 = SxsPlaySessionBridge::start(
+        SANDBOX_WORLD_SEED,
+        map_hash,
+        SxsPreset::DuneRunner,
+        default_sandbox_checkpoints(),
+        SandboxMode::Checkpoint,
+        64,
+        Arc::clone(&bvh),
+    )
+    .expect("rewind0 start");
+    let first = rewind0
+        .play_act(InputSnapshot::new(0, 0, 26_000), 30, Arc::clone(&bvh))
+        .expect("act 30");
+    assert_eq!(
+        rewind0.session().world().sandbox.sandbox_mode(),
+        SandboxMode::Checkpoint
+    );
+    let _ = rewind0.play_rewind(0).expect("rewind to 0");
+    let replayed = rewind0
+        .play_act(InputSnapshot::new(0, 0, 26_000), 30, Arc::clone(&bvh))
+        .expect("replay 30");
+    assert_eq!(
+        rewind0.session().world().sandbox.sandbox_mode(),
+        SandboxMode::Checkpoint
+    );
+    assert_eq!(
+        replayed.chain_hash_hex, first.chain_hash_hex,
+        "play_rewind(0) must preserve mode and replay bit-exact chain_hash"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -404,12 +435,31 @@ fn tier4_fuzz_corrupt_tape_urls_disconnected_ghosts_and_extreme_bot_perturbation
             .expect("player continues after invalid #tape=");
     }
 
-    // Confirm wrong-width specifically reports InputWidthMismatch.
+    // Confirm wrong-width specifically reports InputWidthMismatch, and wrong tick rate reports TickRateMismatch.
     assert!(matches!(
         decode_sxs_ghost_fragment(&wrong_width_tape),
         Err(GhostRaceError::InputWidthMismatch {
             found: 8,
             expected: 12
+        })
+    ));
+    let wrong_rate_tape = {
+        let mut b = TapeBuilder::new(
+            120,
+            u16::try_from(SXS_TAPE_FRAME_BYTES).unwrap(),
+            SANDBOX_WORLD_SEED,
+            map_hash,
+        )
+        .expect("120hz tape");
+        b.push_frame(&SxsInput::default().to_le_bytes())
+            .expect("frame");
+        encode_tape_fragment(&b.finish([0x33; 32])).expect("encode")
+    };
+    assert!(matches!(
+        decode_sxs_ghost_fragment(&wrong_rate_tape),
+        Err(GhostRaceError::TickRateMismatch {
+            found: 120,
+            expected: 60
         })
     ));
 

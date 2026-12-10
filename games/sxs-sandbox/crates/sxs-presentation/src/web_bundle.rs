@@ -11,7 +11,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use owo_engine_asset::BakeBudgets;
 use owo_engine_web::{BOOT_LOADER_JS, INDEX_HTML, WEBGL_WASM_FILENAME, WEBGPU_WASM_FILENAME};
@@ -155,6 +155,7 @@ pub fn assemble_static_web_dist(
     webgpu_wasm_bytes: &[u8],
     webgl_wasm_bytes: &[u8],
 ) -> Result<StaticWebBundleManifest, WebBundleError> {
+    guard_safe_dist_dir(out_dir)?;
     validate_wasm_bytes(WEBGPU_WASM_FILENAME, webgpu_wasm_bytes)?;
     validate_wasm_bytes(WEBGL_WASM_FILENAME, webgl_wasm_bytes)?;
     validate_loader_shim_str(BOOT_LOADER_JS)?;
@@ -163,6 +164,7 @@ pub fn assemble_static_web_dist(
         .map_err(|e| WebBundleError::Bake(e.to_string()))?;
 
     fs::create_dir_all(out_dir).map_err(|e| WebBundleError::Io(e.to_string()))?;
+    guard_safe_dist_dir(out_dir)?;
 
     write_file(out_dir, INDEX_HTML_FILENAME, INDEX_HTML.as_bytes())?;
     write_file(out_dir, LOADER_JS_FILENAME, BOOT_LOADER_JS.as_bytes())?;
@@ -179,8 +181,7 @@ pub fn assemble_static_web_dist(
         let baked_chunk = baked
             .bake
             .chunks
-            .get(&filename)
-            .or_else(|| baked.bake.chunks.values().find(|c| c.filename == filename))
+            .get(biome.slug())
             .ok_or_else(|| WebBundleError::MissingFile(filename.clone()))?;
         write_file(out_dir, &filename, &baked_chunk.bytes)?;
         chunk_entries.push(BundleChunkEntry {
@@ -224,6 +225,7 @@ pub fn assemble_static_web_dist(
 pub fn validate_static_web_dist(
     dist_dir: &Path,
 ) -> Result<StaticWebBundleManifest, WebBundleError> {
+    guard_safe_dist_dir(dist_dir)?;
     let entries = fs::read_dir(dist_dir).map_err(|e| WebBundleError::Io(e.to_string()))?;
 
     let mut seen = BTreeSet::new();
@@ -232,12 +234,11 @@ pub fn validate_static_web_dist(
     for entry in entries {
         let entry = entry.map_err(|e| WebBundleError::Io(e.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let meta = entry
-            .metadata()
-            .map_err(|e| WebBundleError::Io(e.to_string()))?;
-        if !meta.is_file() {
+        let meta =
+            fs::symlink_metadata(entry.path()).map_err(|e| WebBundleError::Io(e.to_string()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(WebBundleError::ProhibitedArtifact(format!(
-                "non-file entry in dist/: {name}"
+                "non-regular or symlink entry in dist/: {name}"
             )));
         }
 
@@ -285,8 +286,23 @@ pub fn validate_static_web_dist(
     }
     chunk_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let index_bytes = fs::read(dist_dir.join(INDEX_HTML_FILENAME))
+    let index_str = fs::read_to_string(dist_dir.join(INDEX_HTML_FILENAME))
         .map_err(|e| WebBundleError::Io(e.to_string()))?;
+    if index_str != INDEX_HTML {
+        return Err(WebBundleError::ProhibitedArtifact(
+            "index.html must match canonical minimal INDEX_HTML shell".to_owned(),
+        ));
+    }
+    let manifest_str = fs::read_to_string(dist_dir.join(BUNDLE_MANIFEST_FILENAME))
+        .map_err(|e| WebBundleError::Io(e.to_string()))?;
+    if manifest_str.is_empty()
+        || is_native_binary_header(manifest_str.as_bytes())
+        || !manifest_str.contains("\"web_only\": true")
+    {
+        return Err(WebBundleError::ProhibitedArtifact(
+            BUNDLE_MANIFEST_FILENAME.to_owned(),
+        ));
+    }
     let loader_str = fs::read_to_string(dist_dir.join(LOADER_JS_FILENAME))
         .map_err(|e| WebBundleError::Io(e.to_string()))?;
     validate_loader_shim_str(&loader_str)?;
@@ -321,7 +337,7 @@ pub fn validate_static_web_dist(
         game_id: "sxs-sandbox".to_owned(),
         target: "wasm32-unknown-unknown".to_owned(),
         web_only: true,
-        index_html_bytes: index_bytes.len(),
+        index_html_bytes: index_str.len(),
         loader_js_bytes: loader_str.len(),
         webgpu_wasm_bytes: webgpu_bytes.len(),
         webgl_wasm_bytes: webgl_bytes.len(),
@@ -330,8 +346,26 @@ pub fn validate_static_web_dist(
     })
 }
 
+fn guard_safe_dist_dir(dir: &Path) -> Result<(), WebBundleError> {
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(WebBundleError::ProhibitedArtifact(format!(
+            "dist path contains '..' traversal: {}",
+            dir.display()
+        )));
+    }
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(WebBundleError::ProhibitedArtifact(format!(
+            "dist path is a symlink: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 fn validate_wasm_bytes(name: &str, bytes: &[u8]) -> Result<(), WebBundleError> {
-    if bytes.len() < 8 || bytes[..4] != WASM_MAGIC || is_native_binary_header(bytes) {
+    if bytes.len() < 8 || bytes[..4] != WASM_MAGIC {
         return Err(WebBundleError::InvalidWasmMagic(name.to_owned()));
     }
     Ok(())
@@ -373,7 +407,15 @@ fn is_native_binary_header(bytes: &[u8]) -> bool {
 }
 
 fn write_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), WebBundleError> {
-    fs::write(dir.join(filename), bytes).map_err(|e| WebBundleError::Io(e.to_string()))
+    let target = dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(WebBundleError::ProhibitedArtifact(format!(
+            "refusing to write through symlink: {filename}"
+        )));
+    }
+    fs::write(target, bytes).map_err(|e| WebBundleError::Io(e.to_string()))
 }
 
 /// Returns `true` iff `name` strictly matches `chunk_<64-lowercase-hex>.lpak`.

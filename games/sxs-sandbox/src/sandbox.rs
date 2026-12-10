@@ -592,6 +592,17 @@ pub struct SxsSandboxTickReport {
     pub checkpoint_crossed: bool,
 }
 
+/// Non-POD session side-state captured alongside a [`owo_engine_sim::Snapshot<SxsSandboxWorld>`]
+/// so deterministic rewinds preserve active tuning, queued mode switches, and checkpoint hooks.
+#[derive(Clone, Debug)]
+pub struct SxsRewindMeta {
+    config: SxsConfig,
+    pending_mode: Option<SandboxMode>,
+    pending_init_commands: CommandBatch,
+    pending_checkpoint_event: Option<OrderedMap>,
+    cumulative_script_faults: u32,
+}
+
 /// High-level Layer 2 SxS Sandbox session combining [`SimDriver<SxsSandboxWorld>`],
 /// [`ScriptRuntime`] (with SxS Rhai API + `SCRP-05` hot-reload), active [`SxsConfig`],
 /// and post-commit read-only [`SxsHudTelemetry`].
@@ -771,15 +782,30 @@ impl SxsSandboxSession {
         Some(self.checkpoints[idx])
     }
 
-    /// Restore a committed [`owo_engine_sim::Snapshot<SxsSandboxWorld>`] for deterministic rewind.
-    pub fn restore_snapshot(
+    /// Capture non-POD session metadata alongside a [`SimDriver`] snapshot for exact rewind.
+    pub fn capture_rewind_meta(&self) -> SxsRewindMeta {
+        SxsRewindMeta {
+            config: self.config,
+            pending_mode: self.pending_mode,
+            pending_init_commands: self.pending_init_commands.clone(),
+            pending_checkpoint_event: self.pending_checkpoint_event.clone(),
+            cumulative_script_faults: self.cumulative_script_faults,
+        }
+    }
+
+    /// Restore a committed [`owo_engine_sim::Snapshot<SxsSandboxWorld>`] and its paired
+    /// [`SxsRewindMeta`] so subsequent ticks match an unrewound run bit-for-bit.
+    pub fn restore_snapshot_with_meta(
         &mut self,
         snapshot: &owo_engine_sim::Snapshot<SxsSandboxWorld>,
+        meta: &SxsRewindMeta,
     ) -> Result<(), SxsSandboxError> {
         self.driver.restore(snapshot)?;
-        self.pending_mode = None;
-        self.pending_init_commands = CommandBatch::default();
-        self.pending_checkpoint_event = None;
+        self.config = meta.config;
+        self.pending_mode = meta.pending_mode;
+        self.pending_init_commands = meta.pending_init_commands.clone();
+        self.pending_checkpoint_event = meta.pending_checkpoint_event.clone();
+        self.cumulative_script_faults = meta.cumulative_script_faults;
         self.hud = SxsHudTelemetry::from_committed(
             self.driver.world(),
             self.driver.chain_hash(),
@@ -856,7 +882,8 @@ impl SxsSandboxSession {
         input: SxsInput,
         bvh: Arc<StaticBvh>,
     ) -> Result<SxsSandboxTickReport, SxsSandboxError> {
-        let (report, _) = self.step_tick_internal(Some(input), bvh, None)?;
+        let (report, _) =
+            self.step_tick_internal(Some(input), bvh, None::<fn(SxsInput) -> SxsInput>)?;
         Ok(report)
     }
 
@@ -867,7 +894,7 @@ impl SxsSandboxSession {
         &mut self,
         bvh: Arc<StaticBvh>,
     ) -> Result<(SxsSandboxTickReport, SxsInput), SxsSandboxError> {
-        self.step_tick_internal(None, bvh, None)
+        self.step_tick_internal(None, bvh, None::<fn(SxsInput) -> SxsInput>)
     }
 
     /// Execute one autonomous bot tick with an optional post-script input perturbation
@@ -877,25 +904,14 @@ impl SxsSandboxSession {
         bvh: Arc<StaticBvh>,
         perturb: impl FnOnce(SxsInput) -> SxsInput,
     ) -> Result<(SxsSandboxTickReport, SxsInput), SxsSandboxError> {
-        let mut opt = Some(perturb);
-        self.step_tick_internal(
-            None,
-            bvh,
-            Some(&mut |inp| {
-                if let Some(f) = opt.take() {
-                    f(inp)
-                } else {
-                    inp
-                }
-            }),
-        )
+        self.step_tick_internal(None, bvh, Some(perturb))
     }
 
     fn step_tick_internal(
         &mut self,
         explicit_input: Option<SxsInput>,
         bvh: Arc<StaticBvh>,
-        perturb: Option<&mut dyn FnMut(SxsInput) -> SxsInput>,
+        perturb: Option<impl FnOnce(SxsInput) -> SxsInput>,
     ) -> Result<(SxsSandboxTickReport, SxsInput), SxsSandboxError> {
         let applied = self.apply_pending_reloads()?;
         let hot_swaps_applied = applied.len();

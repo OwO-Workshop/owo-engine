@@ -71,9 +71,8 @@ fn on_tick(q, cmds) {
     let abs_steer = if steer < 0 { -steer } else { steer };
 
     // Speed-governed throttle & corner braking (pure integer mm/s targets).
-    let throttle = 760;
+    let throttle = 820;
     let brake = 0;
-    let handbrake = 0;
 
     if dot < 0 {
         if speed > 14000 {
@@ -81,7 +80,6 @@ fn on_tick(q, cmds) {
             brake = 600;
         } else {
             throttle = 520;
-            brake = 0;
         }
     } else if abs_steer > 650 {
         if speed > 18000 {
@@ -92,17 +90,14 @@ fn on_tick(q, cmds) {
         }
     } else if speed > 36000 {
         throttle = 350;
-    } else {
-        throttle = 820;
     }
 
     // Biome-adaptive drivetrain selection for traction across Rock, Sand, Mud, Snow/Ice.
-    let desired_dt = sxs_drivetrain_4wd();
-    if biome == sxs_biome_red_rock() || biome == sxs_biome_alpine_mud() {
-        desired_dt = sxs_drivetrain_diff_lock();
-    } else if biome == sxs_biome_desert_dunes() && abs_steer < 400 {
-        desired_dt = sxs_drivetrain_4wd();
-    }
+    let desired_dt = if biome == sxs_biome_red_rock() || biome == sxs_biome_alpine_mud() {
+        sxs_drivetrain_diff_lock()
+    } else {
+        sxs_drivetrain_4wd()
+    };
 
     if q.get_int("drivetrain") != desired_dt {
         cmds.emit("sxs.set_drivetrain", #{
@@ -114,7 +109,7 @@ fn on_tick(q, cmds) {
         throttle: throttle,
         brake: brake,
         steer: steer,
-        handbrake: handbrake
+        handbrake: 0
     });
 
     cmds.emit("sxs.hud_user", #{

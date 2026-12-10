@@ -20,6 +20,9 @@ if [[ -z "$OUT_DIR" ]]; then
   printf 'Usage: %s <out_dir>\n' "$0" >&2
   exit 2
 fi
+if [[ "$OUT_DIR" != /* ]]; then
+  OUT_DIR="${PWD}/${OUT_DIR}"
+fi
 
 BASE_TARGET="${CARGO_TARGET_DIR:-${GAME_WS}/target}"
 WEBGPU_TARGET="${BASE_TARGET}/webgpu"

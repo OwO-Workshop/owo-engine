@@ -45,6 +45,8 @@ pub enum GhostRaceError {
     Tape(TapeError),
     /// Frame width in the `#tape=` header did not match [`SXS_TAPE_FRAME_BYTES`].
     InputWidthMismatch { found: u16, expected: u16 },
+    /// Tick rate in the `#tape=` header did not match [`SXS_TAPE_TICK_RATE_HZ`].
+    TickRateMismatch { found: u16, expected: u16 },
     /// Underlying SxS sandbox simulation/script error.
     Sandbox(SxsSandboxError),
 }
@@ -61,6 +63,12 @@ impl fmt::Display for GhostRaceError {
                 write!(
                     f,
                     "ghost tape input_bytes {found} does not match expected {expected}"
+                )
+            }
+            Self::TickRateMismatch { found, expected } => {
+                write!(
+                    f,
+                    "ghost tape tick_rate_hz {found} does not match expected {expected}"
                 )
             }
             Self::Sandbox(e) => write!(f, "ghost sandbox error: {e}"),
@@ -190,6 +198,12 @@ pub fn decode_sxs_ghost_fragment_with_limits(
         return Err(GhostRaceError::InputWidthMismatch {
             found: tape.header().input_bytes,
             expected,
+        });
+    }
+    if tape.header().tick_rate_hz != SXS_TAPE_TICK_RATE_HZ {
+        return Err(GhostRaceError::TickRateMismatch {
+            found: tape.header().tick_rate_hz,
+            expected: SXS_TAPE_TICK_RATE_HZ,
         });
     }
     Ok(tape)

@@ -2,6 +2,7 @@
 //! 8-byte [`InputSnapshot`] frames, bounded [`SnapshotRing`] rewind, metadata-only `<= 4 KiB`
 //! tick telemetry, and `#tape=` ghost export (`GAME-05`).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use owo_engine_math::{Angle, FxQuat, WorldCoord, WorldVec3};
@@ -11,7 +12,7 @@ use owo_engine_sim::{
 
 use crate::ghost::{GhostRaceError, SXS_TAPE_TICK_RATE_HZ};
 use crate::sandbox::{
-    SandboxCheckpoint, SandboxMode, SxsPreset, SxsSandboxSession, SxsSandboxWorld,
+    SandboxCheckpoint, SandboxMode, SxsPreset, SxsRewindMeta, SxsSandboxSession, SxsSandboxWorld,
 };
 use crate::sim::{DEFAULT_SPAWN_Y, SXS_TAPE_FRAME_BYTES, SxsInput};
 
@@ -123,8 +124,10 @@ pub struct SxsPlaySessionBridge {
     map_hash: [u8; 32],
     session: SxsSandboxSession,
     snapshots: SnapshotRing<SxsSandboxWorld>,
+    rewind_meta: BTreeMap<u64, SxsRewindMeta>,
     history: Vec<SxsInput>,
-    events: Vec<SxsPlayEventSummary>,
+    events: VecDeque<SxsPlayEventSummary>,
+    event_capacity: usize,
 }
 
 impl SxsPlaySessionBridge {
@@ -156,13 +159,18 @@ impl SxsPlaySessionBridge {
             .push(session.driver().snapshot())
             .map_err(|e| GhostRaceError::Sandbox(crate::sandbox::SxsSandboxError::Sim(e)))?;
 
+        let mut rewind_meta = BTreeMap::new();
+        rewind_meta.insert(0, session.capture_rewind_meta());
+
         let mut bridge = Self {
             seed,
             map_hash,
             session,
             snapshots,
+            rewind_meta,
             history: Vec::new(),
-            events: Vec::new(),
+            events: VecDeque::with_capacity(cap.min(256)),
+            event_capacity: cap,
         };
         bridge.record_event();
         Ok(bridge)
@@ -181,15 +189,24 @@ impl SxsPlaySessionBridge {
         for _ in 0..ticks {
             let _ = self.session.step_tick(sxs_input, Arc::clone(&bvh))?;
             self.history.push(sxs_input);
+            let snapshot = self.session.driver().snapshot();
+            let tick = snapshot.tick;
             self.snapshots
-                .push(self.session.driver().snapshot())
+                .push(snapshot)
                 .map_err(|e| GhostRaceError::Sandbox(crate::sandbox::SxsSandboxError::Sim(e)))?;
+            self.rewind_meta
+                .insert(tick, self.session.capture_rewind_meta());
+            if let Some(oldest) = self.snapshots.oldest() {
+                let min_tick = oldest.tick;
+                self.rewind_meta.retain(|&k, _| k >= min_tick);
+            }
         }
         Ok(self.record_event())
     }
 
     /// Rewind to `target_tick` using the bounded [`SnapshotRing`] (`owo_engine_play_rewind`),
-    /// truncating recorded history so subsequent `play_act` calls branch cleanly.
+    /// restoring paired session metadata (`SxsConfig`, `pending_mode`, `pending_checkpoint_event`)
+    /// and truncating recorded history so subsequent `play_act` calls branch cleanly.
     pub fn play_rewind(&mut self, target_tick: u64) -> Result<SxsPlayEventSummary, GhostRaceError> {
         let snap = *self.snapshots.get_tick(target_tick).ok_or_else(|| {
             GhostRaceError::Tape(owo_engine_sim::TapeError::TickCountMismatch {
@@ -197,8 +214,15 @@ impl SxsPlaySessionBridge {
                 decoded: self.session.driver().tick_count(),
             })
         })?;
-        self.session.restore_snapshot(&snap)?;
+        let meta = self.rewind_meta.get(&target_tick).cloned().ok_or_else(|| {
+            GhostRaceError::Tape(owo_engine_sim::TapeError::TickCountMismatch {
+                declared: target_tick,
+                decoded: self.session.driver().tick_count(),
+            })
+        })?;
+        self.session.restore_snapshot_with_meta(&snap, &meta)?;
         let _ = self.snapshots.truncate_after(target_tick);
+        self.rewind_meta.retain(|&k, _| k <= target_tick);
         let keep = usize::try_from(target_tick).unwrap_or(self.history.len());
         self.history.truncate(keep);
         Ok(self.record_event())
@@ -245,15 +269,18 @@ impl SxsPlaySessionBridge {
         &self.session
     }
 
-    /// Read-only log of emitted watchable [`SxsPlayEventSummary`] frames.
+    /// Read-only iterator over bounded watchable [`SxsPlayEventSummary`] frames.
     #[inline]
-    pub fn watch_events(&self) -> &[SxsPlayEventSummary] {
+    pub fn watch_events(&self) -> &VecDeque<SxsPlayEventSummary> {
         &self.events
     }
 
     fn record_event(&mut self) -> SxsPlayEventSummary {
         let summary = self.observe();
-        self.events.push(summary.clone());
+        if self.events.len() >= self.event_capacity {
+            let _ = self.events.pop_front();
+        }
+        self.events.push_back(summary.clone());
         summary
     }
 }
