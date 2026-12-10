@@ -205,7 +205,14 @@ fn serve_owod_client_loop(stream: &mut UnixStream, max_frame_bytes: usize, state
                     Ok(result) => Envelope::ResOk { id, result },
                     Err(error) => Envelope::ResErr { id, error },
                 };
-                if owo_ctl::write_frame(stream, &response, cap).is_err() {
+                let should_quit =
+                    method == "lifecycle.quit" && matches!(response, Envelope::ResOk { .. });
+                let write_res = owo_ctl::write_frame(stream, &response, cap);
+                if should_quit {
+                    state.shutdown.store(true, Ordering::SeqCst);
+                    return;
+                }
+                if write_res.is_err() {
                     return;
                 }
             }

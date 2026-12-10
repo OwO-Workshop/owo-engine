@@ -21,7 +21,7 @@ use owo_ctl::{
     PROTOCOL_VERSION_STR, PeerAuthPolicy, PollInterest, ProductAbilitiesRecord, ProtocolCompat,
     ServerConfig, ServiceHealthStatus, SubsystemHealth, ThemePreset, UpdateDrainParams,
     UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, VerifiedPeer,
-    event_topic_matches_service, is_valid_command_name, wait_ready,
+    event_topic_matches_service, is_valid_command_name, is_valid_surface_id, wait_ready,
 };
 use owo_engine_editor_ir::{
     AgentMirrorSession, EditorBus, PIE_DEFAULT_SNAPSHOT_CAPACITY, PieSession, ReplayScrubber,
@@ -265,7 +265,7 @@ impl DaemonServer {
     }
 
     /// Runs the standalone `control.sock` accept loop (and optional `owod.sock` bridge thread)
-    /// until `shutdown` is signalled via `shutdown_handle()` or `update.drain`.
+    /// until `shutdown` is signalled via `shutdown_handle()`, `lifecycle.quit`, or `update.drain`.
     pub fn run(&self) -> Result<(), DaemonError> {
         let owo_cfg_watcher = self.state.owo_config_path_snapshot().and_then(|p| {
             match OwoConfigWatcher::start(p, self.state.logger_snapshot()) {
@@ -435,6 +435,7 @@ pub(crate) fn engine_capabilities() -> Vec<String> {
         "health",
         "config",
         "events",
+        "lifecycle",
         "updates",
     ]
     .into_iter()
@@ -535,7 +536,14 @@ fn serve_handshaken_stream<S: Read + Write>(
                     Ok(result) => Envelope::ResOk { id, result },
                     Err(error) => Envelope::ResErr { id, error },
                 };
-                owo_ctl::write_frame(stream, &response, cap)?;
+                let should_quit =
+                    method == "lifecycle.quit" && matches!(response, Envelope::ResOk { .. });
+                let write_res = owo_ctl::write_frame(stream, &response, cap);
+                if should_quit {
+                    state.shutdown.store(true, Ordering::SeqCst);
+                    return write_res.map_err(DaemonError::from);
+                }
+                write_res?;
             }
             Envelope::Notify { method, params, .. } => {
                 if method == "config.changed" {
@@ -665,6 +673,8 @@ pub fn dispatch_request(
             out.insert("payload_bytes".into(), Value::from(bytes as u64));
             Ok(out)
         }
+        "lifecycle.close_windows" => handle_lifecycle_close_windows(params),
+        "lifecycle.quit" => handle_lifecycle_quit(params),
         "update.prepare" => {
             let parsed: UpdatePrepareParams = serde_json::from_value(Value::Object(params))
                 .map_err(|err| {
@@ -721,6 +731,83 @@ pub fn dispatch_request(
             format!("unknown method `{method}`"),
         )),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleCloseWindowsParams {
+    surface: Option<String>,
+    all: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleQuitParams {
+    reason: Option<String>,
+    deadline_ms: Option<u64>,
+}
+
+fn handle_lifecycle_close_windows(
+    params: Map<String, Value>,
+) -> Result<Map<String, Value>, ErrorObject> {
+    let parsed: LifecycleCloseWindowsParams = serde_json::from_value(Value::Object(params))
+        .map_err(|err| {
+            ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!("invalid lifecycle.close_windows params: {err}"),
+            )
+        })?;
+    let invalid_reason = match (parsed.surface.as_deref(), parsed.all) {
+        (Some(surface), None | Some(false)) if is_valid_surface_id(surface) => None,
+        (Some(surface), None | Some(false)) => Some(format!(
+            "lifecycle.close_windows: invalid surface id `{surface}`"
+        )),
+        (None, Some(true)) => None,
+        (Some(_), Some(true)) => {
+            Some("lifecycle.close_windows: cannot specify both `surface` and `all: true`".into())
+        }
+        (None, None | Some(false)) => {
+            Some("lifecycle.close_windows: must specify either `surface` or `all: true`".into())
+        }
+    };
+    if let Some(msg) = invalid_reason {
+        return Err(ErrorObject::new(ErrorCode::InvalidParams, msg));
+    }
+    let mut out = Map::new();
+    out.insert("closed_count".into(), Value::from(0u64));
+    Ok(out)
+}
+
+fn handle_lifecycle_quit(params: Map<String, Value>) -> Result<Map<String, Value>, ErrorObject> {
+    let parsed: LifecycleQuitParams =
+        serde_json::from_value(Value::Object(params)).map_err(|err| {
+            ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!("invalid lifecycle.quit params: {err}"),
+            )
+        })?;
+    if let Some(ref reason) = parsed.reason {
+        let len = reason.chars().count();
+        if len == 0 || len > 128 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                format!("lifecycle.quit reason length {len} outside 1..=128"),
+            ));
+        }
+    }
+    if let Some(deadline_ms) = parsed.deadline_ms
+        && !(500..=60_000).contains(&deadline_ms)
+    {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidParams,
+            format!("lifecycle.quit deadline_ms {deadline_ms} outside 500..=60000"),
+        ));
+    }
+    // Caller flushes this ACK frame before flipping `state.shutdown` (LIFE-01 ACK-before-exit).
+    let mut out = Map::new();
+    out.insert("accepted".into(), Value::Bool(true));
+    out.insert("exiting".into(), Value::Bool(true));
+    Ok(out)
 }
 
 fn validate_event_emit(params: Map<String, Value>) -> Result<usize, ErrorObject> {
