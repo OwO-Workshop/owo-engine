@@ -55,7 +55,10 @@ fn main() -> std::process::ExitCode {
             "--standalone" => standalone = true,
             "--validate-config" => validate_only = true,
             "--version" => {
-                println!("owo-engined {DAEMON_VERSION}");
+                println!(
+                    "owo-engined {DAEMON_VERSION} (owo-ctl {})",
+                    owo_ctl::PROTOCOL_VERSION_STR
+                );
                 return ExitCode::SUCCESS;
             }
             "--help" | "-h" => {

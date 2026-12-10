@@ -1,6 +1,6 @@
 //! Tier 4 (Agent Fuzzing) verification for CTRL-01 (`RULE-030`).
 //!
-//! Fuzzes malformed `owo-ctl/v1` frames, truncated sockets, and hostile `engine.toml` values
+//! Fuzzes malformed `owo-ctl` (2.0.0) frames, truncated sockets, and hostile `engine.toml` values
 //! against a live `DaemonServer` to prove Zone B1 fail-closed hardening with zero crashes.
 
 #![cfg(unix)]
@@ -18,7 +18,8 @@ use std::time::Duration;
 use common::TempTestDir;
 use owo_ctl::{
     ClientIdentity, CtlClient, HealthGetResult, HelloParams, MAX_FRAME_BYTES, MAX_JSON_DEPTH,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ServiceHealthStatus,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole,
+    ServiceHealthStatus,
 };
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
@@ -116,6 +117,24 @@ fn fuzz_malformed_frames_and_truncated_sockets_fail_closed_without_crash() {
         framed(b"[]"),
     ];
 
+    let oversized_ver = format!("2.0.{}", "9".repeat(512));
+    let malformed_hellos = [
+        // Legacy integer protocol_version (allow_legacy_v1 = false)
+        r#"{"type":"req","id":1,"method":"hello","params":{"protocol":"owo-ctl","protocol_version":1,"min_version":1,"role":"client","client":{"version":"0.1.0","pid":1,"instance_id":"f"}}}"#.to_owned(),
+        // Malformed SemVer strings
+        r#"{"type":"req","id":1,"method":"hello","params":{"protocol":"owo-ctl","protocol_version":"2.0","min_protocol_version":"2.0.0","role":"client","client":{"version":"0.1.0","pid":1,"instance_id":"f"}}}"#.to_owned(),
+        r#"{"type":"req","id":1,"method":"hello","params":{"protocol":"owo-ctl","protocol_version":"02.0.0","min_protocol_version":"2.0.0","role":"client","client":{"version":"0.1.0","pid":1,"instance_id":"f"}}}"#.to_owned(),
+        r#"{"type":"req","id":1,"method":"hello","params":{"protocol":"owo-ctl","protocol_version":"2.0.0-alpha","min_protocol_version":"2.0.0","role":"client","client":{"version":"0.1.0","pid":1,"instance_id":"f"}}}"#.to_owned(),
+        r#"{"type":"req","id":1,"method":"hello","params":{"protocol":"owo-ctl","protocol_version":"999999.0.0","min_protocol_version":"2.0.0","role":"client","client":{"version":"0.1.0","pid":1,"instance_id":"f"}}}"#.to_owned(),
+        format!(r#"{{"type":"req","id":1,"method":"hello","params":{{"protocol":"owo-ctl","protocol_version":"{oversized_ver}","min_protocol_version":"2.0.0","role":"client","client":{{"version":"0.1.0","pid":1,"instance_id":"f"}}}}}}"#),
+        // Mismatched major / inverted min > version
+        r#"{"type":"req","id":1,"method":"hello","params":{"protocol":"owo-ctl","protocol_version":"3.0.0","min_protocol_version":"2.0.0","role":"client","client":{"version":"0.1.0","pid":1,"instance_id":"f"}}}"#.to_owned(),
+        r#"{"type":"req","id":1,"method":"hello","params":{"protocol":"owo-ctl","protocol_version":"2.0.0","min_protocol_version":"2.1.0","role":"client","client":{"version":"0.1.0","pid":1,"instance_id":"f"}}}"#.to_owned(),
+    ];
+    for raw in &malformed_hellos {
+        send_raw_and_drop(&sock_path, &framed(raw.as_bytes()));
+    }
+
     for payload in &cases {
         send_raw_and_drop(&sock_path, payload);
     }
@@ -135,7 +154,8 @@ fn fuzz_malformed_frames_and_truncated_sockets_fail_closed_without_crash() {
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: 262_144,
         role: PeerRole::Client,
         client: ClientIdentity {
