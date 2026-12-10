@@ -1,4 +1,4 @@
-//! `libexec/owo-engined` `owo-ctl/v1` control plane:
+//! `libexec/owo-engined` `owo-ctl` (SemVer `2.0.0`) control plane:
 //! - Standalone `0600` `control.sock` listener (`getpeereid()` + `LOCAL_PEERTOKEN`).
 //! - Opportunistic `owod.sock` product bridge with `ReconnectMachine` fallback (Pillar 1).
 //! - Fail-closed request dispatcher enforcing `256 KiB` / `4 KiB` / `30 s` caps, path guards,
@@ -263,26 +263,21 @@ impl DaemonServer {
     }
 }
 
-/// Canonical capability list advertised consistently across `hello`, `abilities.get`, and `register`.
-pub const ENGINE_CAPABILITIES: &[&str] = &[
-    "abilities",
-    "commands",
-    "health",
-    "config",
-    "events",
-    "updates",
-];
-
 fn engine_capabilities() -> Vec<String> {
-    ENGINE_CAPABILITIES
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect()
+    [
+        "abilities",
+        "commands",
+        "health",
+        "config",
+        "events",
+        "updates",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
-/// Builds the canonical `owo-ctl` SemVer 2.0.0 [`ServerConfig`] for `libexec/owo-engined`.
-#[must_use]
-pub fn engine_server_config() -> ServerConfig {
+fn engine_server_config() -> ServerConfig {
     ServerConfig {
         daemon_version: DAEMON_VERSION.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -321,8 +316,7 @@ fn handle_unix_connection(
     };
 
     session.accept_hello(&server_cfg, session_id, snapshot)?;
-    let _negotiated_protocol_version = session.negotiated_protocol_version().map(str::to_owned);
-    let _protocol_compat = session.protocol_compat();
+    debug_assert!(session.negotiated_protocol_version().is_some());
     let negotiated_max_bytes = session.max_frame_bytes().min(MAX_RPC_FRAME_BYTES);
 
     let mut raw_stream = session.into_inner();
@@ -388,7 +382,7 @@ fn serve_handshaken_stream<S: Read + Write>(
     }
 }
 
-/// Pure request dispatcher for `owo-ctl/v1` methods served by `libexec/owo-engined`.
+/// Pure request dispatcher for `owo-ctl` methods served by `libexec/owo-engined`.
 pub fn dispatch_request(
     method: &str,
     params: Map<String, Value>,
@@ -832,7 +826,7 @@ fn connect_and_register_owod(
         },
         capabilities: engine_capabilities(),
     };
-    let _hello_res = client.handshake(&hello)?;
+    let _ = client.handshake(&hello)?;
 
     let register = RegisterParams {
         service_id: ENGINE_SERVICE_ID.to_owned(),
@@ -966,15 +960,27 @@ mod tests {
     use super::*;
     use owo_ctl::{ProtocolVersion, negotiate_hello};
 
-    fn test_state() -> DaemonState {
-        let base = std::env::temp_dir().join(format!(
-            "owo-engine-ctrl-unit-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+    static TEST_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestStateGuard {
+        base: PathBuf,
+        state: DaemonState,
+    }
+
+    impl Drop for TestStateGuard {
+        fn drop(&mut self) {
+            self.state.job_pool.shutdown();
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn test_state() -> TestStateGuard {
+        let seq = TEST_STATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir()
+            .join(format!("owo-engine-ctrl-unit-{}-{seq}", std::process::id(),));
         let dirs = DataPlaneDirs::ensure(&base).expect("create test dirs");
         let cfg = EngineConfig::default();
-        DaemonState {
+        let state = DaemonState {
             config: Mutex::new(cfg),
             dirs,
             control_socket_path: base.join("control.sock"),
@@ -987,7 +993,8 @@ mod tests {
             play_sessions: PlaySessionStore::new(),
             config_generation: AtomicU64::new(1),
             next_session_seq: AtomicU64::new(0),
-        }
+        };
+        TestStateGuard { base, state }
     }
 
     fn sample_hello(ver: ProtocolVersion, min_ver: ProtocolVersion) -> HelloParams {
@@ -1019,11 +1026,12 @@ mod tests {
 
     #[test]
     fn engine_version_and_abilities_advertise_semver_2_and_matching_capabilities() {
-        let state = test_state();
+        let guard = test_state();
+        let state = &guard.state;
         let mut params = Map::new();
         params.insert("command".into(), Value::String("engine.version".into()));
         params.insert("arguments".into(), Value::Object(Map::new()));
-        let inv = dispatch_request("command.invoke", params, &state).expect("engine.version");
+        let inv = dispatch_request("command.invoke", params, state).expect("engine.version");
         let output = inv
             .get("output")
             .and_then(Value::as_object)
@@ -1042,7 +1050,7 @@ mod tests {
         );
 
         let abilities_raw =
-            dispatch_request("abilities.get", Map::new(), &state).expect("abilities.get");
+            dispatch_request("abilities.get", Map::new(), state).expect("abilities.get");
         let abilities: AbilitiesGetResult =
             serde_json::from_value(Value::Object(abilities_raw)).expect("parse abilities");
         assert_eq!(abilities.products[0].capabilities, engine_capabilities());

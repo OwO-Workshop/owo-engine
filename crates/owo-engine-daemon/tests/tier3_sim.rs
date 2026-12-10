@@ -1,6 +1,6 @@
 //! Tier 3 (Sim, 2–10 s) verification for CTRL-01 (`RULE-030`).
 //!
-//! Verifies repeated `owo-ctl/v1` handshake and `~/.config/owo/engine.toml` (`local_only = true`)
+//! Verifies repeated `owo-ctl` (2.0.0) handshake and `~/.config/owo/engine.toml` (`local_only = true`)
 //! validation cycles are 100% deterministic.
 
 #![cfg(unix)]

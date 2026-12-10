@@ -1,6 +1,6 @@
 //! Tier 4 (Agent Fuzzing) verification for CTRL-01 (`RULE-030`).
 //!
-//! Fuzzes malformed `owo-ctl/v1` frames, truncated sockets, and hostile `engine.toml` values
+//! Fuzzes malformed `owo-ctl` (2.0.0) frames, truncated sockets, and hostile `engine.toml` values
 //! against a live `DaemonServer` to prove Zone B1 fail-closed hardening with zero crashes.
 
 #![cfg(unix)]

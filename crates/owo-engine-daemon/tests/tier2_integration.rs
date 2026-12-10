@@ -1,7 +1,7 @@
 //! Tier 2 (Integration, 1–5 s) verification for CTRL-01 (`RULE-030`).
 //!
 //! Verifies `libexec/owo-engined` boots cleanly in standalone `0600` `control.sock` mode
-//! and `owod.sock` bridge mode with `0700` data-plane dirs, schema-compliant `owo-ctl/v1`
+//! and `owod.sock` bridge mode with `0700` data-plane dirs, schema-compliant `owo-ctl` (2.0.0)
 //! responses, CLI validation, and zero listening TCP/UDP sockets.
 
 #![cfg(unix)]
@@ -481,10 +481,64 @@ fn semver_negotiation_minor_compatible_and_incompatible_fail_closed_on_control_s
         let err = client
             .handshake(&client_hello_with(ver, min_ver))
             .expect_err("incompatible SemVer must fail closed");
-        assert!(
-            matches!(err, CtlError::Remote(ref obj) if obj.code == ErrorCode::UnsupportedVersion),
-            "expected UnsupportedVersion for ({ver}, {min_ver}), got {err:?}"
-        );
+        match err {
+            CtlError::Remote(obj) => {
+                assert_eq!(
+                    obj.code,
+                    ErrorCode::UnsupportedVersion,
+                    "expected UnsupportedVersion for ({ver}, {min_ver})"
+                );
+                let data = obj
+                    .data
+                    .as_ref()
+                    .expect("UnsupportedVersion must attach structured error.data");
+                assert_eq!(
+                    data.get("server_version").and_then(Value::as_str),
+                    Some("2.0.0")
+                );
+                assert_eq!(
+                    data.get("server_min_version").and_then(Value::as_str),
+                    Some("2.0.0")
+                );
+                assert_eq!(
+                    data.get("client_version").and_then(Value::as_str),
+                    Some(ver.to_string().as_str())
+                );
+                assert_eq!(
+                    data.get("upgrade_cmd").and_then(Value::as_str),
+                    Some("owo update")
+                );
+            }
+            other => {
+                panic!("expected Remote(UnsupportedVersion) for ({ver}, {min_ver}), got {other:?}")
+            }
+        }
+    }
+
+    // Legacy integer protocol_version: 1 fails closed with UnsupportedVersion (allow_legacy_v1 = false)
+    let mut legacy_client =
+        CtlClient::connect(&sock_path, Duration::from_secs(2)).expect("connect legacy client");
+    let mut legacy_params = Map::new();
+    legacy_params.insert("protocol".into(), json!("owo-ctl"));
+    legacy_params.insert("protocol_version".into(), json!(1));
+    legacy_params.insert("min_version".into(), json!(1));
+    legacy_params.insert("role".into(), json!("client"));
+    legacy_params.insert(
+        "client".into(),
+        json!({ "version": "0.1.0", "pid": std::process::id(), "instance_id": "legacy-v1" }),
+    );
+    let legacy_id = legacy_client
+        .send_request("hello", legacy_params)
+        .expect("send legacy v1 hello");
+    match legacy_client
+        .recv_envelope()
+        .expect("recv legacy v1 response")
+    {
+        Envelope::ResErr { id, error } => {
+            assert_eq!(id, legacy_id);
+            assert_eq!(error.code, ErrorCode::UnsupportedVersion);
+        }
+        other => panic!("expected ResErr(UnsupportedVersion) for legacy v1, got {other:?}"),
     }
 
     shutdown.store(true, Ordering::SeqCst);

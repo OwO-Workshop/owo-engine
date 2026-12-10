@@ -218,7 +218,7 @@ pub(crate) fn call_socket_method(
     };
     client.handshake(&hello).map_err(|err| match err {
         CtlError::Remote(obj) => obj,
-        CtlError::UnsupportedVersion(data) => CtlError::UnsupportedVersion(data).to_error_object(),
+        err @ CtlError::UnsupportedVersion(_) => err.to_error_object(),
         other => ErrorObject::new(
             ErrorCode::Unavailable,
             format!("control.sock handshake failed: {other}"),

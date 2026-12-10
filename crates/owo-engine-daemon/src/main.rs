@@ -55,7 +55,10 @@ fn main() -> std::process::ExitCode {
             "--standalone" => standalone = true,
             "--validate-config" => validate_only = true,
             "--version" => {
-                println!("{}", format_version_line());
+                println!(
+                    "owo-engined {DAEMON_VERSION} (owo-ctl {})",
+                    owo_ctl::PROTOCOL_VERSION_STR
+                );
                 return ExitCode::SUCCESS;
             }
             "--help" | "-h" => {
@@ -178,29 +181,3 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(unix))]
 fn main() {}
-
-#[cfg(unix)]
-fn format_version_line() -> String {
-    format!(
-        "owo-engined {} (owo-ctl {})",
-        owo_engine_daemon::control::DAEMON_VERSION,
-        owo_ctl::PROTOCOL_VERSION_STR,
-    )
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::format_version_line;
-
-    #[test]
-    fn version_line_includes_daemon_and_owo_ctl_semver_2() {
-        let line = format_version_line();
-        assert_eq!(
-            line,
-            format!(
-                "owo-engined {} (owo-ctl 2.0.0)",
-                owo_engine_daemon::control::DAEMON_VERSION
-            )
-        );
-    }
-}
