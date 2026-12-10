@@ -154,20 +154,22 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// shortcut: deterministic 64-hex 4-lane FNV-1a digest without adding a blake3 crate dependency;
-// replace with blake3 once owo-config-core or owo-engine-sim exposes its blake3 hasher.
+/// Computes the lowercase 64-hex BLAKE3 digest of `bytes`.
 #[cfg(unix)]
 pub(crate) fn bytes_digest_hex(bytes: &[u8]) -> String {
-    let mut h: [u64; 4] = [
-        0xcbf2_9ce4_8422_2325,
-        0x1000_0000_01b3_0001,
-        0x9e37_79b9_7f4a_7c15,
-        0xbf58_476d_1ce4_e5b9,
-    ];
-    for (idx, &b) in bytes.iter().enumerate() {
-        let lane = idx & 3;
-        h[lane] ^= u64::from(b);
-        h[lane] = h[lane].wrapping_mul(0x0000_0100_0000_01b3);
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::bytes_digest_hex;
+
+    #[test]
+    fn bytes_digest_hex_matches_known_blake3_vectors() {
+        assert_eq!(
+            bytes_digest_hex(b""),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        assert_eq!(bytes_digest_hex(b"owo-engine").len(), 64);
     }
-    format!("{:016x}{:016x}{:016x}{:016x}", h[0], h[1], h[2], h[3])
 }
