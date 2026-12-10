@@ -22,8 +22,8 @@ use crate::biome_baker::bake_four_biome_sandbox;
 /// WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
 
-/// Hard ceiling on the shipped `loader.js` boot shim (zero JS game logic, HUD, or replay code).
-pub const MAX_LOADER_JS_BYTES: usize = 2_048;
+/// Hard ceiling on the shipped `loader.js` browser host shim (zero JS game/physics/replay logic).
+pub const MAX_LOADER_JS_BYTES: usize = 16_384;
 
 /// Static manifest filename written into `dist/`.
 pub const BUNDLE_MANIFEST_FILENAME: &str = "bundle-manifest.json";

@@ -381,7 +381,7 @@ fn sanitize_base_url(base_url: &str) -> String {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 mod browser {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
@@ -580,5 +580,5 @@ mod browser {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 pub use browser::BrowserFetchTransport;

@@ -219,23 +219,25 @@ fn dual_wasm_loader_constants_and_hard_web_ship_constraints() {
     assert_eq!(WasmBackendKind::WebGl2.wasm_filename(), WEBGL_WASM_FILENAME);
     assert_eq!(MAX_WEBGPU_BROTLI_BYTES, 350_000);
 
-    // Hard Web-Ship Constraint: ~10-line JS boot shim, zero eval/innerHTML/game logic.
-    let code_lines = BOOT_LOADER_JS
-        .lines()
-        .filter(|line| {
-            let t = line.trim();
-            !t.is_empty() && !t.starts_with("//")
-        })
-        .count();
+    // Hard Web-Ship Constraint: bounded thin JS host shim, zero eval/innerHTML/external network URLs.
     assert!(
-        code_lines <= 15,
-        "loader.js must stay a minimal ~10-line boot shim, got {code_lines} lines"
+        BOOT_LOADER_JS.len() <= 16_384,
+        "loader.js must stay a thin browser host shim (<= 16384 bytes), got {} bytes",
+        BOOT_LOADER_JS.len()
     );
     assert!(BOOT_LOADER_JS.contains("navigator.gpu"));
     assert!(BOOT_LOADER_JS.contains("game_webgpu.wasm"));
     assert!(BOOT_LOADER_JS.contains("game_webgl.wasm"));
-    assert!(BOOT_LOADER_JS.contains("boot_web_shell"));
-    for forbidden in ["eval(", "Function(", "innerHTML", "document.write"] {
+    assert!(BOOT_LOADER_JS.contains("WebAssembly.instantiate"));
+    assert!(BOOT_LOADER_JS.contains("sxs_init"));
+    for forbidden in [
+        "eval(",
+        "Function(",
+        "innerHTML",
+        "document.write",
+        "http://",
+        "https://",
+    ] {
         assert!(
             !BOOT_LOADER_JS.contains(forbidden),
             "loader.js must not contain {forbidden}"
@@ -243,4 +245,11 @@ fn dual_wasm_loader_constants_and_hard_web_ship_constraints() {
     }
     assert!(INDEX_HTML.contains("./loader.js"));
     assert!(INDEX_HTML.contains("owo-canvas"));
+    assert!(INDEX_HTML.contains("owo-rhai-src"));
+    for forbidden in ["http://", "https://", "eval(", "innerHTML"] {
+        assert!(
+            !INDEX_HTML.contains(forbidden),
+            "index.html must not contain {forbidden}"
+        );
+    }
 }

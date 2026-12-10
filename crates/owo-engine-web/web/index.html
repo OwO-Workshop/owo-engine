@@ -3,10 +3,129 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OwO Engine</title>
+  <title>OwO Engine — SxS 4-Biome Sandbox</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #0d1016;
+      color: #e6ecf5;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 12px;
+      gap: 10px;
+    }
+    .stage-wrap {
+      width: min(960px, 100%);
+      position: relative;
+      border: 2px solid #2a3342;
+      border-radius: 6px;
+      overflow: hidden;
+      background: #000;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    }
+    #owo-canvas {
+      display: block;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+    .hud-bar {
+      width: min(960px, 100%);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      padding: 8px 12px;
+      background: #151a24;
+      border: 1px solid #2a3342;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .hud-item strong { color: #ff8c42; }
+    .controls-bar {
+      width: min(960px, 100%);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      font-size: 12px;
+    }
+    button {
+      background: #202838;
+      color: #e6ecf5;
+      border: 1px solid #3a465c;
+      border-radius: 4px;
+      padding: 5px 10px;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover { background: #2c374d; border-color: #ff8c42; }
+    details.rhai-panel {
+      width: min(960px, 100%);
+      background: #151a24;
+      border: 1px solid #2a3342;
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 12px;
+    }
+    details.rhai-panel summary { cursor: pointer; font-weight: bold; color: #7cc7ff; }
+    #owo-rhai-src {
+      width: 100%;
+      min-height: 150px;
+      margin-top: 8px;
+      background: #0b0e14;
+      color: #d7e2f2;
+      border: 1px solid #2f3b52;
+      border-radius: 4px;
+      padding: 8px;
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      resize: vertical;
+    }
+    .rhai-actions { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+    #owo-status { color: #9ecbff; font-size: 12px; }
+    .hint { color: #8c9ab0; font-size: 11px; margin-left: auto; }
+  </style>
 </head>
 <body>
-  <canvas id="owo-canvas"></canvas>
+  <div class="stage-wrap">
+    <canvas id="owo-canvas" width="320" height="180"></canvas>
+  </div>
+  <div class="hud-bar" id="owo-hud">
+    <span class="hud-item">SPD <strong id="hud-speed">0.0</strong> km/h</span>
+    <span class="hud-item">BIOME <strong id="hud-biome">Red-Rock</strong></span>
+    <span class="hud-item">MODE <strong id="hud-mode">Checkpoint</strong></span>
+    <span class="hud-item">PRESET <strong id="hud-preset">Default</strong></span>
+    <span class="hud-item">CP <strong id="hud-cp">0</strong></span>
+    <span class="hud-item">LAP <strong id="hud-lap">0</strong></span>
+    <span class="hud-item">SCORE <strong id="hud-score">0</strong></span>
+    <span class="hud-item">BOT <strong id="hud-bot">OFF</strong></span>
+    <span class="hud-item">GHOST <strong id="hud-ghost">OFF</strong></span>
+    <span class="hud-item">TICK <strong id="hud-tick">0</strong></span>
+  </div>
+  <div class="controls-bar">
+    <button type="button" id="btn-preset-1">1: Rock Crawler</button>
+    <button type="button" id="btn-preset-2">2: Dune Runner</button>
+    <button type="button" id="btn-bot">B: Bot</button>
+    <button type="button" id="btn-mode">M: Mode</button>
+    <button type="button" id="btn-reset">R: Reset</button>
+    <button type="button" id="btn-tape">T: Copy #tape=</button>
+    <button type="button" id="btn-audio">Audio: OFF</button>
+    <span class="hint">WASD/Arrows drive · Space handbrake · 1/2 presets · B bot · M mode · R reset · T #tape=</span>
+  </div>
+  <details class="rhai-panel" id="owo-rhai-panel">
+    <summary>Live Rhai (no_float) Script Editor</summary>
+    <textarea id="owo-rhai-src" spellcheck="false"></textarea>
+    <div class="rhai-actions">
+      <button type="button" id="btn-rhai-apply">Apply Rhai Script</button>
+      <button type="button" id="btn-rhai-sync">Sync Active Script</button>
+      <span id="owo-status">Ready</span>
+    </div>
+  </details>
   <script type="module">
     import { bootOwoEngine } from "./loader.js";
     bootOwoEngine();

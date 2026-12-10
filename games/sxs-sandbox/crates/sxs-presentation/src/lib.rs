@@ -8,9 +8,12 @@
 pub mod audio;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod biome_baker;
+pub mod browser_runtime;
 pub mod hud;
 pub mod render;
+pub mod software_renderer;
 pub mod streaming;
+pub mod wasm_abi;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod web_bundle;
 
@@ -20,11 +23,17 @@ pub use biome_baker::{
     BIOME_TEXTURE_DIM, SandboxBakeBundle, bake_four_biome_sandbox, build_hero_sxs_glb_inputs,
     build_modular_kit_glb,
 };
+pub use browser_runtime::{
+    AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, BROWSER_MAP_HASH, INPUT_BIT_BRAKE, INPUT_BIT_HANDBRAKE,
+    INPUT_BIT_REVERSE, INPUT_BIT_STEER_LEFT, INPUT_BIT_STEER_RIGHT, INPUT_BIT_THROTTLE, IO_BUF_CAP,
+    MAX_PLAY_ACT_TICKS, SxsBrowserRuntime, decode_input_bits,
+};
 pub use hud::SxsHudBridge;
 pub use render::{
     PALETTE_GHOST, SXS_DRAW_INSTANCE_COUNT, SxsMeshSet, build_sxs_draw_instances,
     build_sxs_ghost_draw_instances, upload_sxs_meshes,
 };
+pub use software_renderer::{ChaseCamera, FB_BYTE_LEN, FB_HEIGHT, FB_WIDTH, SoftwareRenderer};
 pub use streaming::{BiomeStreamer, DEFAULT_BIOME_VISIBLE_RADIUS_M};
 #[cfg(not(target_arch = "wasm32"))]
 pub use web_bundle::{

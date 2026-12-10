@@ -173,7 +173,7 @@ impl WebShell {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 mod wasm_exports {
     use wasm_bindgen::prelude::*;
 
@@ -228,5 +228,5 @@ mod wasm_exports {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 pub use wasm_exports::{WebShellHandle, boot_web_shell};
