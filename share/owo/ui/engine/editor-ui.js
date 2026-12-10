@@ -672,6 +672,7 @@
         const nextIdx = stepPaletteIndex(session.state.selectedPaletteIndex, evt.key);
         if (nextIdx === null) return;
         evt.preventDefault();
+        if (nextIdx === session.state.selectedPaletteIndex) return;
         void selectPaletteIndex(nextIdx);
       });
     }
@@ -717,11 +718,9 @@
       pickBtn.addEventListener('click', () => performRaycastPick(0));
     }
 
-    const undoBtn = document.getElementById('btn-undo');
-    if (undoBtn) undoBtn.addEventListener('click', () => { void handleUndo(); });
+    if (el.btnUndo) el.btnUndo.addEventListener('click', () => { void handleUndo(); });
 
-    const redoBtn = document.getElementById('btn-redo');
-    if (redoBtn) redoBtn.addEventListener('click', () => { void handleRedo(); });
+    if (el.btnRedo) el.btnRedo.addEventListener('click', () => { void handleRedo(); });
 
     const validateBtn = document.getElementById('btn-validate-scene');
     if (validateBtn) {
@@ -813,9 +812,8 @@
       });
     }
 
-    const piePauseBtn = document.getElementById('btn-pie-pause');
-    if (piePauseBtn) {
-      piePauseBtn.addEventListener('click', () => {
+    if (el.btnPiePause) {
+      el.btnPiePause.addEventListener('click', () => {
         try {
           session.pie.pause();
           renderAll();
@@ -838,9 +836,8 @@
       });
     }
 
-    const pieStepBackBtn = document.getElementById('btn-pie-step-back');
-    if (pieStepBackBtn) {
-      pieStepBackBtn.addEventListener('click', () => {
+    if (el.btnPieStepBack) {
+      el.btnPieStepBack.addEventListener('click', () => {
         try {
           session.pie.stepBackward();
           renderAll();
@@ -850,9 +847,8 @@
       });
     }
 
-    const pieStopBtn = document.getElementById('btn-pie-stop');
-    if (pieStopBtn) {
-      pieStopBtn.addEventListener('click', () => {
+    if (el.btnPieStop) {
+      el.btnPieStop.addEventListener('click', () => {
         try {
           const rep = session.pie.stopAndRestore();
           notify(

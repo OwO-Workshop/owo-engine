@@ -37,9 +37,10 @@ pub use software_renderer::{FB_BYTE_LEN, FB_HEIGHT, FB_WIDTH, SoftwareRenderer};
 pub use streaming::{BiomeStreamer, DEFAULT_BIOME_VISIBLE_RADIUS_M};
 #[cfg(not(target_arch = "wasm32"))]
 pub use web_bundle::{
-    BUNDLE_MANIFEST_FILENAME, BundleChunkEntry, CORE_LPAK_FILENAME, INDEX_HTML_FILENAME,
-    LOADER_JS_FILENAME, MAX_LOADER_JS_BYTES, StaticWebBundleManifest, WASM_MAGIC, WebBundleError,
-    assemble_static_web_dist, validate_static_web_dist,
+    BOOT_JS_FILENAME, BUNDLE_MANIFEST_FILENAME, BundleChunkEntry, CORE_LPAK_FILENAME,
+    INDEX_HTML_FILENAME, LOADER_JS_FILENAME, MAX_LOADER_JS_BYTES, SHELL_CSS_FILENAME,
+    StaticWebBundleManifest, WASM_MAGIC, WebBundleError, assemble_static_web_dist,
+    validate_static_web_dist,
 };
 
 #[inline]

@@ -58,6 +58,11 @@
   height: var(--owo-control-height-sm);
 }
 
+.owo-editor-topbar .owo-product-badge-title {
+  margin: 0;
+  font-size: 14px;
+}
+
 .owo-badge {
   display: inline-flex;
   align-items: center;
