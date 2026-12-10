@@ -3,9 +3,9 @@
   "adr": "docs/adr/0003-native-first-vetting-gate.md",
   "ratchet_policy": "ratchet-only-down",
   "ceilings": {
-    "max_daemon_rs_file_loc": 1042,
+    "max_daemon_rs_file_loc": 1039,
     "max_editor_core_js_loc": 1714,
     "max_hand_rolled_hashers": 0,
-    "max_silent_drops": 10
+    "max_silent_drops": 0
   }
 }

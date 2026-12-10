@@ -288,16 +288,19 @@ impl DaemonServer {
                         drop(stream);
                         continue;
                     }
+                    let peer_pid = peer.pid;
                     let guard = ConnectionGuard(Arc::clone(&self.state.active_connections));
                     let state = Arc::clone(&self.state);
                     let spawn_res = thread::Builder::new()
                         .name("owo-engined-client".into())
                         .spawn(move || {
                             let _guard = guard;
-                            let _ = handle_unix_connection(stream, peer, &state);
+                            if let Err(err) = handle_unix_connection(stream, peer, &state) {
+                                eprintln!("owo-engined: client error (pid={peer_pid}): {err}");
+                            }
                         });
-                    if spawn_res.is_err() {
-                        // ConnectionGuard dropped inside closure if moved, or dropped here on Err.
+                    if let Err(err) = spawn_res {
+                        eprintln!("owo-engined: client spawn error (pid={peer_pid}): {err}");
                         continue;
                     }
                 }
@@ -306,9 +309,8 @@ impl DaemonServer {
                 {
                     continue;
                 }
-                Err(_) => {
-                    // Peer failed kernel auth (getpeereid / LOCAL_PEERTOKEN) or disconnected
-                    // before byte 0: fail closed and keep accepting valid connections.
+                Err(err) => {
+                    eprintln!("owo-engined: failed to accept peer connection: {err}");
                     continue;
                 }
             }
@@ -436,8 +438,10 @@ fn serve_handshaken_stream<S: Read + Write>(
                 owo_ctl::write_frame(stream, &response, cap)?;
             }
             Envelope::Notify { method, params, .. } => {
-                if method == "event.emit" {
-                    let _ = validate_event_emit(params);
+                if method == "event.emit"
+                    && let Err(err) = validate_event_emit(params)
+                {
+                    eprintln!("owo-engined: rejected event.emit notify: {err:?}");
                 }
             }
             Envelope::ResOk { .. } | Envelope::ResErr { .. } | _ => {}

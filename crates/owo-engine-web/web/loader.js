@@ -7,14 +7,23 @@ const MODES = ["FreeRoam", "Checkpoint", "Jump", "RockCrawl"];
 const PRESETS = ["Default", "RockCrawler", "DuneRunner"];
 const STEP_MS = 1000 / 60;
 
-// shortcut: stubs unknown transitive wasm-bindgen imports (from rhai/getrandom/wgpu) to 0, replace with explicit allowlist when transitive deps are pruned
-const wasmImports = new Proxy({}, {
-  get: (_t, mod) => new Proxy({}, {
-    get: (_m, fn) => (...args) => {
-      if (String(fn).includes("throw")) {
-        throw new Error(`WASM throw: ${String(mod)}.${String(fn)}(${args.join(",")})`);
-      }
-      return 0;
+// Explicit fail-closed WASM import allowlist (link-time LinkError on any unexpected import,
+// runtime Error if a transitive wasm-bindgen placeholder is ever invoked).
+const failClosedImport = (mod, fn) => (...args) => {
+  throw new Error(`Unexpected WASM import call: ${mod}.${fn}(${args.join(",")})`);
+};
+const wasmImports = Object.freeze({
+  __wbindgen_externref_xform__: Object.freeze({
+    __wbindgen_externref_statics_end: failClosedImport("__wbindgen_externref_xform__", "__wbindgen_externref_statics_end"),
+    __wbindgen_externref_table_set_null: failClosedImport("__wbindgen_externref_xform__", "__wbindgen_externref_table_set_null"),
+    __wbindgen_externref_table_grow: failClosedImport("__wbindgen_externref_xform__", "__wbindgen_externref_table_grow"),
+  }),
+  __wbindgen_placeholder__: Object.freeze({
+    __wbindgen_object_drop_ref: failClosedImport("__wbindgen_placeholder__", "__wbindgen_object_drop_ref"),
+    __wbindgen_describe: failClosedImport("__wbindgen_placeholder__", "__wbindgen_describe"),
+    __wbg___wbindgen_jspi_spawn_poll_30cbea9b93b9cd24: failClosedImport("__wbindgen_placeholder__", "__wbg___wbindgen_jspi_spawn_poll_30cbea9b93b9cd24"),
+    __wbg___wbindgen_throw_4c88d8bf264fd984: (ptr, len) => {
+      throw new Error(`WASM throw: ptr=${ptr}, len=${len}`);
     },
   }),
 });
