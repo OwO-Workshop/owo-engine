@@ -101,11 +101,29 @@ jobs:
           set -euo pipefail
           cargo run --locked --release -p owo-engine-sim --bin core_parity -- \
             --verify-golden-dir tests/golden
+      - name: Record 1M-tick PHYS-06 SxS parity soak payload on native target
+        env:
+          TARGET: ${{ matrix.target }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p owo-engine-sim --bin phys06_soak -- \
+            --soak \
+            --ticks 1000000 \
+            --target "$TARGET" \
+            --backend "$BACKEND" \
+            --out "phys06-soak-${TARGET}.json"
       - name: Upload target parity hash artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: parity-${{ matrix.target }}
           path: parity-${{ matrix.target }}.json
+          retention-days: 1
+      - name: Upload 1M-tick PHYS-06 soak parity artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: phys06-soak-${{ matrix.target }}
+          path: phys06-soak-${{ matrix.target }}.json
           retention-days: 1
 
   wasm32-wasmtime-parity:
@@ -131,6 +149,12 @@ jobs:
           pattern: parity-*
           path: parity-artifacts
           merge-multiple: true
+      - name: Download 1M-tick PHYS-06 soak parity artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: phys06-soak-*
+          path: phys06-soak-artifacts
+          merge-multiple: true
       - name: Execute shipped .wasm in wasmtime and assert bit-exact parity across aarch64-macos, x86_64-linux, and wasm32
         run: |
           set -euo pipefail
@@ -140,3 +164,12 @@ jobs:
             --offline \
             --tape tests/golden/core-parity-v1.tape \
             --compare-artifacts parity-artifacts
+      - name: Execute 1M-tick PHYS-06 SxS parity soak in wasmtime and assert 3-way bit-exact parity
+        run: |
+          set -euo pipefail
+          python3 scripts/run-phys06-soak.py \
+            --runtime wasmtime \
+            --offline \
+            --soak \
+            --ticks 1000000 \
+            --compare-artifacts phys06-soak-artifacts
