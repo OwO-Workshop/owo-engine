@@ -5,8 +5,8 @@
 
 use owo_engine_web::{HUD_USER_SLOT_COUNT, HudBridge, HudSlot, WasmBackendKind};
 use sxs_sandbox::{
-    SXS_HUD_FLAG_AIRBORNE, SXS_HUD_FLAG_SCRIPT_FAULT, SXS_HUD_USER_SLOT_COUNT,
-    SXS_HUD_USER_SLOT_OFFSET, SxsHudTelemetry,
+    SXS_HUD_FLAG_AIRBORNE, SXS_HUD_FLAG_GHOST_ACTIVE, SXS_HUD_FLAG_SCRIPT_FAULT,
+    SXS_HUD_USER_SLOT_COUNT, SXS_HUD_USER_SLOT_OFFSET, SxsHudTelemetry,
 };
 
 const _: () = assert!(SXS_HUD_USER_SLOT_COUNT == HUD_USER_SLOT_COUNT);
@@ -45,6 +45,10 @@ impl SxsHudBridge {
             SXS_HUD_FLAG_SCRIPT_FAULT,
             (flags & SXS_HUD_FLAG_SCRIPT_FAULT) != 0,
         );
+        self.inner.set_flag(
+            SXS_HUD_FLAG_GHOST_ACTIVE,
+            (flags & SXS_HUD_FLAG_GHOST_ACTIVE) != 0,
+        );
 
         let raw = telemetry.as_slice();
         for (i, &val) in raw
@@ -56,6 +60,11 @@ impl SxsHudBridge {
                 .set_user_slot(i, val)
                 .expect("user slot index verified against HUD_USER_SLOT_COUNT");
         }
+    }
+
+    /// Update the ghost-active HUD flag directly from [`sxs_sandbox::GhostStreamState`].
+    pub fn set_ghost_active(&mut self, active: bool) {
+        self.inner.set_flag(SXS_HUD_FLAG_GHOST_ACTIVE, active);
     }
 
     /// Read-only access to the underlying [`HudBridge`] (including `to_readonly_int32_array()` on `wasm32`).

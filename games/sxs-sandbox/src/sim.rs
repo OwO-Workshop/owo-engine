@@ -18,6 +18,9 @@ pub type SxsChassis = ChassisState;
 /// onto ground without initial hull penetration.
 pub const DEFAULT_SPAWN_Y: WorldCoord = WorldCoord::from_bits(58_982); // 0.90
 
+/// Canonical byte width of one serialized [`SxsInput`] frame in a `.tape` replay.
+pub const SXS_TAPE_FRAME_BYTES: usize = 12;
+
 /// Canonical deterministic driving input applied on each simulation tick.
 ///
 /// `throttle`, `brake`, and `steer` are milli-units in `[-1000, 1000]` (clamped on conversion
@@ -42,6 +45,47 @@ impl SxsInput {
             drivetrain,
             self.handbrake != 0,
         )
+    }
+
+    /// Encode this input into its canonical 12-byte little-endian `.tape` frame layout.
+    #[inline]
+    pub const fn to_le_bytes(self) -> [u8; SXS_TAPE_FRAME_BYTES] {
+        let t = clamp_i16(self.throttle, -1_000, 1_000).to_le_bytes();
+        let b = clamp_i16(self.brake, 0, 1_000).to_le_bytes();
+        let s = clamp_i16(self.steer, -1_000, 1_000).to_le_bytes();
+        let hb = if self.handbrake != 0 { 1u8 } else { 0u8 };
+        let yaw = self.input_ref_yaw.to_bits().to_le_bytes();
+        [
+            t[0], t[1], b[0], b[1], s[0], s[1], hb, 0, yaw[0], yaw[1], yaw[2], yaw[3],
+        ]
+    }
+
+    /// Decode a canonical 12-byte little-endian `.tape` frame, clamping all fields fail-closed.
+    #[inline]
+    pub const fn from_le_bytes(bytes: [u8; SXS_TAPE_FRAME_BYTES]) -> Self {
+        let throttle = clamp_i16(i16::from_le_bytes([bytes[0], bytes[1]]), -1_000, 1_000);
+        let brake = clamp_i16(i16::from_le_bytes([bytes[2], bytes[3]]), 0, 1_000);
+        let steer = clamp_i16(i16::from_le_bytes([bytes[4], bytes[5]]), -1_000, 1_000);
+        let handbrake = if bytes[6] != 0 { 1 } else { 0 };
+        let yaw = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        Self {
+            throttle,
+            brake,
+            steer,
+            handbrake,
+            input_ref_yaw: Angle::from_bits(yaw),
+        }
+    }
+}
+
+#[inline]
+const fn clamp_i16(v: i16, min: i16, max: i16) -> i16 {
+    if v < min {
+        min
+    } else if v > max {
+        max
+    } else {
+        v
     }
 }
 
