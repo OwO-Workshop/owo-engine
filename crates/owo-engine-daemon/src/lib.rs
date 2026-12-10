@@ -12,9 +12,17 @@ pub mod limits;
 #[cfg(unix)]
 pub mod abilities;
 #[cfg(unix)]
+pub mod approval;
+#[cfg(unix)]
+pub mod cli;
+#[cfg(unix)]
 pub mod control;
 #[cfg(unix)]
+pub mod engine_ops;
+#[cfg(unix)]
 pub mod jobs;
+#[cfg(unix)]
+pub mod mcp;
 #[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]

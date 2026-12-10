@@ -8,8 +8,8 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,18 +21,25 @@ use owo_ctl::{
     PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
     ProductAbilitiesRecord, ReconnectMachine, RegisterParams, ServerConfig, ServiceHealthStatus,
     SubsystemHealth, ThemePreset, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, VerifiedPeer, event_topic_matches_service, is_valid_approval_id,
-    is_valid_command_name, wait_ready,
+    UpdatePrepareResult, VerifiedPeer, event_topic_matches_service, is_valid_command_name,
+    wait_ready,
 };
+use owo_engine_editor_ir::{EditorBus, SceneIr};
 use serde_json::{Map, Value};
 
-use crate::abilities::{ENGINE_SERVICE_ID, command_requires_approval, engine_ability_manifest};
+use crate::abilities::{
+    ENGINE_SERVICE_ID, command_requires_approval, engine_ability_manifest, find_tool_by_command,
+    validate_tool_arguments,
+};
+use crate::approval::ApprovalStore;
 use crate::config::EngineConfig;
+use crate::engine_ops::{build_approval_preview, execute_engine_command};
 use crate::error::DaemonError;
 use crate::jobs::{JobPool, JobPoolConfig};
 use crate::limits::{
     HANDSHAKE_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS, MAX_CONCURRENT_CONNECTIONS, MAX_RPC_FRAME_BYTES,
-    WRITE_TIMEOUT_MS, validate_command_timeout_ms, validate_event_payload, validate_no_secrets_map,
+    WRITE_TIMEOUT_MS, lock_unpoisoned, validate_command_timeout_ms, validate_event_payload,
+    validate_no_secrets_map,
 };
 use crate::paths::{DataPlaneDirs, reject_traversal_or_control};
 
@@ -49,20 +56,33 @@ pub struct DaemonOptions {
     pub peer_policy: PeerAuthPolicy,
 }
 
-/// Shared immutable/atomic state across control-plane connections.
+/// Shared state across control-plane connections, editor bus, and Pillar 5 approval cards.
 #[derive(Debug)]
 pub struct DaemonState {
-    pub config: EngineConfig,
+    pub config: Mutex<EngineConfig>,
     pub dirs: DataPlaneDirs,
     pub control_socket_path: PathBuf,
     pub started_at: Instant,
     pub shutdown: Arc<AtomicBool>,
     pub active_connections: Arc<AtomicUsize>,
     pub job_pool: Arc<JobPool>,
+    pub editor_bus: Mutex<EditorBus>,
+    pub approvals: ApprovalStore,
     next_session_seq: AtomicU64,
 }
 
 impl DaemonState {
+    /// Returns a cloned snapshot of the active validated [`EngineConfig`].
+    #[must_use]
+    pub fn config_snapshot(&self) -> EngineConfig {
+        lock_unpoisoned(&self.config).clone()
+    }
+
+    /// Replaces the active validated [`EngineConfig`] after Pillar 5 `config_write` approval.
+    pub fn update_config(&self, next: EngineConfig) {
+        *lock_unpoisoned(&self.config) = next;
+    }
+
     fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -105,13 +125,15 @@ impl DaemonServer {
         let job_pool = Arc::new(JobPool::new(JobPoolConfig::default())?);
 
         let state = Arc::new(DaemonState {
-            config: options.config,
+            config: Mutex::new(options.config),
             dirs,
             control_socket_path: options.control_socket_path,
             started_at: Instant::now(),
             shutdown: Arc::new(AtomicBool::new(false)),
             active_connections: Arc::new(AtomicUsize::new(0)),
             job_pool,
+            editor_bus: Mutex::new(EditorBus::new(SceneIr::new("default", 0))),
+            approvals: ApprovalStore::new(),
             next_session_seq: AtomicU64::new(0),
         });
 
@@ -121,6 +143,12 @@ impl DaemonServer {
             owod_socket_path: options.owod_socket_path,
             peer_policy: options.peer_policy,
         })
+    }
+
+    /// Returns a reference to the daemon's shared state (useful for in-process MCP/tests).
+    #[must_use]
+    pub fn state(&self) -> &Arc<DaemonState> {
+        &self.state
     }
 
     /// Returns the verified `0700` data-plane directories.
@@ -396,8 +424,9 @@ pub fn dispatch_request(
                     ),
                 ));
             }
-            let cfg_map = to_object_map(&state.config)?;
-            let digest = config_digest_hex(&state.config);
+            let cfg_snapshot = state.config_snapshot();
+            let cfg_map = to_object_map(&cfg_snapshot)?;
+            let digest = config_digest_hex(&cfg_snapshot);
             let result = ConfigGetResult {
                 file: "engine.toml".into(),
                 generation: 1,
@@ -407,6 +436,19 @@ pub fn dispatch_request(
             to_object_map(&result)
         }
         "command.invoke" => handle_command_invoke(params, state),
+        "approval.confirm" => {
+            let approval_id = params
+                .get("approval_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        "approval.confirm requires string `approval_id`",
+                    )
+                })?;
+            let card = state.approvals.confirm(approval_id)?;
+            to_object_map(&card)
+        }
         "event.emit" => {
             let bytes = validate_event_emit(params)?;
             let mut out = Map::new();
@@ -529,49 +571,84 @@ fn handle_command_invoke(
 
     validate_argument_paths_map(&parsed.arguments, &state.dirs)?;
 
-    if command_requires_approval(&parsed.command) {
-        let has_valid_token = parsed
-            .approval_token
-            .as_deref()
-            .is_some_and(is_valid_approval_id);
-        if !has_valid_token {
-            return Err(ErrorObject::new(
-                ErrorCode::ApprovalRequired,
-                format!(
-                    "command `{}` requires human confirmation via Pillar 5 Micro-Approval Card",
-                    parsed.command
-                ),
-            ));
+    let tool_spec = find_tool_by_command(&parsed.command);
+    if let Some(spec) = tool_spec {
+        // Always reject unknown fields and wrong types immediately (strict schema).
+        // For Tier-3 calls without an approval token, defer required-field errors so
+        // the Pillar 5 Micro-Approval gate always responds with ApprovalRequired.
+        let check_required = !spec.requires_approval || parsed.approval_token.is_some();
+        if let Err(msg) = validate_tool_arguments(spec, &parsed.arguments, check_required) {
+            return Err(ErrorObject::new(ErrorCode::InvalidParams, msg));
         }
     }
 
+    let approved_id = if command_requires_approval(&parsed.command) {
+        match parsed.approval_token.as_deref() {
+            None => {
+                let preview = build_approval_preview(&parsed.command, &parsed.arguments);
+                let card = state
+                    .approvals
+                    .stage(&parsed.command, &parsed.arguments, preview);
+                let mut data = Map::new();
+                data.insert("command".into(), Value::String(card.command.clone()));
+                data.insert("args_digest".into(), Value::String(card.args_digest));
+                data.insert("preview".into(), card.preview);
+                return Err(ErrorObject::new(
+                    ErrorCode::ApprovalRequired,
+                    format!(
+                        "command `{}` requires human confirmation via Pillar 5 Micro-Approval Card",
+                        parsed.command
+                    ),
+                )
+                .with_approval_id(card.approval_id)
+                .with_data(data));
+            }
+            Some(token) => {
+                let consumed = state.approvals.verify_and_consume(
+                    token,
+                    &parsed.command,
+                    &parsed.arguments,
+                )?;
+                Some(consumed.approval_id)
+            }
+        }
+    } else {
+        None
+    };
+
     let output = match parsed.command.as_str() {
         "engine.health" => {
+            let cfg = state.config_snapshot();
             let mut out = Map::new();
             out.insert("service_id".into(), Value::String(ENGINE_SERVICE_ID.into()));
             out.insert("status".into(), Value::String("healthy".into()));
             out.insert("version".into(), Value::String(DAEMON_VERSION.into()));
             out.insert("uptime_secs".into(), Value::from(state.uptime_secs()));
-            out.insert("local_only".into(), Value::Bool(state.config.local_only));
+            out.insert("local_only".into(), Value::Bool(cfg.local_only));
             out
         }
         "engine.version" => {
+            let cfg = state.config_snapshot();
             let mut out = Map::new();
             out.insert("service_id".into(), Value::String(ENGINE_SERVICE_ID.into()));
             out.insert("version".into(), Value::String(DAEMON_VERSION.into()));
             out.insert("protocol".into(), Value::String(PROTOCOL_NAME.into()));
             out.insert("protocol_version".into(), Value::from(PROTOCOL_VERSION));
-            out.insert("local_only".into(), Value::Bool(state.config.local_only));
+            out.insert("local_only".into(), Value::Bool(cfg.local_only));
             out
         }
         "engine.config_get" => {
-            let cfg_val = serde_json::to_value(&state.config)
+            let cfg = state.config_snapshot();
+            let cfg_val = serde_json::to_value(&cfg)
                 .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
             let mut out = Map::new();
             out.insert("config".into(), cfg_val);
             out
         }
-        // shortcut: Wave 2+ sim/editor/bake commands return Unavailable until their crates wire in.
+        active if tool_spec.is_some() => {
+            execute_engine_command(active, &parsed.arguments, state, approved_id.as_deref())?
+        }
+        // shortcut: PLAY-01 session commands return Unavailable until their session runtime wires in.
         known
             if engine_ability_manifest()
                 .commands
