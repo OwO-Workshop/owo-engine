@@ -88,7 +88,6 @@ jobs:
       attestations: write
     outputs:
       sha256: ${{ steps.package.outputs.sha256 }}
-      team_id: ${{ steps.sign_notarize.outputs.team_id }}
     steps:
       - name: Preflight Apple Developer ID signing and notarization secrets
         env:
@@ -247,8 +246,6 @@ jobs:
             exit 1
           fi
 
-          echo "team_id=${TEAM_ID}" >> "$GITHUB_OUTPUT"
-
       - name: Clean up ephemeral signing material
         if: always()
         run: |
@@ -363,7 +360,6 @@ jobs:
       VERSION: ${{ needs.verify-version-sync.outputs.version }}
       ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
       EXPECTED_SHA256: ${{ needs.build-and-release.outputs.sha256 }}
-      EXPECTED_TEAM_ID: ${{ needs.build-and-release.outputs.team_id }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
     steps:
       - name: Download published release assets
@@ -442,8 +438,8 @@ jobs:
             echo "ERROR: extracted release binary has invalid TeamIdentifier '${ACTUAL_TEAM_ID:-<empty>}'" >&2
             exit 1
           fi
-          if [ "$ACTUAL_TEAM_ID" != "$EXPECTED_TEAM_ID" ] || [ "$ACTUAL_TEAM_ID" != "$APPLE_TEAM_ID" ]; then
-            echo "ERROR: extracted binary TeamIdentifier (${ACTUAL_TEAM_ID}) != expected (${EXPECTED_TEAM_ID} / ${APPLE_TEAM_ID})" >&2
+          if [ "$ACTUAL_TEAM_ID" != "$APPLE_TEAM_ID" ]; then
+            echo "ERROR: extracted binary TeamIdentifier (${ACTUAL_TEAM_ID}) != APPLE_TEAM_ID (${APPLE_TEAM_ID})" >&2
             exit 1
           fi
 
