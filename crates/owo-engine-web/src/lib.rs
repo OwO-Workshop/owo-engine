@@ -25,9 +25,9 @@ pub use loader::{
     WasmBackendKind, current_build_backend, select_backend,
 };
 pub use shell::{ShellReplayState, WebShell};
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 pub use shell::{WebShellHandle, boot_web_shell};
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 pub use web_fetcher::BrowserFetchTransport;
 pub use web_fetcher::{
     CacheError, ChunkCache, ChunkFilenameError, ChunkTransport, FetcherStats, MemoryChunkCache,

@@ -459,6 +459,13 @@ impl SxsGhostRaceSession {
         &self.player
     }
 
+    /// Mutable access to the player [`SxsSandboxSession`] for preset, mode, script hot-reload,
+    /// and rewind coordination.
+    #[inline]
+    pub const fn player_mut(&mut self) -> &mut SxsSandboxSession {
+        &mut self.player
+    }
+
     /// Read-only access to the synchronized ghost [`SxsSandboxSession`], if spawned.
     #[inline]
     pub fn ghost(&self) -> Option<&SxsSandboxSession> {

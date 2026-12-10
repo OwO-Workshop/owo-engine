@@ -173,14 +173,14 @@ impl WebShell {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 mod wasm_exports {
     use wasm_bindgen::prelude::*;
 
     use super::WebShell;
     use crate::loader::WasmBackendKind;
 
-    /// `wasm-bindgen` handle exposed to the ~10-line `loader.js` boot shim.
+    /// Optional `wasm-bindgen` handle exposed when the `wasm-bindgen-glue` feature is enabled.
     #[wasm_bindgen]
     pub struct WebShellHandle {
         inner: WebShell,
@@ -228,5 +228,5 @@ mod wasm_exports {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
 pub use wasm_exports::{WebShellHandle, boot_web_shell};

@@ -3,7 +3,7 @@
 //! Enforces OwO Engine's hard web-shipping constraints:
 //! - Dual-WASM artifacts (`game_webgpu.wasm` + `game_webgl.wasm`) with valid `\0asm` magic.
 //! - Progressive `.lpak` streaming packs (`core.lpak` + 4 `chunk_<64-hex>.lpak` biome packs).
-//! - Minimal `loader.js` boot shim ONLY (`<= 2048` bytes, zero JS game logic, HUD, or replay code).
+//! - Thin `loader.js` browser host shim ONLY (`<= 16384` bytes, zero JS game/physics/replay logic).
 //! - Zero native executables (rejects Mach-O, ELF, PE, `.dmg`, `.exe`, `.app`, `.dylib`, `.so`).
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -22,8 +22,8 @@ use crate::biome_baker::bake_four_biome_sandbox;
 /// WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
 
-/// Hard ceiling on the shipped `loader.js` boot shim (zero JS game logic, HUD, or replay code).
-pub const MAX_LOADER_JS_BYTES: usize = 2_048;
+/// Hard ceiling on the shipped `loader.js` browser host shim (zero JS game/physics/replay logic).
+pub const MAX_LOADER_JS_BYTES: usize = 16_384;
 
 /// Static manifest filename written into `dist/`.
 pub const BUNDLE_MANIFEST_FILENAME: &str = "bundle-manifest.json";

@@ -225,7 +225,7 @@ impl HudBridge {
     }
 
     /// Export a detached read-only `Int32Array` copy for JS chrome on `wasm32`.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen-glue"))]
     pub fn to_readonly_int32_array(&self) -> js_sys::Int32Array {
         js_sys::Int32Array::new_from_slice(&self.slots)
     }
