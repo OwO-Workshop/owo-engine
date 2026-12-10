@@ -7,12 +7,37 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Dual-WASM WebGL2 fallback build (`game_webgl.wasm`); kept off by default for lean WebGPU-only builds.
+webgl = ["owo-engine-render/webgl"]
+
 [dependencies]
 owo-engine-asset = { path = "../owo-engine-asset" }
 owo-engine-audio = { path = "../owo-engine-audio" }
 owo-engine-math = { path = "../owo-engine-math" }
 owo-engine-render = { path = "../owo-engine-render" }
 owo-engine-sim = { path = "../owo-engine-sim" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "AbortController",
+  "AbortSignal",
+  "Cache",
+  "CacheStorage",
+  "HtmlCanvasElement",
+  "Location",
+  "RequestInit",
+  "RequestMode",
+  "Response",
+  "Window",
+] }
 
 [lints]
 workspace = true
