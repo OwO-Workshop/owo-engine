@@ -31,10 +31,6 @@ fn on_init(q, cmds) {
 fn on_tick(q, cmds) {
     let mode = q.get_int("mode");
     let grounded = q.get_int("grounded_wheels");
-    cmds.emit("sxs.hud_user", #{
-        slot: 12,
-        value: 101
-    });
     if mode == sxs_mode_rock_crawl() && grounded >= 3 && q.tick() > 0 && (q.tick() % 60) == 0 {
         cmds.emit("sxs.bonus_score", #{
             delta: 25

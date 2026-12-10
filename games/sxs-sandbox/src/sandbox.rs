@@ -162,7 +162,7 @@ pub fn default_sandbox_checkpoints() -> Vec<SandboxCheckpoint> {
         .collect()
 }
 
-/// 80-byte zero-padding `#[repr(C)]` POD state for sandbox modes, scoring, and checkpoint timing.
+/// 88-byte zero-padding `#[repr(C)]` POD state for sandbox modes, scoring, and checkpoint timing.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct SandboxModeState {
@@ -180,6 +180,7 @@ pub struct SandboxModeState {
     pub rock_crawl_ticks: u32,
     pub rock_crawl_faults: u32,
     pub tuning_generation: u32,
+    pub checkpoints_crossed: u32,
     pub checkpoint_index: u16,
     pub checkpoint_total: u16,
     pub lap_count: u16,
@@ -188,9 +189,11 @@ pub struct SandboxModeState {
     pub active_preset: u8,
     pub active_biome: u8,
     pub airborne: u8,
+    pub has_touched_ground: u8,
+    pub _pad: [u8; 3],
 }
 
-const _: () = assert!(core::mem::size_of::<SandboxModeState>() == 80);
+const _: () = assert!(core::mem::size_of::<SandboxModeState>() == 88);
 
 impl SandboxModeState {
     /// Combined deterministic score (core mode score + bounded script bonus).
@@ -218,7 +221,7 @@ impl SandboxModeState {
     }
 }
 
-/// 392-byte zero-padding `#[repr(C)]` POD world embedding [`SxsWorld`] at byte offset `0`,
+/// 400-byte zero-padding `#[repr(C)]` POD world embedding [`SxsWorld`] at byte offset `0`,
 /// [`SandboxModeState`], and the 4 script-owned HUD telemetry slots (`User12..User15`).
 ///
 /// Hashing `SxsSandboxWorld` via [`SimDriver`] captures vehicle physics, active mode/preset,
@@ -228,27 +231,16 @@ impl SandboxModeState {
 pub struct SxsSandboxWorld {
     /// Core 4-wheel SxS simulation world (`SimHeader` at byte offset `0`, 296 bytes).
     pub sxs: SxsWorld,
-    /// Deterministic sandbox mode, scoring, and checkpoint timing state (80 bytes).
+    /// Deterministic sandbox mode, scoring, and checkpoint timing state (88 bytes).
     pub sandbox: SandboxModeState,
     /// Script-writable custom HUD telemetry slots (`User12..User15`, 16 bytes).
     pub hud_script_slots: [i32; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<SxsSandboxWorld>() == 392);
+const _: () = assert!(core::mem::size_of::<SxsSandboxWorld>() == 400);
 const _: () = assert!(core::mem::offset_of!(SxsSandboxWorld, sxs) == 0);
 
 impl SxsSandboxWorld {
-    /// Construct a fresh `SxsSandboxWorld` at `(0, DEFAULT_SPAWN_Y, 0)` with identity orientation.
-    pub fn new(world_seed: u64, map_hash: [u8; 32], checkpoint_total: u16) -> Self {
-        Self::at(
-            world_seed,
-            map_hash,
-            WorldVec3::new(WorldCoord::ZERO, DEFAULT_SPAWN_Y, WorldCoord::ZERO),
-            FxQuat::IDENTITY,
-            checkpoint_total,
-        )
-    }
-
     /// Construct a fresh `SxsSandboxWorld` at an explicit `position` and `orientation`.
     pub fn at(
         world_seed: u64,
@@ -353,17 +345,22 @@ impl SxsSandboxWorld {
 
         let grounded_count = self.sxs.wheels.iter().filter(|w| w.grounded != 0).count();
 
-        // Track airborne / jump telemetry in every mode so mid-jump mode switches never desync.
+        // Track airborne / jump telemetry once the vehicle has settled onto ground after spawn,
+        // so the initial spawn drop never counts as a jump and mid-jump mode switches stay synced.
         if grounded_count == 0 {
-            if self.sandbox.airborne == 0 {
-                self.sandbox.airborne = 1;
-                self.sandbox.current_air_ticks = 1;
-                self.sandbox.launch_x_bits = pos.x.to_bits();
-                self.sandbox.launch_z_bits = pos.z.to_bits();
-            } else {
-                self.sandbox.current_air_ticks = self.sandbox.current_air_ticks.saturating_add(1);
+            if self.sandbox.has_touched_ground != 0 {
+                if self.sandbox.airborne == 0 {
+                    self.sandbox.airborne = 1;
+                    self.sandbox.current_air_ticks = 1;
+                    self.sandbox.launch_x_bits = pos.x.to_bits();
+                    self.sandbox.launch_z_bits = pos.z.to_bits();
+                } else {
+                    self.sandbox.current_air_ticks =
+                        self.sandbox.current_air_ticks.saturating_add(1);
+                }
             }
         } else {
+            self.sandbox.has_touched_ground = 1;
             if self.sandbox.airborne != 0 && self.sandbox.current_air_ticks > 0 {
                 let air_ticks = self.sandbox.current_air_ticks;
                 let dist_mm = horizontal_dist_mm(
@@ -404,6 +401,8 @@ impl SxsSandboxWorld {
                         let tick = self.sxs.header.tick_count;
                         let split = tick.saturating_sub(self.sandbox.run_start_tick);
                         self.sandbox.last_split_ticks = u32::try_from(split).unwrap_or(u32::MAX);
+                        self.sandbox.checkpoints_crossed =
+                            self.sandbox.checkpoints_crossed.saturating_add(1);
                         self.sandbox.score = self.sandbox.score.saturating_add(500);
 
                         let next_idx = idx + 1;
@@ -458,7 +457,7 @@ impl SxsSandboxWorld {
                         };
                         self.sandbox.score = self.sandbox.score.saturating_add(pts);
                     }
-                    // Clear a rock gate every 30 crawl ticks.
+                    // shortcut: clears rock gates every 30 grounded crawl ticks instead of spatial gate volumes, upgrade when rock-crawl courses define gate triggers
                     if self.sandbox.rock_crawl_ticks.is_multiple_of(30) {
                         self.sandbox.rock_gates_cleared =
                             self.sandbox.rock_gates_cleared.saturating_add(1);
@@ -601,6 +600,7 @@ impl SxsSandboxSession {
                     input: SxsInput::default(),
                     config,
                     bvh: initial_bvh,
+                    // shortcut: assumes static BVH at WorldVec3::ZERO, upgrade when SxsSandboxSession streams rebased biome chunks
                     bvh_origin: WorldVec3::ZERO,
                 },
                 checkpoints: Arc::clone(&checkpoints_arc),
@@ -687,14 +687,7 @@ impl SxsSandboxSession {
     pub fn apply_pending_reloads(&mut self) -> Result<Vec<ReloadApplied>, ScriptError> {
         let applied = self.runtime.apply_pending_swaps();
         if !applied.is_empty() {
-            let query = ScriptQueryView::from_driver(&self.driver, populate_sxs_query_view);
-            let report = self.runtime.dispatch_hook(&HookInvocation::Init, &query)?;
-            let faults = self.runtime.last_tick_faults().len();
-            self.cumulative_script_faults = self
-                .cumulative_script_faults
-                .saturating_add(u32::try_from(faults).unwrap_or(u32::MAX));
-            self.apply_tuning_commands(&report.commands);
-            self.merge_pending_init_commands(report.commands);
+            self.dispatch_reload_init()?;
         }
         Ok(applied)
     }
@@ -708,16 +701,25 @@ impl SxsSandboxSession {
     ) -> Result<FileReloadReport, ScriptError> {
         let report = reloader.poll_and_swap(&mut self.runtime);
         if !report.applied.is_empty() {
-            let query = ScriptQueryView::from_driver(&self.driver, populate_sxs_query_view);
-            let init_report = self.runtime.dispatch_hook(&HookInvocation::Init, &query)?;
-            let faults = self.runtime.last_tick_faults().len();
-            self.cumulative_script_faults = self
-                .cumulative_script_faults
-                .saturating_add(u32::try_from(faults).unwrap_or(u32::MAX));
-            self.apply_tuning_commands(&init_report.commands);
-            self.merge_pending_init_commands(init_report.commands);
+            self.dispatch_reload_init()?;
         }
         Ok(report)
+    }
+
+    fn dispatch_reload_init(&mut self) -> Result<(), ScriptError> {
+        // Reset config to canonical defaults before applying the new preset's `on_init` tuning
+        // so omitted keys or `SxsPreset::Default` never retain stale fields from a prior preset.
+        self.config = SxsConfig::default();
+        let query = ScriptQueryView::from_driver(&self.driver, populate_sxs_query_view);
+        let report = self.runtime.dispatch_hook(&HookInvocation::Init, &query)?;
+        let faults = self.runtime.last_tick_faults().len();
+        self.cumulative_script_faults = self
+            .cumulative_script_faults
+            .saturating_add(u32::try_from(faults).unwrap_or(u32::MAX));
+        self.apply_tuning_commands(&report.commands);
+        // Newer preset `on_init` supersedes any unapplied pre-tick `on_init` batch.
+        self.pending_init_commands = report.commands;
+        Ok(())
     }
 
     /// Execute one deterministic sandbox tick:
@@ -734,8 +736,7 @@ impl SxsSandboxSession {
         let applied = self.apply_pending_reloads()?;
         let hot_swaps_applied = applied.len();
 
-        let prev_cp = self.driver.world().sandbox.checkpoint_index;
-        let prev_lap = self.driver.world().sandbox.lap_count;
+        let prev_crossed = self.driver.world().sandbox.checkpoints_crossed;
 
         let mut invocations = Vec::with_capacity(2);
         if let Some(cp_event) = self.pending_checkpoint_event.take() {
@@ -774,8 +775,7 @@ impl SxsSandboxSession {
         let tick_receipt = self.driver.try_tick()?;
 
         let post_world = self.driver.world();
-        let checkpoint_crossed = post_world.sandbox.checkpoint_index != prev_cp
-            || post_world.sandbox.lap_count != prev_lap;
+        let checkpoint_crossed = post_world.sandbox.checkpoints_crossed > prev_crossed;
         if checkpoint_crossed {
             let mut ev = OrderedMap::new();
             ev.insert(
@@ -811,16 +811,6 @@ impl SxsSandboxSession {
             if stamped.command.kind == CMD_SET_TUNING {
                 let _ = apply_sxs_tuning_payload(&stamped.command.payload, &mut self.config);
             }
-        }
-    }
-
-    fn merge_pending_init_commands(&mut self, incoming: CommandBatch) {
-        if self.pending_init_commands.is_empty() {
-            self.pending_init_commands = incoming;
-        } else {
-            let mut merged = std::mem::take(&mut self.pending_init_commands).into_vec();
-            merged.extend(incoming.into_vec());
-            self.pending_init_commands = CommandBatch::from_unsorted(merged);
         }
     }
 }

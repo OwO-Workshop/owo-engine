@@ -190,6 +190,17 @@ fn tier1_preset_switching_updates_suspension_and_drivetrain_deterministically() 
     s1.step_tick(drive, Arc::clone(&bvh)).expect("back tick");
     assert_eq!(s1.world().sxs.drivetrain_mode(), DrivetrainMode::DiffLock);
     assert_hud_matches_sim(&s1);
+
+    // Switching to SxsPreset::Default must reset SxsConfig back to canonical defaults.
+    let def = s1
+        .switch_preset(SxsPreset::Default)
+        .expect("switch default");
+    assert!(matches!(def, ReloadStageOutcome::Staged { .. }));
+    assert_eq!(*s1.config(), SxsConfig::default());
+    s1.step_tick(drive, Arc::clone(&bvh)).expect("default tick");
+    assert_eq!(s1.world().sxs.drivetrain_mode(), DrivetrainMode::FourWd);
+    assert_eq!(s1.world().sandbox.preset(), SxsPreset::Default);
+    assert_hud_matches_sim(&s1);
 }
 
 #[test]
@@ -213,11 +224,9 @@ fn tier1_tuning_payload_clamps_extreme_or_inverted_script_values() {
         CommandValue::Fixed(Fixed::from_int(-100)),
     );
     payload.insert("max_steer_angle_deg".into(), CommandValue::Int(999));
-    payload.insert("drivetrain".into(), CommandValue::Int(99));
 
-    let outcome = apply_sxs_tuning_payload(&payload, &mut cfg);
-    assert!(outcome.updated);
-    assert_eq!(outcome.drivetrain, None);
+    let updated = apply_sxs_tuning_payload(&payload, &mut cfg);
+    assert!(updated);
     assert!(cfg.rest_length > Fixed::ZERO);
     assert!(cfg.max_compression < cfg.rest_length);
     assert!(cfg.bump_stop_start < cfg.max_compression);
@@ -351,6 +360,26 @@ fn tier2_live_hot_reload_swaps_under_5ms_and_updates_modes_and_hud() {
     assert!(session.hud().score() >= 500);
     assert_eq!(session.hud().user(SxsHudUserSlot::ScriptCustom0), 777);
     assert!(session.hud().user(SxsHudUserSlot::LastSplitTicks) > 0);
+
+    // Switching out of Checkpoint mode after crossing a checkpoint must NOT spuriously trigger
+    // `checkpoint_crossed` or award another `on_checkpoint` bonus.
+    session.set_mode(SandboxMode::FreeRoam);
+    let sw_rep = session
+        .step_tick(drive_fast, Arc::clone(&ramp_bvh))
+        .expect("mode switch tick");
+    assert!(
+        !sw_rep.checkpoint_crossed,
+        "mode switch must not report a false checkpoint crossing"
+    );
+    let score_after_switch = session.hud().score();
+    session
+        .step_tick(drive_fast, Arc::clone(&ramp_bvh))
+        .expect("post-switch tick");
+    assert_eq!(
+        session.hud().score(),
+        score_after_switch,
+        "mode switch must not fire spurious on_checkpoint bonus"
+    );
 
     // 2. Exercise Jump mode: launch off mesa kicker and verify air_ticks / best_jump_mm.
     let mut jump_session = SxsSandboxSession::with_spawn_and_checkpoints(
@@ -502,7 +531,9 @@ fn tier4_fuzz_broken_preset_edits_and_rapid_mid_jump_switching() {
             } else {
                 // Runtime-faulting scripts (e.g. div-by-zero inside `on_tick`) stage cleanly
                 // and are deterministically quarantined on tick without crashing SIM.
-                let _ = session.apply_pending_reloads();
+                let _ = session
+                    .apply_pending_reloads()
+                    .expect("quarantine policy must not abort reload apply");
             }
         } else if roll < 7 {
             // Rapid preset switch (rock_crawler <-> dune_runner) even mid-jump!

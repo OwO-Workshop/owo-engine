@@ -95,12 +95,6 @@ pub fn register_sxs_rhai_api(host: &mut ScriptHost) {
         Ok(Fixed::saturating_from_ratio(narrow, 1_000))
     });
 
-    // Deterministic integer clamp helper.
-    module.set_native_fn("sxs_clamp_int", |v: i64, lo: i64, hi: i64| {
-        let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-        Ok(v.clamp(min_v, max_v))
-    });
-
     host.register_global_module(module);
 }
 
@@ -142,36 +136,26 @@ pub fn populate_sxs_query_view(world: &SxsSandboxWorld, b: &mut ScriptQueryViewB
         .set_int("max_compression_milli", max_comp_milli);
 }
 
-/// Result of applying a validated `"sxs.set_tuning"` command payload to [`SxsConfig`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TuningApplyOutcome {
-    /// Whether any [`SxsConfig`], drivetrain, or preset field was updated.
-    pub updated: bool,
-    /// Optional drivetrain mode requested by the preset/script.
-    pub drivetrain: Option<DrivetrainMode>,
-    /// Optional preset discriminant (`0..=2`) requested by the preset/script.
-    pub preset: Option<SxsPreset>,
-}
-
 /// Apply a `"sxs.set_tuning"` command payload to `config`, clamping every numeric field to
 /// safe physical bounds so Layer 3 scripts can never cause physics faults or inverted geometry.
+/// Returns `true` if any [`SxsConfig`] field was updated.
 pub fn apply_sxs_tuning_payload(
     payload: &BTreeMap<String, CommandValue>,
     config: &mut SxsConfig,
-) -> TuningApplyOutcome {
-    let mut out = TuningApplyOutcome::default();
+) -> bool {
+    let mut updated = false;
 
     if let Some(v) = get_fixed(payload, "rest_length") {
-        config.rest_length = clamp_fixed(v, Fixed::from_bits(26_214), Fixed::from_bits(58_982));
-        out.updated = true;
+        config.rest_length = v.clamp(Fixed::from_bits(26_214), Fixed::from_bits(58_982));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "max_compression") {
         let upper = config
             .rest_length
             .saturating_sub(Fixed::from_bits(1_311))
             .max(Fixed::from_bits(19_661));
-        config.max_compression = clamp_fixed(v, Fixed::from_bits(19_661), upper);
-        out.updated = true;
+        config.max_compression = v.clamp(Fixed::from_bits(19_661), upper);
+        updated = true;
     } else if config.max_compression >= config.rest_length {
         config.max_compression = config
             .rest_length
@@ -184,8 +168,8 @@ pub fn apply_sxs_tuning_payload(
             .max_compression
             .saturating_sub(Fixed::from_bits(1_311))
             .max(Fixed::from_bits(13_107));
-        config.bump_stop_start = clamp_fixed(v, Fixed::from_bits(13_107), upper);
-        out.updated = true;
+        config.bump_stop_start = v.clamp(Fixed::from_bits(13_107), upper);
+        updated = true;
     } else if config.bump_stop_start >= config.max_compression {
         config.bump_stop_start = config
             .max_compression
@@ -194,75 +178,59 @@ pub fn apply_sxs_tuning_payload(
     }
 
     if let Some(v) = get_fixed(payload, "spring_stiffness") {
-        config.spring_stiffness = clamp_fixed(v, Fixed::from_bits(131), Fixed::from_bits(3_277));
-        out.updated = true;
+        config.spring_stiffness = v.clamp(Fixed::from_bits(131), Fixed::from_bits(3_277));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "damper_rate") {
-        config.damper_rate = clamp_fixed(v, Fixed::from_bits(655), Fixed::from_bits(13_107));
-        out.updated = true;
+        config.damper_rate = v.clamp(Fixed::from_bits(655), Fixed::from_bits(13_107));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "bump_stop_stiffness") {
-        config.bump_stop_stiffness =
-            clamp_fixed(v, Fixed::from_bits(655), Fixed::from_bits(19_661));
-        out.updated = true;
+        config.bump_stop_stiffness = v.clamp(Fixed::from_bits(655), Fixed::from_bits(19_661));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "max_suspension_force") {
-        config.max_suspension_force =
-            clamp_fixed(v, Fixed::from_bits(1_311), Fixed::from_bits(13_107));
-        out.updated = true;
+        config.max_suspension_force = v.clamp(Fixed::from_bits(1_311), Fixed::from_bits(13_107));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "front_anti_roll") {
-        config.front_anti_roll = clamp_fixed(v, Fixed::ZERO, Fixed::from_bits(1_966));
-        out.updated = true;
+        config.front_anti_roll = v.clamp(Fixed::ZERO, Fixed::from_bits(1_966));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "rear_anti_roll") {
-        config.rear_anti_roll = clamp_fixed(v, Fixed::ZERO, Fixed::from_bits(1_966));
-        out.updated = true;
+        config.rear_anti_roll = v.clamp(Fixed::ZERO, Fixed::from_bits(1_966));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "max_anti_roll_force") {
-        config.max_anti_roll_force = clamp_fixed(v, Fixed::ZERO, Fixed::from_bits(3_277));
-        out.updated = true;
+        config.max_anti_roll_force = v.clamp(Fixed::ZERO, Fixed::from_bits(3_277));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "max_drive_torque") {
-        config.max_drive_torque = clamp_fixed(v, Fixed::from_bits(131), Fixed::from_bits(1_966));
-        out.updated = true;
+        config.max_drive_torque = v.clamp(Fixed::from_bits(131), Fixed::from_bits(1_966));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "max_brake_torque") {
-        config.max_brake_torque = clamp_fixed(v, Fixed::from_bits(131), Fixed::from_bits(2_621));
-        out.updated = true;
+        config.max_brake_torque = v.clamp(Fixed::from_bits(131), Fixed::from_bits(2_621));
+        updated = true;
     }
     if let Some(v) = get_fixed(payload, "max_wheel_omega") {
-        config.max_wheel_omega = clamp_fixed(v, Fixed::ONE, Fixed::from_int(10));
-        out.updated = true;
+        config.max_wheel_omega = v.clamp(Fixed::ONE, Fixed::from_int(10));
+        updated = true;
     }
     if let Some(deg) = get_int(payload, "max_steer_angle_deg") {
         let clamped_deg = deg.clamp(10, 45);
         config.max_steer_angle_bam =
             i32::try_from(clamped_deg.saturating_mul(BAM_PER_DEG)).unwrap_or(357_913_941);
-        out.updated = true;
+        updated = true;
     }
     if let Some(deg) = get_int(payload, "steer_rate_deg") {
         let clamped_deg = deg.clamp(1, 10);
         config.steer_rate_bam =
             i32::try_from(clamped_deg.saturating_mul(BAM_PER_DEG)).unwrap_or(35_791_394);
-        out.updated = true;
-    }
-    if let Some(raw_dt) = get_int(payload, "drivetrain")
-        && let Ok(dt_u8) = u8::try_from(raw_dt)
-        && let Some(mode) = DrivetrainMode::from_u8(dt_u8)
-    {
-        out.drivetrain = Some(mode);
-        out.updated = true;
-    }
-    if let Some(raw_preset) = get_int(payload, "preset_id")
-        && let Ok(p_u8) = u8::try_from(raw_preset)
-        && let Some(preset) = SxsPreset::from_u8(p_u8)
-    {
-        out.preset = Some(preset);
-        out.updated = true;
+        updated = true;
     }
 
-    out
+    updated
 }
 
 #[inline]
@@ -278,16 +246,5 @@ pub(crate) fn get_int(payload: &BTreeMap<String, CommandValue>, key: &str) -> Op
     match payload.get(key) {
         Some(CommandValue::Int(v)) => Some(*v),
         _ => None,
-    }
-}
-
-#[inline]
-fn clamp_fixed(v: Fixed, lo: Fixed, hi: Fixed) -> Fixed {
-    if v < lo {
-        lo
-    } else if v > hi {
-        hi
-    } else {
-        v
     }
 }

@@ -28,16 +28,15 @@ pub const SXS_HUD_SCRIPT_USER_SLOT_START: usize = 12;
 /// Total fixed `i32` slot count (`40` slots = `160` bytes).
 pub const SXS_HUD_SLOT_COUNT: usize = SXS_HUD_USER_SLOT_OFFSET + SXS_HUD_USER_SLOT_COUNT;
 
-/// Fixed engine-standard slot indices (`0..24`), matching `owo_engine_web::hud::HudSlot`.
-pub const SLOT_SCHEMA_VERSION: usize = 0;
-pub const SLOT_TICK_LO: usize = 1;
-pub const SLOT_TICK_HI: usize = 2;
-pub const SLOT_SCORE: usize = 3;
-pub const SLOT_HEALTH_MILLIS: usize = 4;
-pub const SLOT_SPEED_MM_PER_SEC: usize = 5;
-pub const SLOT_LAP: usize = 6;
-pub const SLOT_CHECKPOINT: usize = 7;
-pub const SLOT_FLAGS: usize = 8;
+const SLOT_SCHEMA_VERSION: usize = 0;
+const SLOT_TICK_LO: usize = 1;
+const SLOT_TICK_HI: usize = 2;
+const SLOT_SCORE: usize = 3;
+const SLOT_HEALTH_MILLIS: usize = 4;
+const SLOT_SPEED_MM_PER_SEC: usize = 5;
+const SLOT_LAP: usize = 6;
+const SLOT_CHECKPOINT: usize = 7;
+const SLOT_FLAGS: usize = 8;
 
 /// SxS-specific `Flags` bits in [`SLOT_FLAGS`] (upper byte `bits 16..23`, avoiding
 /// engine-reserved bits `0..15`).
@@ -85,14 +84,6 @@ impl SxsHudUserSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SxsHudTelemetry {
     slots: [i32; SXS_HUD_SLOT_COUNT],
-}
-
-impl Default for SxsHudTelemetry {
-    fn default() -> Self {
-        let mut slots = [0_i32; SXS_HUD_SLOT_COUNT];
-        slots[SLOT_SCHEMA_VERSION] = SXS_HUD_SCHEMA_VERSION;
-        Self { slots }
-    }
 }
 
 impl SxsHudTelemetry {
@@ -181,6 +172,12 @@ impl SxsHudTelemetry {
     #[inline]
     pub const fn score(&self) -> i32 {
         self.slots[SLOT_SCORE]
+    }
+
+    /// Committed vehicle structural integrity in milli-units (`100_000 = 100%`).
+    #[inline]
+    pub const fn health_millis(&self) -> i32 {
+        self.slots[SLOT_HEALTH_MILLIS]
     }
 
     /// Committed vehicle speed in `mm/s` (derived from `60 Hz` tick velocity).

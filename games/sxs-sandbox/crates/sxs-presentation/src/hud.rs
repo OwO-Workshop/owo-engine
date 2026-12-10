@@ -3,12 +3,13 @@
 //! Projects committed [`sxs_sandbox::SxsHudTelemetry`] snapshots into `owo_engine_web::HudBridge`
 //! so browser chrome reads a detached, read-only `Int32Array` with zero write path back to SIM.
 
-use owo_engine_web::{HudBridge, HudSlot, WasmBackendKind};
+use owo_engine_web::{HUD_USER_SLOT_COUNT, HudBridge, HudSlot, WasmBackendKind};
 use sxs_sandbox::{
-    SLOT_CHECKPOINT, SLOT_FLAGS, SLOT_HEALTH_MILLIS, SLOT_LAP, SLOT_SCORE, SLOT_SPEED_MM_PER_SEC,
     SXS_HUD_FLAG_AIRBORNE, SXS_HUD_FLAG_SCRIPT_FAULT, SXS_HUD_USER_SLOT_COUNT,
     SXS_HUD_USER_SLOT_OFFSET, SxsHudTelemetry,
 };
+
+const _: () = assert!(SXS_HUD_USER_SLOT_COUNT == HUD_USER_SLOT_COUNT);
 
 /// One-way SxS HUD bridge backed by [`owo_engine_web::HudBridge`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,18 +28,17 @@ impl SxsHudBridge {
     /// Synchronize all fixed slots, `chain_hash`, flags, and 16 SxS user slots from a committed
     /// [`SxsHudTelemetry`] snapshot.
     pub fn sync(&mut self, telemetry: &SxsHudTelemetry) {
-        let raw = telemetry.as_slice();
         self.inner.set_tick(telemetry.tick());
-        self.inner.set(HudSlot::Score, raw[SLOT_SCORE]);
+        self.inner.set(HudSlot::Score, telemetry.score());
         self.inner
-            .set(HudSlot::HealthMillis, raw[SLOT_HEALTH_MILLIS]);
+            .set(HudSlot::HealthMillis, telemetry.health_millis());
         self.inner
-            .set(HudSlot::SpeedMmPerSec, raw[SLOT_SPEED_MM_PER_SEC]);
-        self.inner.set(HudSlot::Lap, raw[SLOT_LAP]);
-        self.inner.set(HudSlot::Checkpoint, raw[SLOT_CHECKPOINT]);
+            .set(HudSlot::SpeedMmPerSec, telemetry.speed_mm_per_sec());
+        self.inner.set(HudSlot::Lap, telemetry.lap());
+        self.inner.set(HudSlot::Checkpoint, telemetry.checkpoint());
         self.inner.set_chain_hash(telemetry.chain_hash());
 
-        let flags = raw[SLOT_FLAGS];
+        let flags = telemetry.flags();
         self.inner
             .set_flag(SXS_HUD_FLAG_AIRBORNE, (flags & SXS_HUD_FLAG_AIRBORNE) != 0);
         self.inner.set_flag(
@@ -46,29 +46,18 @@ impl SxsHudBridge {
             (flags & SXS_HUD_FLAG_SCRIPT_FAULT) != 0,
         );
 
+        let raw = telemetry.as_slice();
         for i in 0..SXS_HUD_USER_SLOT_COUNT {
-            let _ = self
-                .inner
-                .set_user_slot(i, raw[SXS_HUD_USER_SLOT_OFFSET + i]);
+            self.inner
+                .set_user_slot(i, raw[SXS_HUD_USER_SLOT_OFFSET + i])
+                .expect("user slot index verified against HUD_USER_SLOT_COUNT");
         }
     }
 
-    /// Read-only access to the underlying [`HudBridge`].
+    /// Read-only access to the underlying [`HudBridge`] (including `to_readonly_int32_array()` on `wasm32`).
     #[inline]
     pub const fn hud(&self) -> &HudBridge {
         &self.inner
-    }
-
-    /// Read-only `i32` slice backing the `Int32Array` HUD view.
-    #[inline]
-    pub fn as_slice(&self) -> &[i32] {
-        self.inner.as_slice()
-    }
-
-    /// Export a detached, read-only `js_sys::Int32Array` copy for browser HUD chrome on `wasm32`.
-    #[cfg(target_arch = "wasm32")]
-    pub fn to_readonly_int32_array(&self) -> js_sys::Int32Array {
-        self.inner.to_readonly_int32_array()
     }
 }
 

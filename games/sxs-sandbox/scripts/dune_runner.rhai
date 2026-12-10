@@ -31,10 +31,6 @@ fn on_init(q, cmds) {
 fn on_tick(q, cmds) {
     let mode = q.get_int("mode");
     let air_ticks = q.get_int("air_ticks");
-    cmds.emit("sxs.hud_user", #{
-        slot: 12,
-        value: 202
-    });
     if mode == sxs_mode_jump() && air_ticks > 0 && (air_ticks % 15) == 0 {
         cmds.emit("sxs.bonus_score", #{
             delta: 50
