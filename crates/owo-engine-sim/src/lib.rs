@@ -19,6 +19,7 @@ mod kcc;
 mod parity;
 mod pool;
 mod snapshot;
+mod sxs;
 mod tape;
 mod world;
 
@@ -54,6 +55,13 @@ pub use parity::{
 };
 pub use pool::{Pool, PoolError, PoolHandle, PoolPod};
 pub use snapshot::{Snapshot, SnapshotRing};
+pub use sxs::{
+    DrivetrainMode, SxsConfig, SxsInput, SxsState, SxsStepReport, SxsVisualReadout,
+    TireSurfaceProfile, WHEEL_COUNT, WHEEL_FL, WHEEL_FR, WHEEL_RL, WHEEL_RR, WheelArticulation,
+    WheelConfig, WheelState, compute_anti_roll_forces, compute_drivetrain_torque_split,
+    compute_suspension_force, pacejka_lite_curve, pacejka_lite_grip, step_sxs,
+    step_sxs_with_origin, tire_surface_profile,
+};
 pub use tape::{
     DEFAULT_MAX_ENCODED_BYTES, ReferenceInput, ReferenceWorld, ReplayVerifyError,
     ReplayVerifyReport, TAPE_FORMAT_VERSION, TAPE_HEADER_BYTES, TAPE_MAGIC, Tape, TapeBuilder,
