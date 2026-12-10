@@ -10,6 +10,7 @@
 
 pub mod articulation;
 pub mod audio_events;
+pub mod biomes;
 pub mod budget;
 pub mod sim;
 
@@ -18,6 +19,14 @@ pub use audio_events::{
     ENGINE_CHANNEL_INDEX, MAX_AUDIO_EVENTS_PER_TICK, SFXR_BUMP_STOP_RECIPE_JSON,
     SFXR_ENGINE_RECIPE_JSON, SFXR_SKID_RECIPE_JSON, SxsAudioBatch, SxsAudioEvent, SxsAudioKind,
     SxsAudioTracker,
+};
+pub use biomes::{
+    BIOME_COUNT, BIOME_TRIGGER_KIND, BIOME_ZONES, BiomeChunkMap, BiomeId, BiomeZone,
+    HERO_SXS_PARTS, HeroSxsPart, KitCategory, MODULAR_KIT_CATALOG, ModularKitPiece,
+    SANDBOX_WORLD_SEED, ZONE_HALF_WIDTH_M, ZONE_LENGTH_M, base_sandbox_palette, biome_at_world_pos,
+    biome_at_z, biome_palette, biome_terrain_height, biome_zone, build_four_biome_bvh,
+    build_four_biome_sim_colliders, build_four_biome_triggers, chunk_priorities_for_pos,
+    hero_sxs_max_total_tris, validate_palette_lut,
 };
 pub use budget::{
     ArtBudgets, BudgetError, GameConfig, GameMetadata, MemoryBudgets, parse_and_validate_game_toml,

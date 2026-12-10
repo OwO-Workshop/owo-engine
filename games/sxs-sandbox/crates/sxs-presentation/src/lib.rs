@@ -6,12 +6,21 @@
 //! and dispatches [`sxs_sandbox::SxsAudioBatch`] fire-and-forget into `owo-engine-audio`.
 
 pub mod audio;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod biome_baker;
 pub mod render;
+pub mod streaming;
 
 pub use audio::{SOUND_BUMP_STOP, SOUND_ENGINE, SOUND_SKID, SxsAudioBridge, SxsAudioInitError};
+#[cfg(not(target_arch = "wasm32"))]
+pub use biome_baker::{
+    BIOME_TEXTURE_DIM, SandboxBakeBundle, bake_four_biome_sandbox, build_hero_sxs_glb_inputs,
+    build_modular_kit_glb,
+};
 pub use render::{
     SXS_DRAW_INSTANCE_COUNT, SxsMeshSet, build_sxs_draw_instances, upload_sxs_meshes,
 };
+pub use streaming::{BiomeStreamer, DEFAULT_BIOME_VISIBLE_RADIUS_M};
 
 #[inline]
 pub(crate) fn fixed_to_f32(v: owo_engine_math::Fixed) -> f32 {
