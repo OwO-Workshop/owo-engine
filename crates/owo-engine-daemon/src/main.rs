@@ -172,7 +172,7 @@ fn main() -> std::process::ExitCode {
             match McpPolicy::load_from_file(&p) {
                 Ok(pol) => pol,
                 Err(err) => {
-                    eprintln!("error [{}]: {err}", err.code());
+                    eprintln!("error [{}]: failed to load mcp-policy.toml", err.code());
                     return ExitCode::FAILURE;
                 }
             }
@@ -181,14 +181,17 @@ fn main() -> std::process::ExitCode {
             let default_path = match default_mcp_policy_path(None) {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    eprintln!(
+                        "error [{}]: failed to resolve mcp-policy.toml path",
+                        err.code()
+                    );
                     return ExitCode::FAILURE;
                 }
             };
             match McpPolicy::load_or_default(&default_path) {
                 Ok(pol) => pol,
                 Err(err) => {
-                    eprintln!("error [{}]: {err}", err.code());
+                    eprintln!("error [{}]: failed to load mcp-policy.toml", err.code());
                     return ExitCode::FAILURE;
                 }
             }
