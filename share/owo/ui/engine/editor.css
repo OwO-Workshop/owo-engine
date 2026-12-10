@@ -139,7 +139,6 @@ html[data-owo-embedded="true"] .owo-topbar {
   gap: 10px;
 }
 
-.owo-tab-panel.is-hidden,
 .owo-tab-panel[hidden] {
   display: none;
 }
@@ -504,10 +503,6 @@ html[data-owo-embedded="true"] .owo-topbar {
 
 /* ---------- WASM Actions & Pillar 5 Approval Host ---------- */
 
-.owo-wasm-card {
-  gap: 10px;
-}
-
 .owo-approval-host {
   max-height: 180px;
   overflow-y: auto;
@@ -550,16 +545,6 @@ html[data-owo-embedded="true"] .owo-topbar {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.owo-btn-accent {
-  background: var(--accent-soft, var(--owo-accent-primary));
-  border-color: var(--accent-border, var(--owo-border-accent));
-  color: var(--accent, var(--owo-accent-ink));
-}
-
-.is-hidden {
-  display: none;
 }
 
 @media (max-width: 720px) {

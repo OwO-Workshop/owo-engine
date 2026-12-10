@@ -25,11 +25,11 @@
   </nav>
 
   <main class="owo-web-main" role="main">
+    <div id="owo-boot-status" class="owo-boot-status" role="status" aria-live="polite" hidden></div>
     <section id="panel-viewport" class="owo-web-panel" role="tabpanel" aria-labelledby="tab-viewport" data-web-panel="viewport">
       <div class="stage-wrap">
         <canvas id="owo-canvas" width="320" height="180" aria-label="OwO Engine Viewport"></canvas>
       </div>
-      <div id="owo-boot-status" class="owo-boot-status" role="status" aria-live="polite" hidden></div>
       <div class="hud-bar" id="owo-hud">
         <span class="hud-item">SPD <strong id="hud-speed">0.0</strong> km/h</span>
         <span class="hud-item">BIOME <strong id="hud-biome">Red-Rock</strong></span>
@@ -58,7 +58,7 @@
       <div class="owo-web-card">
         <div class="owo-web-card-head">
           <span class="owo-web-kicker">LIVE RHAI (no_float) SCRIPT EDITOR</span>
-          <span id="owo-status" class="owo-web-status">Ready</span>
+          <span id="owo-status">Ready</span>
         </div>
         <textarea id="owo-rhai-src" spellcheck="false" aria-label="Rhai script source"></textarea>
         <div class="rhai-actions">

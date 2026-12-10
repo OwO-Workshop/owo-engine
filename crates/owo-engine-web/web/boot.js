@@ -1,6 +1,20 @@
 // Strict-CSP external boot entry for OwO Engine dual-WASM web shell.
 import { bootOwoEngine } from "./loader.js";
 
+const LIGHT_THEMES = new Set(["slate_light", "monochrome_light"]);
+let activeApi = null;
+
+function setText(id, val) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = String(val);
+}
+
+function refreshWasmTelemetry() {
+  if (!activeApi) return;
+  setText("wasm-state-hash", activeApi.stateHashHex().slice(0, 16));
+  setText("wasm-chain-hash", activeApi.chainHashHex().slice(0, 16));
+}
+
 function initWebTabs() {
   const docEl = document.documentElement;
   const params = new URLSearchParams(location.search);
@@ -12,6 +26,13 @@ function initWebTabs() {
     location.protocol === "owo-ui:"
   ) {
     docEl.setAttribute("data-owo-embedded", "true");
+  }
+
+  const theme = params.get("theme") || docEl.getAttribute("data-owo-theme") || "";
+  if (theme) {
+    docEl.setAttribute("data-owo-theme", theme);
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.setAttribute("content", LIGHT_THEMES.has(theme) ? "light" : "dark");
   }
 
   const tabs = Array.from(document.querySelectorAll("[data-web-tab]"));
@@ -35,6 +56,7 @@ function initWebTabs() {
         valid === "scripts" ? "Rhai (no_float)" :
         valid === "shaders" ? "WGSL · 15-BIT" : "WASM · Dual";
     }
+    if (valid === "wasm") refreshWasmTelemetry();
   };
 
   for (const tab of tabs) {
@@ -44,8 +66,11 @@ function initWebTabs() {
       let next = null;
       if (evt.key === "ArrowRight") next = (idx + 1) % tabs.length;
       else if (evt.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      else if (evt.key === "Home") next = 0;
+      else if (evt.key === "End") next = tabs.length - 1;
       if (next === null) return;
       evt.preventDefault();
+      evt.stopPropagation();
       setTab(tabs[next].getAttribute("data-web-tab"));
       tabs[next].focus();
     });
@@ -57,16 +82,13 @@ initWebTabs();
 
 bootOwoEngine()
   .then((res) => {
-    const setText = (id, val) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = String(val);
-    };
+    activeApi = res.api;
     setText("wasm-backend", res.backend);
     setText("wasm-url", res.wasmUrl);
-    setText("wasm-state-hash", res.api.stateHashHex().slice(0, 16));
-    setText("wasm-chain-hash", res.api.chainHashHex().slice(0, 16));
+    refreshWasmTelemetry();
   })
   .catch((err) => {
+    setText("wasm-backend", "unavailable");
     const status = document.getElementById("owo-boot-status");
     if (status) {
       const detail =

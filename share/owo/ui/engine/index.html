@@ -89,7 +89,7 @@
   <main class="owo-engine-main" role="main">
     <section
       id="panel-viewport"
-      class="owo-tab-panel is-active"
+      class="owo-tab-panel"
       role="tabpanel"
       aria-labelledby="tab-viewport"
       data-engine-panel="viewport"
@@ -145,7 +145,7 @@
 
     <section
       id="panel-scripts"
-      class="owo-tab-panel is-hidden"
+      class="owo-tab-panel"
       role="tabpanel"
       aria-labelledby="tab-scripts"
       data-engine-panel="scripts"
@@ -169,7 +169,7 @@
 
     <section
       id="panel-shaders"
-      class="owo-tab-panel is-hidden"
+      class="owo-tab-panel"
       role="tabpanel"
       aria-labelledby="tab-shaders"
       data-engine-panel="shaders"
@@ -224,13 +224,13 @@
 
     <section
       id="panel-wasm"
-      class="owo-tab-panel is-hidden"
+      class="owo-tab-panel"
       role="tabpanel"
       aria-labelledby="tab-wasm"
       data-engine-panel="wasm"
       hidden
     >
-      <div class="owo-card owo-spec-card owo-wasm-card">
+      <div class="owo-card owo-spec-card">
         <div class="owo-card-header-row">
           <span class="owo-card-kicker">WASM TARGET BUNDLE</span>
           <span class="owo-status-badge owo-status-badge--ok">wasm32-unknown-unknown</span>
@@ -262,7 +262,7 @@
           <div class="owo-gate-triggers">
             <button type="button" class="owo-btn owo-btn-sm" data-approval-action="baseline_update">Update Baseline</button>
             <button type="button" class="owo-btn owo-btn-sm" data-approval-action="config_write">Write Config</button>
-            <button type="button" class="owo-btn owo-btn-sm owo-btn-accent" data-approval-action="build_publish_wasm">▶ Rebuild &amp; Publish WASM</button>
+            <button type="button" class="owo-btn owo-btn-sm owo-btn-primary" data-approval-action="build_publish_wasm">▶ Rebuild &amp; Publish WASM</button>
           </div>
         </div>
       </div>

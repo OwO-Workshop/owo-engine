@@ -142,7 +142,9 @@ html[data-owo-embedded="true"] .owo-topbar {
 }
 
 .owo-boot-status {
+  align-self: center;
   width: min(960px, 100%);
+  margin-bottom: 10px;
   padding: 10px 14px;
   border: 1px solid var(--border-subtle, var(--owo-border-subtle, #262930));
   border-left: 3px solid var(--accent, var(--owo-accent-primary, #c8a86b));

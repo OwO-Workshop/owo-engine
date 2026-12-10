@@ -108,7 +108,6 @@ test('tier2: all 9 OwO themes pass layout token and WCAG AA contrast checks', ()
   const themesJson = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, '.owo-spec/themes/themes.json'), 'utf8')
   );
-  const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(UI_DIR, 'editor.css'), 'utf8');
 
   assert.equal(themesJson.presets.length, 9);
@@ -633,16 +632,7 @@ test('tier4 (EDIT-03): fuzz concurrent takeover, Cmd+Z undo, scrubber scrubbing,
 // UI-STD (#95): Unit & Static Contract Checks
 // ---------------------------------------------------------------------------
 
-test('tier1: editor-ui helpers deterministic inspector ids, LUT clamping, disabled states, color-scheme', () => {
-  const idA = uiHelpers.buildInspectorFieldId('hero_sxs', 'components.mesh.palette_index');
-  const idB = uiHelpers.buildInspectorFieldId('hero_sxs', 'components.mesh.palette_index');
-  assert.equal(idA, idB);
-  assert.match(idA, /^inspector-[a-zA-Z0-9_-]+$/);
-  assert.notEqual(
-    uiHelpers.buildInspectorFieldId('hero_sxs', 'transform.position.x_bits'),
-    uiHelpers.buildInspectorFieldId('hero_sxs', 'transform.position.z_bits')
-  );
-
+test('tier1: editor-ui helpers LUT clamping, PIE disabled states, tab resolution, color-scheme', () => {
   // LUT keyboard clamping 0..255 on +/-1 and +/-16
   assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowLeft'), 0);
   assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowUp'), 0);
@@ -654,19 +644,25 @@ test('tier1: editor-ui helpers deterministic inspector ids, LUT clamping, disabl
   assert.equal(uiHelpers.stepPaletteIndex(255, 'ArrowUp'), 239);
   assert.equal(uiHelpers.stepPaletteIndex(24, 'Enter'), null);
 
-  // Disabled-state syncing for undo/redo and PIE controls
+  // Disabled-state syncing for PIE controls
   assert.deepEqual(
-    uiHelpers.computeControlDisabledStates({ undoStack: [], redoStack: [] }, { mode: 'stopped', tick: 0 }),
-    { undo: true, redo: true, piePause: true, pieStop: true, pieStepBack: true }
+    uiHelpers.computeControlDisabledStates({ mode: 'stopped', tick: 0 }),
+    { piePause: true, pieStop: true, pieStepBack: true }
   );
   assert.deepEqual(
-    uiHelpers.computeControlDisabledStates({ undoStack: ['a'], redoStack: ['b'] }, { mode: 'playing', tick: 5 }),
-    { undo: false, redo: false, piePause: false, pieStop: false, pieStepBack: false }
+    uiHelpers.computeControlDisabledStates({ mode: 'playing', tick: 5 }),
+    { piePause: false, pieStop: false, pieStepBack: false }
   );
   assert.deepEqual(
-    uiHelpers.computeControlDisabledStates({ undoStack: [], redoStack: [] }, { mode: 'paused', tick: 0 }),
-    { undo: true, redo: true, piePause: true, pieStop: false, pieStepBack: true }
+    uiHelpers.computeControlDisabledStates({ mode: 'paused', tick: 0 }),
+    { piePause: true, pieStop: false, pieStepBack: true }
   );
+
+  // Tab resolution defaults fail-closed to viewport
+  assert.deepEqual(uiHelpers.ENGINE_TABS, ['viewport', 'scripts', 'shaders', 'wasm']);
+  assert.equal(uiHelpers.resolveActiveTab('scripts'), 'scripts');
+  assert.equal(uiHelpers.resolveActiveTab('WASM'), 'wasm');
+  assert.equal(uiHelpers.resolveActiveTab('unknown'), 'viewport');
 
   // Color-scheme mapping across light/dark presets
   assert.equal(uiHelpers.resolveColorScheme('owo_brass'), 'dark');

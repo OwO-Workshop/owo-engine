@@ -51,12 +51,6 @@
     },
   ]);
 
-  function buildInspectorFieldId(entityId, fieldPath) {
-    const cleanEntity = String(entityId || 'entity').replace(/[^a-zA-Z0-9_-]+/g, '_');
-    const cleanPath = String(fieldPath || 'field').replace(/[^a-zA-Z0-9_-]+/g, '_');
-    return `inspector-${cleanEntity}-${cleanPath}`;
-  }
-
   function stepPaletteIndex(currentIndex, key) {
     const base = Number.isFinite(currentIndex) ? Math.trunc(currentIndex) : 0;
     let delta = null;
@@ -68,14 +62,10 @@
     return Math.min(255, Math.max(0, base + delta));
   }
 
-  function computeControlDisabledStates(sessionState, pieState) {
-    const undoLen = Array.isArray(sessionState?.undoStack) ? sessionState.undoStack.length : 0;
-    const redoLen = Array.isArray(sessionState?.redoStack) ? sessionState.redoStack.length : 0;
+  function computeControlDisabledStates(pieState) {
     const mode = pieState && typeof pieState.mode === 'string' ? pieState.mode : 'stopped';
     const tick = pieState && typeof pieState.tick === 'number' ? pieState.tick : 0;
     return {
-      undo: undoLen === 0,
-      redo: redoLen === 0,
       piePause: mode !== 'playing',
       pieStop: mode === 'stopped',
       pieStepBack: mode === 'stopped' || tick <= 0,
@@ -93,7 +83,6 @@
 
   const helpers = Object.freeze({
     ENGINE_TABS,
-    buildInspectorFieldId,
     stepPaletteIndex,
     computeControlDisabledStates,
     resolveColorScheme,
@@ -216,7 +205,7 @@
     }
 
     function syncControlDisabledStates() {
-      const states = computeControlDisabledStates(session.state, session.pie.state);
+      const states = computeControlDisabledStates(session.pie.state);
       if (el.btnPiePause) el.btnPiePause.disabled = states.piePause;
       if (el.btnPieStop) el.btnPieStop.disabled = states.pieStop;
       if (el.btnPieStepBack) el.btnPieStepBack.disabled = states.pieStepBack;
@@ -245,10 +234,7 @@
         tabBtn.setAttribute('tabindex', isCurrent ? '0' : '-1');
       }
       for (const panel of document.querySelectorAll('[data-engine-panel]')) {
-        const isCurrent = panel.getAttribute('data-engine-panel') === activeTab;
-        panel.classList.toggle('is-active', isCurrent);
-        panel.classList.toggle('is-hidden', !isCurrent);
-        panel.hidden = !isCurrent;
+        panel.hidden = panel.getAttribute('data-engine-panel') !== activeTab;
       }
       updateSubnavPill();
       if (activeTab === 'shaders') {
@@ -256,17 +242,21 @@
       }
     }
 
-    function renderScripts() {
+    function renderScripts(restoreFocus = false) {
       if (!el.scriptsList) return;
       clearNode(el.scriptsList);
-      const selected = DEFAULT_SCRIPTS.find((s) => s.id === selectedScriptId) || DEFAULT_SCRIPTS[0];
+      const selectedIdx = Math.max(
+        0,
+        DEFAULT_SCRIPTS.findIndex((s) => s.id === selectedScriptId)
+      );
+      const selected = DEFAULT_SCRIPTS[selectedIdx];
       selectedScriptId = selected.id;
 
-      for (const item of DEFAULT_SCRIPTS) {
+      DEFAULT_SCRIPTS.forEach((item, idx) => {
         const li = document.createElement('li');
         li.className = item.id === selectedScriptId ? 'owo-script-item is-selected' : 'owo-script-item';
         li.setAttribute('role', 'option');
-        li.setAttribute('tabindex', '0');
+        li.setAttribute('tabindex', item.id === selectedScriptId ? '0' : '-1');
         li.setAttribute('aria-selected', String(item.id === selectedScriptId));
 
         const name = document.createElement('span');
@@ -280,16 +270,28 @@
         li.appendChild(badge);
         li.addEventListener('click', () => {
           selectedScriptId = item.id;
-          renderScripts();
+          renderScripts(false);
         });
         li.addEventListener('keydown', (evt) => {
-          if (evt.key === 'Enter' || evt.key === ' ') {
-            evt.preventDefault();
-            selectedScriptId = item.id;
-            renderScripts();
-          }
+          let nextIdx = null;
+          if (evt.key === 'Enter' || evt.key === ' ') nextIdx = idx;
+          else if (evt.key === 'ArrowDown') nextIdx = Math.min(DEFAULT_SCRIPTS.length - 1, idx + 1);
+          else if (evt.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+          else if (evt.key === 'Home') nextIdx = 0;
+          else if (evt.key === 'End') nextIdx = DEFAULT_SCRIPTS.length - 1;
+          if (nextIdx === null) return;
+          evt.preventDefault();
+          selectedScriptId = DEFAULT_SCRIPTS[nextIdx].id;
+          renderScripts(true);
         });
         el.scriptsList.appendChild(li);
+      });
+
+      if (restoreFocus) {
+        const opts = el.scriptsList.querySelectorAll('[role="option"]');
+        if (opts[selectedIdx] && typeof opts[selectedIdx].focus === 'function') {
+          opts[selectedIdx].focus();
+        }
       }
 
       if (el.scriptActiveName) el.scriptActiveName.textContent = selected.id;
@@ -298,7 +300,6 @@
         el.scriptActiveBadge.textContent = selected.badge;
       }
       if (el.scriptSourceView) el.scriptSourceView.textContent = selected.source;
-      if (el.shaderSourceView) el.shaderSourceView.textContent = DEFAULT_SCRIPTS[2].source;
     }
 
     function renderPaletteCanvas() {
@@ -455,7 +456,6 @@
 
     if (el.stageSlot) {
       el.stageSlot.addEventListener('click', (evt) => {
-        if (evt.target && evt.target.closest && evt.target.closest('button')) return;
         const rect = el.stageSlot.getBoundingClientRect();
         const normX = rect.width > 0 ? ((evt.clientX - rect.left) / rect.width) * 2 - 1 : 0;
         performRaycastPick(Math.round(normX * 12));
@@ -624,9 +624,10 @@
       });
     }
 
+    if (el.shaderSourceView) el.shaderSourceView.textContent = DEFAULT_SCRIPTS[2].source;
     renderScripts();
-    renderPaletteCanvas();
     setActiveTab(activeTab);
+    if (activeTab !== 'shaders') renderPaletteCanvas();
     renderAll();
   }
 
