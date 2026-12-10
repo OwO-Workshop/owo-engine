@@ -538,11 +538,12 @@ fn serve_handshaken_stream<S: Read + Write>(
                 };
                 let should_quit =
                     method == "lifecycle.quit" && matches!(response, Envelope::ResOk { .. });
-                owo_ctl::write_frame(stream, &response, cap)?;
+                let write_res = owo_ctl::write_frame(stream, &response, cap);
                 if should_quit {
                     state.shutdown.store(true, Ordering::SeqCst);
-                    return Ok(());
+                    return write_res.map_err(DaemonError::from);
                 }
+                write_res?;
             }
             Envelope::Notify { method, params, .. } => {
                 if method == "config.changed" {
@@ -735,18 +736,14 @@ pub fn dispatch_request(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LifecycleCloseWindowsParams {
-    #[serde(default)]
     surface: Option<String>,
-    #[serde(default)]
     all: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LifecycleQuitParams {
-    #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
     deadline_ms: Option<u64>,
 }
 
@@ -760,27 +757,21 @@ fn handle_lifecycle_close_windows(
                 format!("invalid lifecycle.close_windows params: {err}"),
             )
         })?;
-    match (parsed.surface.as_deref(), parsed.all) {
-        (Some(surface), None | Some(false)) if is_valid_surface_id(surface) => {}
-        (Some(surface), None | Some(false)) => {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidParams,
-                format!("lifecycle.close_windows: invalid surface id `{surface}`"),
-            ));
-        }
-        (None, Some(true)) => {}
+    let invalid_reason = match (parsed.surface.as_deref(), parsed.all) {
+        (Some(surface), None | Some(false)) if is_valid_surface_id(surface) => None,
+        (Some(surface), None | Some(false)) => Some(format!(
+            "lifecycle.close_windows: invalid surface id `{surface}`"
+        )),
+        (None, Some(true)) => None,
         (Some(_), Some(true)) => {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidParams,
-                "lifecycle.close_windows: cannot specify both `surface` and `all: true`",
-            ));
+            Some("lifecycle.close_windows: cannot specify both `surface` and `all: true`".into())
         }
         (None, None | Some(false)) => {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidParams,
-                "lifecycle.close_windows: must specify either `surface` or `all: true`",
-            ));
+            Some("lifecycle.close_windows: must specify either `surface` or `all: true`".into())
         }
+    };
+    if let Some(msg) = invalid_reason {
+        return Err(ErrorObject::new(ErrorCode::InvalidParams, msg));
     }
     let mut out = Map::new();
     out.insert("closed_count".into(), Value::from(0u64));

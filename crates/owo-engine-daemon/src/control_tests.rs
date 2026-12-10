@@ -248,6 +248,22 @@ fn lifecycle_quit_validates_params_and_flushes_ack_before_shutdown() {
         assert!(!state.shutdown.load(Ordering::SeqCst));
     }
 
+    // Empty {} params are valid per LIFE-01 (reason and deadline_ms are both optional).
+    let empty_ack = dispatch_request("lifecycle.quit", Map::new(), state)
+        .expect("empty lifecycle.quit params must succeed");
+    assert_eq!(
+        empty_ack.get("accepted").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        empty_ack.get("exiting").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        !state.shutdown.load(Ordering::SeqCst),
+        "dispatch_request alone must not flip shutdown before caller flushes ACK"
+    );
+
     // Valid lifecycle.quit over serve_handshaken_stream MUST flush ACK before flipping shutdown.
     let req = Envelope::Req {
         id: 42,

@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::TempTestDir;
 use owo_ctl::{
@@ -136,11 +136,6 @@ fn control_sock_lifecycle_close_windows_and_quit_ack_before_exit() {
     );
     assert_eq!(quit_res.get("exiting").and_then(Value::as_bool), Some(true));
     drop(client);
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !server.shutdown_handle().load(Ordering::SeqCst) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
     srv_thread.join().expect("server exits cleanly");
     assert_subsystems_torn_down(&server);
 }
