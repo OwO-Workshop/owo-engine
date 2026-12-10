@@ -34,6 +34,7 @@ BIOME_FILES = (
     ("glacier-ridge", "glacier-ridge-v1.tape"),
 )
 
+REQUIRED_CI_TARGETS = ("aarch64-macos", "x86_64-linux")
 DEFAULT_SOAK_TICKS = 1_000_000
 DEFAULT_SOAK_SEED = 0x5358_5306_0001_0000
 
@@ -285,7 +286,9 @@ def _invoke_wasm(
     env: dict[str, str],
 ) -> int:
     if runtime == "wasmtime":
-        cmd = ["wasmtime", "--invoke", fn_name, str(wasm_path)] + [str(a) for a in int_args]
+        cmd = ["wasmtime", "run", "--invoke", fn_name, "--", str(wasm_path)] + [
+            str(a) for a in int_args
+        ]
         out = _run(cmd, cwd=cwd, env=env, label=f"wasmtime --invoke {fn_name}")
         return _parse_int_output(out, fn_name)
 
@@ -314,11 +317,19 @@ def _load_json_artifacts(artifacts_dir: Path, prefix: str) -> list[dict[str, Any
     if not files:
         raise RuntimeError(f"no {prefix}*.json files found in {artifacts_dir}")
     out = []
+    seen_targets: set[str] = set()
     for f in files:
         data = json.loads(f.read_text(encoding="utf-8"))
         if data.get("status") != "ok":
             raise RuntimeError(f"artifact {f.name} did not have status=ok")
+        target = data.get("target")
+        if not isinstance(target, str) or not target:
+            raise RuntimeError(f"artifact {f.name} missing target")
+        seen_targets.add(target)
         out.append(data)
+    missing = [t for t in REQUIRED_CI_TARGETS if t not in seen_targets]
+    if missing:
+        raise RuntimeError(f"missing required CI target artifact(s) for {prefix}*: {missing}")
     return out
 
 
@@ -355,13 +366,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--soak-seed", type=int, default=DEFAULT_SOAK_SEED)
     parser.add_argument("--compare-golden-artifacts", default=None)
     parser.add_argument("--compare-soak-artifacts", default=None)
-    parser.add_argument("--skip-golden", action="store_true")
-    parser.add_argument("--skip-soak", action="store_true")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
 
     if args.soak_ticks <= 0:
         return _die("--soak-ticks must be positive", 2)
+    if args.soak_seed < 0 or args.soak_seed >= (1 << 64):
+        return _die("--soak-seed must be in [0, 2^64)", 2)
 
     repo_root = Path(__file__).resolve().parent.parent
     golden_dir = Path(args.golden_dir)
@@ -396,95 +407,111 @@ def main(argv: list[str] | None = None) -> int:
             "wasm_imports": 0,
         }
 
-        if not args.skip_golden:
-            if args.compare_golden_artifacts:
-                golden_arts = _load_json_artifacts(Path(args.compare_golden_artifacts), "game06-golden-")
-                ref_golden = golden_arts[0]
-                for art in golden_arts[1:]:
-                    if art["corpus_hash"] != ref_golden["corpus_hash"]:
-                        raise RuntimeError(
-                            f"golden corpus_hash diverged between {ref_golden['target']} and {art['target']}"
-                        )
-                compared_targets = [a["target"] for a in golden_arts]
-            else:
-                ref_golden = _run_native_golden(repo_root, golden_dir, env, offline=args.offline)
-                compared_targets = [ref_golden["target"]]
+        if args.compare_golden_artifacts:
+            golden_arts = _load_json_artifacts(Path(args.compare_golden_artifacts), "game06-golden-")
+            ref_golden = golden_arts[0]
+            for art in golden_arts:
+                if art.get("biomes_verified") != len(BIOME_FILES):
+                    raise RuntimeError(
+                        f"golden artifact {art['target']} biomes_verified={art.get('biomes_verified')} != {len(BIOME_FILES)}"
+                    )
+                if art["corpus_hash"] != ref_golden["corpus_hash"]:
+                    raise RuntimeError(
+                        f"golden corpus_hash diverged between {ref_golden['target']} and {art['target']}"
+                    )
+            compared_targets = [a["target"] for a in golden_arts]
+        else:
+            ref_golden = _run_native_golden(repo_root, golden_dir, env, offline=args.offline)
+            compared_targets = [ref_golden["target"]]
 
-            t0 = time.monotonic()
-            rc = _invoke_wasm(
-                runtime,
-                wasm_path,
-                "game06_verify_golden_corpus",
-                _hex32_to_i64_words(ref_golden["corpus_hash"]),
-                repo_root,
-                env,
+        t0 = time.monotonic()
+        rc = _invoke_wasm(
+            runtime,
+            wasm_path,
+            "game06_verify_golden_corpus",
+            _hex32_to_i64_words(ref_golden["corpus_hash"]),
+            repo_root,
+            env,
+        )
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if rc != 0:
+            raise RuntimeError(f"wasm32 4-biome golden corpus parity FAILED (rc={rc})")
+
+        result["golden_corpus"] = {
+            "biomes_verified": ref_golden["biomes_verified"],
+            "corpus_hash": ref_golden["corpus_hash"],
+            "targets_matched": compared_targets + ["wasm32-unknown-unknown"],
+            "wasm_verify_ms": elapsed_ms,
+        }
+
+        if args.compare_soak_artifacts:
+            soak_arts = _load_json_artifacts(Path(args.compare_soak_artifacts), "game06-soak-")
+            ref_soak = soak_arts[0]
+            for art in soak_arts:
+                if art.get("ticks") != args.soak_ticks or art.get("seed") != args.soak_seed:
+                    raise RuntimeError(
+                        f"soak artifact {art['target']} ticks/seed mismatch: "
+                        f"got ({art.get('ticks')}, {art.get('seed')}), expected ({args.soak_ticks}, {args.soak_seed})"
+                    )
+                if art.get("fixed_point_faults") != 0 or art.get("invariant_violations") != 0:
+                    raise RuntimeError(
+                        f"soak artifact {art['target']} reported faults={art.get('fixed_point_faults')} inv={art.get('invariant_violations')}"
+                    )
+                if args.soak_ticks >= 10_000 and art.get("visited_biomes_mask") != 0b1111:
+                    raise RuntimeError(
+                        f"soak artifact {art['target']} did not visit all 4 biomes: mask={art.get('visited_biomes_mask')}"
+                    )
+                if (
+                    art["state_hash"] != ref_soak["state_hash"]
+                    or art["chain_hash"] != ref_soak["chain_hash"]
+                ):
+                    raise RuntimeError(
+                        f"1M-tick soak hash diverged between {ref_soak['target']} and {art['target']}"
+                    )
+            soak_targets = [a["target"] for a in soak_arts]
+        else:
+            ref_soak = _run_native_soak(
+                repo_root, args.soak_ticks, args.soak_seed, env, offline=args.offline
             )
-            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            if rc != 0:
-                raise RuntimeError(f"wasm32 4-biome golden corpus parity FAILED (rc={rc})")
+            soak_targets = [ref_soak["target"]]
 
-            result["golden_corpus"] = {
-                "biomes_verified": ref_golden["biomes_verified"],
-                "corpus_hash": ref_golden["corpus_hash"],
-                "targets_matched": compared_targets + ["wasm32-unknown-unknown"],
-                "wasm_verify_ms": elapsed_ms,
-            }
+        seed_i64 = args.soak_seed
+        if seed_i64 >= (1 << 63):
+            seed_i64 -= 1 << 64
+        soak_args = (
+            [args.soak_ticks, seed_i64]
+            + _hex32_to_i64_words(ref_soak["state_hash"])
+            + _hex32_to_i64_words(ref_soak["chain_hash"])
+        )
+        t0 = time.monotonic()
+        rc = _invoke_wasm(
+            runtime,
+            wasm_path,
+            "game06_verify_soak",
+            soak_args,
+            repo_root,
+            env,
+        )
+        elapsed_s = round(time.monotonic() - t0, 3)
+        if rc != 0:
+            raise RuntimeError(f"wasm32 {args.soak_ticks}-tick autonomous SxS soak parity FAILED (rc={rc})")
 
-        if not args.skip_soak:
-            if args.compare_soak_artifacts:
-                soak_arts = _load_json_artifacts(Path(args.compare_soak_artifacts), "game06-soak-")
-                ref_soak = soak_arts[0]
-                for art in soak_arts[1:]:
-                    if (
-                        art["state_hash"] != ref_soak["state_hash"]
-                        or art["chain_hash"] != ref_soak["chain_hash"]
-                    ):
-                        raise RuntimeError(
-                            f"1M-tick soak hash diverged between {ref_soak['target']} and {art['target']}"
-                        )
-                soak_targets = [a["target"] for a in soak_arts]
-            else:
-                ref_soak = _run_native_soak(
-                    repo_root, args.soak_ticks, args.soak_seed, env, offline=args.offline
-                )
-                soak_targets = [ref_soak["target"]]
-
-            seed_i64 = args.soak_seed
-            if seed_i64 >= (1 << 63):
-                seed_i64 -= 1 << 64
-            soak_args = (
-                [args.soak_ticks, seed_i64]
-                + _hex32_to_i64_words(ref_soak["state_hash"])
-                + _hex32_to_i64_words(ref_soak["chain_hash"])
-            )
-            t0 = time.monotonic()
-            rc = _invoke_wasm(
-                runtime,
-                wasm_path,
-                "game06_verify_soak",
-                soak_args,
-                repo_root,
-                env,
-            )
-            elapsed_s = round(time.monotonic() - t0, 3)
-            if rc != 0:
-                raise RuntimeError(f"wasm32 {args.soak_ticks}-tick autonomous SxS soak parity FAILED (rc={rc})")
-
-            result["autonomous_soak"] = {
-                "ticks": ref_soak["ticks"],
-                "seed": ref_soak["seed"],
-                "visited_biomes_mask": ref_soak["visited_biomes_mask"],
-                "biome_transitions": ref_soak["biome_transitions"],
-                "checkpoints_crossed": ref_soak["checkpoints_crossed"],
-                "laps_completed": ref_soak["laps_completed"],
-                "adversarial_perturbations": ref_soak["adversarial_perturbations"],
-                "fixed_point_faults": ref_soak["fixed_point_faults"],
-                "invariant_violations": ref_soak["invariant_violations"],
-                "state_hash": ref_soak["state_hash"],
-                "chain_hash": ref_soak["chain_hash"],
-                "targets_matched": soak_targets + ["wasm32-unknown-unknown"],
-                "wasm_soak_s": elapsed_s,
-            }
+        result["autonomous_soak"] = {
+            "ticks": ref_soak["ticks"],
+            "seed": ref_soak["seed"],
+            "visited_biomes_mask": ref_soak["visited_biomes_mask"],
+            "biome_transitions": ref_soak["biome_transitions"],
+            "checkpoints_crossed": ref_soak["checkpoints_crossed"],
+            "laps_completed": ref_soak["laps_completed"],
+            "adversarial_perturbations": ref_soak["adversarial_perturbations"],
+            "respawns": ref_soak.get("respawns", 0),
+            "fixed_point_faults": ref_soak["fixed_point_faults"],
+            "invariant_violations": ref_soak["invariant_violations"],
+            "state_hash": ref_soak["state_hash"],
+            "chain_hash": ref_soak["chain_hash"],
+            "targets_matched": soak_targets + ["wasm32-unknown-unknown"],
+            "wasm_soak_s": elapsed_s,
+        }
 
         payload = json.dumps(result, indent=2) + "\n"
         if args.out:

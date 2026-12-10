@@ -136,6 +136,43 @@ fn tier1_golden_tape_verifier_fails_closed_on_invalid_inputs() {
             expected: 60
         })
     ));
+
+    // 6. Wrong input frame width fails closed.
+    let mut wrong_width =
+        TapeBuilder::new(SXS_TAPE_TICK_RATE_HZ, 8, scenario.seed, scenario.map_hash())
+            .expect("builder init");
+    wrong_width.push_frame(&[0u8; 8]).expect("push");
+    let wrong_width_tape = wrong_width.finish([0u8; 32]);
+    assert!(matches!(
+        verify_biome_golden_tape(&wrong_width_tape),
+        Err(GoldenTapeError::InputWidthMismatch {
+            found: 8,
+            expected: 12
+        })
+    ));
+
+    // 7. Wrong seed fails closed.
+    let mut wrong_seed = TapeBuilder::new(
+        SXS_TAPE_TICK_RATE_HZ,
+        u16::try_from(SXS_TAPE_FRAME_BYTES).unwrap_or(12),
+        scenario.seed ^ 1,
+        scenario.map_hash(),
+    )
+    .expect("builder init");
+    wrong_seed
+        .push_frame(&[0u8; SXS_TAPE_FRAME_BYTES])
+        .expect("push");
+    let wrong_seed_tape = wrong_seed.finish([0u8; 32]);
+    assert!(matches!(
+        verify_biome_golden_tape(&wrong_seed_tape),
+        Err(GoldenTapeError::SeedMismatch { .. })
+    ));
+
+    // 8. Zero-tick soak fails closed.
+    assert!(matches!(
+        run_sxs_autonomous_soak(0, SXS_SOAK_SEED),
+        Err(GoldenTapeError::EmptyTape)
+    ));
 }
 
 // ---------------------------------------------------------------------------

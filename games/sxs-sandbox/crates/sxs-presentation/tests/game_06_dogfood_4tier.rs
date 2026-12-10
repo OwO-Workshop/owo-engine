@@ -135,15 +135,10 @@ fn tier2_headless_metal_lavapipe_sxs_suspension_articulation_ssim_suite() {
                 .viewport_capture(&frame)
                 .expect("second headless SxS capture");
 
-            // Confirm rendered frame contains non-background pixels.
-            let non_bg = first
-                .image
-                .as_bytes()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|px| px[0] != 26 || px[1] != 31 || px[2] != 46)
-                .count();
+            // Confirm rendered frame contains visible geometry distinct from the sampled clear corner.
+            let pixels = first.image.as_bytes().as_chunks::<4>().0;
+            let bg = pixels[0];
+            let non_bg = pixels.iter().filter(|px| **px != bg).count();
             assert!(
                 non_bg > 0,
                 "tick {tick}: headless SxS capture must contain visible geometry"
@@ -425,10 +420,7 @@ fn tier2_chunk_fault_streaming_resilience_zero_sim_hash_delta() {
     }
     let state = streamer.biome_render_state(biome_id);
     assert!(
-        matches!(
-            state,
-            ChunkRenderState::Resident(_) | ChunkRenderState::Placeholder
-        ),
-        "unexpected post-recovery chunk state: {state:?}"
+        matches!(state, ChunkRenderState::Resident(_)),
+        "expected active biome {biome_id:?} to recover to Resident after faults cleared, got {state:?}"
     );
 }

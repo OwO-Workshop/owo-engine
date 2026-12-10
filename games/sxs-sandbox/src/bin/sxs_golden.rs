@@ -345,7 +345,7 @@ mod native {
                     return ExitCode::from(1);
                 }
                 let payload = format!(
-                    "{{\n  \"status\": \"ok\",\n  \"target\": \"{}\",\n  \"backend\": \"{}\",\n  \"ticks\": {},\n  \"seed\": {},\n  \"visited_biomes_mask\": {},\n  \"biome_transitions\": {},\n  \"checkpoints_crossed\": {},\n  \"laps_completed\": {},\n  \"adversarial_perturbations\": {},\n  \"fixed_point_faults\": {},\n  \"invariant_violations\": {},\n  \"max_compression_bits\": {},\n  \"state_hash\": \"{}\",\n  \"chain_hash\": \"{}\"\n}}\n",
+                    "{{\n  \"status\": \"ok\",\n  \"target\": \"{}\",\n  \"backend\": \"{}\",\n  \"ticks\": {},\n  \"seed\": {},\n  \"visited_biomes_mask\": {},\n  \"biome_transitions\": {},\n  \"checkpoints_crossed\": {},\n  \"laps_completed\": {},\n  \"adversarial_perturbations\": {},\n  \"respawns\": {},\n  \"fixed_point_faults\": {},\n  \"invariant_violations\": {},\n  \"max_compression_bits\": {},\n  \"state_hash\": \"{}\",\n  \"chain_hash\": \"{}\"\n}}\n",
                     json_escape(&target),
                     json_escape(&backend),
                     report.ticks,
@@ -355,6 +355,7 @@ mod native {
                     report.checkpoints_crossed,
                     report.laps_completed,
                     report.adversarial_perturbations,
+                    report.respawns,
                     report.fixed_point_faults,
                     report.invariant_violations,
                     report.max_compression_bits,

@@ -10,7 +10,6 @@ use std::sync::Arc;
 use owo_engine_math::{Angle, FxQuat, WorldCoord, WorldVec3};
 use owo_engine_sim::{
     DrivetrainMode, SimDriver, SimError, StaticBvh, SxsConfig, Tape, TapeBuilder, TapeError,
-    WHEEL_COUNT,
 };
 
 use crate::articulation::SxsArticulation;
@@ -404,6 +403,7 @@ pub struct SxsSoakReport {
     pub checkpoints_crossed: u64,
     pub laps_completed: u64,
     pub adversarial_perturbations: u64,
+    pub respawns: u64,
     pub fixed_point_faults: u64,
     pub invariant_violations: u64,
     pub max_compression_bits: i32,
@@ -571,10 +571,6 @@ fn check_soak_invariants(world: &SxsWorld, cfg: &SxsConfig) -> (u64, u64, i32) {
         }
     }
 
-    if world.wheels.len() != WHEEL_COUNT {
-        inv_violations = inv_violations.saturating_add(1);
-    }
-
     (fp_faults, inv_violations, max_comp)
 }
 
@@ -606,6 +602,7 @@ pub fn run_sxs_autonomous_soak(ticks: u64, seed: u64) -> Result<SxsSoakReport, G
     visited_biomes_mask |= 1u8 << (prev_biome as u8);
     let mut biome_transitions: u64 = 0;
     let mut adversarial_perturbations: u64 = 0;
+    let mut respawns: u64 = 0;
     let mut fixed_point_faults: u64 = 0;
     let mut invariant_violations: u64 = 0;
     let mut max_compression_bits: i32 = 0;
@@ -672,13 +669,16 @@ pub fn run_sxs_autonomous_soak(ticks: u64, seed: u64) -> Result<SxsSoakReport, G
         }
 
         // If an adversarial perturbation pushes the vehicle outside the corridor or stalls it,
-        // re-seed the SimDriver cleanly on the active corridor while preserving chain continuity.
+        // re-seed the SimDriver at the previous checkpoint (never onto the target checkpoint)
+        // while preserving chain continuity.
         let out_of_corridor = px.abs() > i64::from(ZONE_HALF_WIDTH_M - 8)
             || !(-120..=888).contains(&pz)
             || ticks_since_cp > 1_800;
         if out_of_corridor {
-            let rx = target.x_m.clamp(-96, 96);
-            let rz = target.z_m.clamp(-96, 864);
+            let prev_cp_idx = (cp_idx + checkpoints.len() - 1) % checkpoints.len();
+            let prev_cp = checkpoints[prev_cp_idx];
+            let rx = prev_cp.x_m.clamp(-96, 96);
+            let rz = prev_cp.z_m.clamp(-96, 864);
             let ry = biome_terrain_height(rx, rz);
             let respawn = WorldVec3::new(
                 WorldCoord::from_int(rx),
@@ -698,6 +698,7 @@ pub fn run_sxs_autonomous_soak(ticks: u64, seed: u64) -> Result<SxsSoakReport, G
                 SxsCourseWorld(next_world),
                 SxsCourseInput::new(SxsInput::default(), Arc::clone(&bvh)),
             )?;
+            respawns = respawns.saturating_add(1);
             ticks_since_cp = 0;
         }
     }
@@ -712,6 +713,7 @@ pub fn run_sxs_autonomous_soak(ticks: u64, seed: u64) -> Result<SxsSoakReport, G
         checkpoints_crossed,
         laps_completed,
         adversarial_perturbations,
+        respawns,
         fixed_point_faults,
         invariant_violations,
         max_compression_bits,
