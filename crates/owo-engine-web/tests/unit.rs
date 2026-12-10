@@ -4,12 +4,12 @@
 use owo_engine_asset::ChunkId;
 use owo_engine_sim::{TapeLimits, encode_tape_fragment, record_reference_tape};
 use owo_engine_web::{
-    BOOT_LOADER_JS, ChunkFilenameError, DeepLinkError, DeepLinkOutcome, HUD_FLAG_AUDIO_UNLOCKED,
-    HUD_FLAG_DEEP_LINK_ERROR, HUD_FLAG_PAUSED, HUD_FLAG_STREAMER_BUSY, HUD_FLAG_WEBGPU_ACTIVE,
-    HUD_SCHEMA_VERSION, HUD_SLOT_COUNT, HUD_USER_SLOT_COUNT, HudBridge, HudError, HudSlot,
-    INDEX_HTML, MAX_WEBGPU_BROTLI_BYTES, WEBGL_WASM_FILENAME, WEBGPU_WASM_FILENAME,
-    WasmBackendKind, parse_tape_deep_link, parse_tape_deep_link_with_limits, select_backend,
-    validate_chunk_filename,
+    BOOT_JS, BOOT_LOADER_JS, ChunkFilenameError, DeepLinkError, DeepLinkOutcome,
+    HUD_FLAG_AUDIO_UNLOCKED, HUD_FLAG_DEEP_LINK_ERROR, HUD_FLAG_PAUSED, HUD_FLAG_STREAMER_BUSY,
+    HUD_FLAG_WEBGPU_ACTIVE, HUD_SCHEMA_VERSION, HUD_SLOT_COUNT, HUD_USER_SLOT_COUNT, HudBridge,
+    HudError, HudSlot, INDEX_HTML, MAX_WEBGPU_BROTLI_BYTES, SHELL_CSS, WEBGL_WASM_FILENAME,
+    WEBGPU_WASM_FILENAME, WasmBackendKind, parse_tape_deep_link, parse_tape_deep_link_with_limits,
+    select_backend, validate_chunk_filename,
 };
 
 #[test]
@@ -243,9 +243,15 @@ fn dual_wasm_loader_constants_and_hard_web_ship_constraints() {
             "loader.js must not contain {forbidden}"
         );
     }
-    assert!(INDEX_HTML.contains("./loader.js"));
+    assert!(INDEX_HTML.contains("./shell.css"));
+    assert!(INDEX_HTML.contains("./boot.js"));
+    assert!(INDEX_HTML.contains("color-scheme"));
     assert!(INDEX_HTML.contains("owo-canvas"));
     assert!(INDEX_HTML.contains("owo-rhai-src"));
+    assert!(!INDEX_HTML.contains("<script type=\"module\">"));
+    assert!(!INDEX_HTML.contains("<style"));
+    assert!(BOOT_JS.contains("./loader.js"));
+    assert!(SHELL_CSS.contains("#101113"));
     for forbidden in ["http://", "https://", "eval(", "innerHTML"] {
         assert!(
             !INDEX_HTML.contains(forbidden),

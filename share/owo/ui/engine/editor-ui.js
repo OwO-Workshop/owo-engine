@@ -4,6 +4,57 @@
 (function initOwOEngineEditorUI(root) {
   'use strict';
 
+  const LIGHT_THEMES = new Set(['slate_light', 'monochrome_light']);
+
+  function buildInspectorFieldId(entityId, fieldPath) {
+    const cleanEntity = String(entityId || 'entity').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const cleanPath = String(fieldPath || 'field').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    return `inspector-${cleanEntity}-${cleanPath}`;
+  }
+
+  function stepPaletteIndex(currentIndex, key) {
+    const base = Number.isFinite(currentIndex) ? Math.trunc(currentIndex) : 0;
+    let delta = null;
+    if (key === 'ArrowLeft') delta = -1;
+    else if (key === 'ArrowRight') delta = 1;
+    else if (key === 'ArrowUp') delta = -16;
+    else if (key === 'ArrowDown') delta = 16;
+    if (delta === null) return null;
+    return Math.min(255, Math.max(0, base + delta));
+  }
+
+  function computeControlDisabledStates(sessionState, pieState) {
+    const undoLen = Array.isArray(sessionState?.undoStack) ? sessionState.undoStack.length : 0;
+    const redoLen = Array.isArray(sessionState?.redoStack) ? sessionState.redoStack.length : 0;
+    const mode = pieState && typeof pieState.mode === 'string' ? pieState.mode : 'stopped';
+    const tick = pieState && typeof pieState.tick === 'number' ? pieState.tick : 0;
+    return {
+      undo: undoLen === 0,
+      redo: redoLen === 0,
+      piePause: mode !== 'playing',
+      pieStop: mode === 'stopped',
+      pieStepBack: mode === 'stopped' || tick <= 0,
+    };
+  }
+
+  function resolveColorScheme(themeId) {
+    return LIGHT_THEMES.has(String(themeId || '')) ? 'light' : 'dark';
+  }
+
+  const helpers = Object.freeze({
+    buildInspectorFieldId,
+    stepPaletteIndex,
+    computeControlDisabledStates,
+    resolveColorScheme,
+  });
+
+  if (root && typeof root === 'object') {
+    root.OwOEngineEditorUIHelpers = helpers;
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = helpers;
+  }
+
   function bootEditorUI() {
     const core = root.OwOEngineEditorCore;
     const owoUI = root.OwOUI;
@@ -51,6 +102,11 @@
       mirrorOwnerBadge: document.getElementById('mirror-owner-badge'),
       mirrorCameraChip: document.getElementById('mirror-camera-chip'),
       mirrorActivityFeed: document.getElementById('mirror-activity-feed'),
+      btnUndo: document.getElementById('btn-undo'),
+      btnRedo: document.getElementById('btn-redo'),
+      btnPiePause: document.getElementById('btn-pie-pause'),
+      btnPieStop: document.getElementById('btn-pie-stop'),
+      btnPieStepBack: document.getElementById('btn-pie-step-back'),
     };
 
     const defaultTimeline = [];
@@ -82,9 +138,36 @@
     function setGizmoMode(mode) {
       session.state.gizmoMode = mode;
       for (const btn of document.querySelectorAll('[data-gizmo-mode]')) {
-        btn.classList.toggle('is-active', btn.getAttribute('data-gizmo-mode') === mode);
+        const active = btn.getAttribute('data-gizmo-mode') === mode;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', String(active));
       }
       renderHudAndStage();
+    }
+
+    function applyEditorTheme(themeId) {
+      const requested = themeId || 'owo_brass';
+      let applied = requested;
+      if (owoUI && typeof owoUI.applyTheme === 'function') {
+        applied = owoUI.applyTheme(requested);
+      } else {
+        document.documentElement.dataset.owoTheme = applied;
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) {
+          meta.setAttribute('content', resolveColorScheme(applied));
+        }
+      }
+      session.state.theme = applied;
+      return applied;
+    }
+
+    function syncControlDisabledStates() {
+      const states = computeControlDisabledStates(session.state, session.pie.state);
+      if (el.btnUndo) el.btnUndo.disabled = states.undo;
+      if (el.btnRedo) el.btnRedo.disabled = states.redo;
+      if (el.btnPiePause) el.btnPiePause.disabled = states.piePause;
+      if (el.btnPieStop) el.btnPieStop.disabled = states.pieStop;
+      if (el.btnPieStepBack) el.btnPieStepBack.disabled = states.pieStepBack;
     }
 
     function renderHierarchy() {
@@ -99,7 +182,7 @@
         el.parityBadge.textContent = `Rev ${session.state.revision} · Parity Synced`;
       }
       clearNode(el.hierarchyList);
-      for (const entity of entities) {
+      entities.forEach((entity, idx) => {
         const li = document.createElement('li');
         li.className = 'owo-hierarchy-item';
         if (entity.id === session.state.selectedEntityId) {
@@ -109,6 +192,8 @@
           li.classList.add('is-agent-selected');
         }
         li.setAttribute('role', 'option');
+        li.setAttribute('tabindex', '0');
+        li.setAttribute('data-entity-id', entity.id);
         li.setAttribute('aria-selected', String(entity.id === session.state.selectedEntityId));
 
         const nameSpan = document.createElement('span');
@@ -124,8 +209,32 @@
           session.state.selectedEntityId = entity.id;
           renderAll();
         });
+        li.addEventListener('keydown', (evt) => {
+          let nextIdx = null;
+          if (evt.key === 'Enter' || evt.key === ' ') {
+            nextIdx = idx;
+          } else if (evt.key === 'ArrowDown') {
+            nextIdx = Math.min(entities.length - 1, idx + 1);
+          } else if (evt.key === 'ArrowUp') {
+            nextIdx = Math.max(0, idx - 1);
+          } else if (evt.key === 'Home') {
+            nextIdx = 0;
+          } else if (evt.key === 'End') {
+            nextIdx = entities.length - 1;
+          }
+          if (nextIdx === null) return;
+          evt.preventDefault();
+          const targetEntity = entities[nextIdx];
+          if (!targetEntity) return;
+          session.state.selectedEntityId = targetEntity.id;
+          renderAll();
+          const items = el.hierarchyList ? el.hierarchyList.querySelectorAll('[role="option"]') : [];
+          if (items[nextIdx] && typeof items[nextIdx].focus === 'function') {
+            items[nextIdx].focus();
+          }
+        });
         el.hierarchyList.appendChild(li);
-      }
+      });
     }
 
     function renderInspector() {
@@ -143,16 +252,19 @@
         el.inspectorSchemaRef.textContent = view.schema_ref;
       }
       for (const field of view.fields) {
+        const inputId = buildInspectorFieldId(entity.id, field.path);
         const row = document.createElement('div');
-        row.className = 'owo-field-row';
+        row.className = field.kind === 'bool' ? 'owo-field-row owo-field-row--bool' : 'owo-field-row';
 
         const label = document.createElement('label');
         label.className = 'owo-field-label';
+        label.htmlFor = inputId;
         label.textContent = `${field.label} [${field.schemaType}]`;
         row.appendChild(label);
 
         if (field.kind === 'bool') {
           const input = document.createElement('input');
+          input.id = inputId;
           input.type = 'checkbox';
           input.checked = Boolean(field.value);
           input.disabled = field.readOnly;
@@ -169,6 +281,7 @@
           row.appendChild(input);
         } else {
           const input = document.createElement('input');
+          input.id = inputId;
           input.className = 'owo-input';
           input.type = field.kind === 'int' || field.kind === 'uint32' ? 'number' : 'text';
           input.value = String(field.value);
@@ -267,9 +380,12 @@
 
       const selCol = session.state.selectedPaletteIndex % 16;
       const selRow = Math.trunc(session.state.selectedPaletteIndex / 16);
-      ctx.strokeStyle = '#ffffff';
+      ctx.strokeStyle = '#000000';
       ctx.lineWidth = 2;
       ctx.strokeRect(selCol * 16 + 1, selRow * 16 + 1, 14, 14);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(selCol * 16 + 2.5, selRow * 16 + 2.5, 11, 11);
     }
 
     function renderHudAndStage() {
@@ -403,7 +519,7 @@
             actions.className = 'owo-approval-card-actions';
             const approveBtn = document.createElement('button');
             approveBtn.type = 'button';
-            approveBtn.className = 'owo-btn';
+            approveBtn.className = 'owo-btn owo-btn-sm';
             approveBtn.textContent = 'Approve';
             approveBtn.addEventListener('click', async () => {
               try {
@@ -423,7 +539,7 @@
             });
             const denyBtn = document.createElement('button');
             denyBtn.type = 'button';
-            denyBtn.className = 'owo-btn';
+            denyBtn.className = 'owo-btn owo-btn-sm';
             denyBtn.textContent = 'Deny';
             denyBtn.addEventListener('click', () => {
               try {
@@ -449,6 +565,7 @@
       renderHudAndStage();
       renderPieAndScrubber();
       renderMirrorAndApprovals();
+      syncControlDisabledStates();
     }
 
     async function applyNudge(sign) {
@@ -506,11 +623,7 @@
 
     if (el.themeSelect) {
       el.themeSelect.addEventListener('change', () => {
-        const applied = owoUI && typeof owoUI.applyTheme === 'function'
-          ? owoUI.applyTheme(el.themeSelect.value)
-          : el.themeSelect.value;
-        session.state.theme = applied;
-        document.documentElement.dataset.owoTheme = applied;
+        applyEditorTheme(el.themeSelect.value);
       });
     }
 
@@ -532,25 +645,34 @@
       });
     }
 
+    async function selectPaletteIndex(idx) {
+      session.state.selectedPaletteIndex = idx;
+      renderPaletteCanvas();
+      const entity = session.selectedEntity();
+      if (entity && entity.components && entity.components.mesh) {
+        try {
+          const cmd = core.buildInspectorCommand(entity, 'components.mesh.palette_index', idx);
+          await session.dispatchCommand(cmd);
+          renderAll();
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      }
+    }
+
     if (el.paletteCanvas) {
       el.paletteCanvas.addEventListener('click', async (evt) => {
         const rect = el.paletteCanvas.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
         const col = Math.min(15, Math.max(0, Math.trunc(((evt.clientX - rect.left) / rect.width) * 16)));
         const row = Math.min(15, Math.max(0, Math.trunc(((evt.clientY - rect.top) / rect.height) * 16)));
-        const idx = row * 16 + col;
-        session.state.selectedPaletteIndex = idx;
-        renderPaletteCanvas();
-        const entity = session.selectedEntity();
-        if (entity && entity.components && entity.components.mesh) {
-          try {
-            const cmd = core.buildInspectorCommand(entity, 'components.mesh.palette_index', idx);
-            await session.dispatchCommand(cmd);
-            renderAll();
-          } catch (err) {
-            notify(err.message, 'error');
-          }
-        }
+        await selectPaletteIndex(row * 16 + col);
+      });
+      el.paletteCanvas.addEventListener('keydown', (evt) => {
+        const nextIdx = stepPaletteIndex(session.state.selectedPaletteIndex, evt.key);
+        if (nextIdx === null) return;
+        evt.preventDefault();
+        void selectPaletteIndex(nextIdx);
       });
     }
 
@@ -825,6 +947,7 @@
       }
     });
 
+    applyEditorTheme(el.themeSelect ? el.themeSelect.value : 'owo_brass');
     renderKitBrowser();
     renderPaletteCanvas();
     renderAll();

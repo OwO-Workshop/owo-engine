@@ -10,6 +10,7 @@ const UI_DIR = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(UI_DIR, '..', '..', '..', '..');
 const require = createRequire(import.meta.url);
 const core = require(path.join(UI_DIR, 'editor-core.js'));
+const uiHelpers = require(path.join(UI_DIR, 'editor-ui.js'));
 
 function hexToRgb(hex) {
   const clean = hex.replace('#', '');
@@ -593,5 +594,108 @@ test('tier4 (EDIT-03): fuzz concurrent takeover, Cmd+Z undo, scrubber scrubbing,
         session.state.scene.entities.some((e) => e.id === session.state.mirror.agentSelectedEntityId)
       );
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// UI-STD (#95): Unit & Static Contract Checks
+// ---------------------------------------------------------------------------
+
+test('tier1: editor-ui helpers deterministic inspector ids, LUT clamping, disabled states, color-scheme', () => {
+  const idA = uiHelpers.buildInspectorFieldId('hero_sxs', 'components.mesh.palette_index');
+  const idB = uiHelpers.buildInspectorFieldId('hero_sxs', 'components.mesh.palette_index');
+  assert.equal(idA, idB);
+  assert.match(idA, /^inspector-[a-zA-Z0-9_-]+$/);
+  assert.notEqual(
+    uiHelpers.buildInspectorFieldId('hero_sxs', 'transform.position.x_bits'),
+    uiHelpers.buildInspectorFieldId('hero_sxs', 'transform.position.z_bits')
+  );
+
+  // LUT keyboard clamping 0..255 on +/-1 and +/-16
+  assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowLeft'), 0);
+  assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowUp'), 0);
+  assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowRight'), 1);
+  assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowDown'), 16);
+  assert.equal(uiHelpers.stepPaletteIndex(255, 'ArrowRight'), 255);
+  assert.equal(uiHelpers.stepPaletteIndex(255, 'ArrowDown'), 255);
+  assert.equal(uiHelpers.stepPaletteIndex(255, 'ArrowLeft'), 254);
+  assert.equal(uiHelpers.stepPaletteIndex(255, 'ArrowUp'), 239);
+  assert.equal(uiHelpers.stepPaletteIndex(24, 'Enter'), null);
+
+  // Disabled-state syncing for undo/redo and PIE controls
+  assert.deepEqual(
+    uiHelpers.computeControlDisabledStates({ undoStack: [], redoStack: [] }, { mode: 'stopped', tick: 0 }),
+    { undo: true, redo: true, piePause: true, pieStop: true, pieStepBack: true }
+  );
+  assert.deepEqual(
+    uiHelpers.computeControlDisabledStates({ undoStack: ['a'], redoStack: ['b'] }, { mode: 'playing', tick: 5 }),
+    { undo: false, redo: false, piePause: false, pieStop: false, pieStepBack: false }
+  );
+  assert.deepEqual(
+    uiHelpers.computeControlDisabledStates({ undoStack: [], redoStack: [] }, { mode: 'paused', tick: 0 }),
+    { undo: true, redo: true, piePause: true, pieStop: false, pieStepBack: true }
+  );
+
+  // Color-scheme mapping across light/dark presets
+  assert.equal(uiHelpers.resolveColorScheme('owo_brass'), 'dark');
+  assert.equal(uiHelpers.resolveColorScheme('monochrome_dark'), 'dark');
+  assert.equal(uiHelpers.resolveColorScheme('slate_light'), 'light');
+  assert.equal(uiHelpers.resolveColorScheme('monochrome_light'), 'light');
+});
+
+test('tier1: UI-STD static hygiene for editor UI and WASM boot shell', () => {
+  const editorHtml = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+  const editorCss = fs.readFileSync(path.join(UI_DIR, 'editor.css'), 'utf8');
+  const webDir = path.join(REPO_ROOT, 'crates/owo-engine-web/web');
+  const webHtml = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+  const webCss = fs.readFileSync(path.join(webDir, 'shell.css'), 'utf8');
+  const webBoot = fs.readFileSync(path.join(webDir, 'boot.js'), 'utf8');
+
+  // Zero inline <script> or inline style= in editor or WASM shell
+  assert.doesNotMatch(editorHtml, /\sstyle\s*=/i, 'editor index.html must have zero inline style=');
+  assert.doesNotMatch(webHtml, /<script(?![^>]*\bsrc=)[^>]*>/i, 'WASM index.html must have zero inline <script>');
+  assert.doesNotMatch(webHtml, /\sstyle\s*=/i, 'WASM index.html must have zero inline style=');
+  assert.doesNotMatch(webHtml, /<style\b/i, 'WASM index.html must have zero inline <style>');
+  assert.match(webHtml, /<meta\s+name="color-scheme"\s+content="dark"/i);
+  assert.match(webHtml, /id="owo-canvas"[^>]*aria-label="OwO Engine Viewport"/);
+  assert.match(webCss, /background:\s*#101113/i);
+  assert.match(webBoot, /import\s*\{\s*bootOwoEngine\s*\}\s*from\s*["']\.\/loader\.js["']/);
+
+  // Canonical top-right product badge & zero UI-kit collisions
+  assert.doesNotMatch(editorHtml, /owo-brand-mark/, 'legacy .owo-brand-mark must be removed');
+  assert.doesNotMatch(editorCss, /\.owo-brand-mark\b/, 'legacy .owo-brand-mark CSS must be removed');
+  assert.doesNotMatch(editorCss, /\.owo-approval-actions\b/, '.owo-approval-actions must not collide with owo-ui.css');
+  assert.doesNotMatch(editorCss, /\.owo-pill-ok\b/, 'legacy .owo-pill-ok must be removed');
+  assert.match(editorHtml, /class="owo-product-badge"/);
+  assert.match(editorHtml, /src="\.\/assets\/product-icons\/svg\/owo-engine\.svg"/);
+  assert.match(editorHtml, /class="owo-gate-triggers"/);
+  assert.match(editorHtml, /class="owo-segmented"/);
+  assert.match(editorHtml, /class="owo-stage-overlay-bottom"/);
+
+  // Active button hover contrast >= 4.5:1 across all 9 themes in themes.css
+  const themesCss = fs.readFileSync(path.join(REPO_ROOT, '.owo-spec/themes/themes.css'), 'utf8');
+  const themesJson = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, '.owo-spec/themes/themes.json'), 'utf8')
+  );
+  for (const preset of themesJson.presets) {
+    const blockMatch = themesCss.match(
+      new RegExp(`\\[data-owo-theme="${preset.id}"\\][^{]*\\{([^}]+)\\}`)
+    );
+    assert.ok(blockMatch, `missing CSS block for theme ${preset.id}`);
+    const block = blockMatch[1];
+    const inkMatch = block.match(/--owo-accent-ink:\s*(#[0-9a-fA-F]{6})/);
+    const primaryMatch = block.match(/--owo-accent-primary:\s*(#[0-9a-fA-F]{6})/);
+    const hoverMatch = block.match(/--owo-accent-primary-hover:\s*(#[0-9a-fA-F]{6})/);
+    assert.ok(inkMatch && primaryMatch && hoverMatch, `missing accent tokens in theme ${preset.id}`);
+    const activeRatio = contrastRatio(inkMatch[1], primaryMatch[1]);
+    const hoverRatio = contrastRatio(inkMatch[1], hoverMatch[1]);
+    assert.ok(
+      activeRatio >= 4.5,
+      `theme ${preset.id} active button contrast ${activeRatio.toFixed(2)} < 4.5`
+    );
+    assert.ok(
+      hoverRatio >= 4.5,
+      `theme ${preset.id} active:hover button contrast ${hoverRatio.toFixed(2)} < 4.5`
+    );
   }
 });

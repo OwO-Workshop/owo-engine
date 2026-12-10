@@ -1,0 +1,147 @@
+:root {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  min-height: 100%;
+  background: #101113;
+  color: #eceae4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 100vh;
+  padding: 12px;
+  gap: 10px;
+}
+
+.stage-wrap {
+  width: min(960px, 100%);
+  position: relative;
+  border: 2px solid #262930;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #101113;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+#owo-canvas {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.owo-boot-status {
+  width: min(960px, 100%);
+  padding: 10px 14px;
+  border: 1px solid #262930;
+  border-left: 3px solid #c8a86b;
+  border-radius: 6px;
+  background: #17191d;
+  color: #eceae4;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.owo-boot-status[hidden] {
+  display: none;
+}
+
+.hud-bar {
+  width: min(960px, 100%);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  background: #17191d;
+  border: 1px solid #262930;
+  border-radius: 6px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-item strong {
+  color: #c8a86b;
+}
+
+.controls-bar {
+  width: min(960px, 100%);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+}
+
+button {
+  background: #1f2228;
+  color: #eceae4;
+  border: 1px solid #262930;
+  border-radius: 4px;
+  padding: 5px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #262a32;
+  border-color: #c8a86b;
+}
+
+details.rhai-panel {
+  width: min(960px, 100%);
+  background: #17191d;
+  border: 1px solid #262930;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+details.rhai-panel summary {
+  cursor: pointer;
+  font-weight: bold;
+  color: #8db4ff;
+}
+
+#owo-rhai-src {
+  width: 100%;
+  min-height: 150px;
+  margin-top: 8px;
+  background: #121417;
+  color: #eceae4;
+  border: 1px solid #262930;
+  border-radius: 4px;
+  padding: 8px;
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  resize: vertical;
+}
+
+.rhai-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+#owo-status {
+  color: #8db4ff;
+  font-size: 12px;
+}
+
+.hint {
+  color: #8c8f96;
+  font-size: 11px;
+  margin-left: auto;
+}
