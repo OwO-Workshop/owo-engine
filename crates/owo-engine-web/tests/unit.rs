@@ -248,10 +248,20 @@ fn dual_wasm_loader_constants_and_hard_web_ship_constraints() {
     assert!(INDEX_HTML.contains("color-scheme"));
     assert!(INDEX_HTML.contains("owo-canvas"));
     assert!(INDEX_HTML.contains("owo-rhai-src"));
+    assert!(INDEX_HTML.contains("class=\"owo-topbar\""));
+    assert!(INDEX_HTML.contains("class=\"owo-subnav\""));
+    for tab in ["3D Viewport", "Scripts", "Shaders", "WASM"] {
+        assert!(
+            INDEX_HTML.contains(tab),
+            "index.html must contain 4-tab bar entry {tab}"
+        );
+    }
     assert!(!INDEX_HTML.contains("<script type=\"module\">"));
     assert!(!INDEX_HTML.contains("<style"));
     assert!(BOOT_JS.contains("./loader.js"));
     assert!(SHELL_CSS.contains("#101113"));
+    assert!(SHELL_CSS.contains("html[data-owo-embedded=\"true\"] .owo-topbar"));
+    assert!(SHELL_CSS.contains("height: 32px"));
     for forbidden in ["http://", "https://", "eval(", "innerHTML"] {
         assert!(
             !INDEX_HTML.contains(forbidden),

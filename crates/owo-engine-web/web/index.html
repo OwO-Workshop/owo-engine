@@ -9,40 +9,90 @@
   <script type="module" src="./boot.js"></script>
 </head>
 <body>
-  <div class="stage-wrap">
-    <canvas id="owo-canvas" width="320" height="180" aria-label="OwO Engine Viewport"></canvas>
-  </div>
-  <div id="owo-boot-status" class="owo-boot-status" role="status" aria-live="polite" hidden></div>
-  <div class="hud-bar" id="owo-hud">
-    <span class="hud-item">SPD <strong id="hud-speed">0.0</strong> km/h</span>
-    <span class="hud-item">BIOME <strong id="hud-biome">Red-Rock</strong></span>
-    <span class="hud-item">MODE <strong id="hud-mode">Checkpoint</strong></span>
-    <span class="hud-item">PRESET <strong id="hud-preset">Default</strong></span>
-    <span class="hud-item">CP <strong id="hud-cp">0</strong></span>
-    <span class="hud-item">LAP <strong id="hud-lap">0</strong></span>
-    <span class="hud-item">SCORE <strong id="hud-score">0</strong></span>
-    <span class="hud-item">BOT <strong id="hud-bot">OFF</strong></span>
-    <span class="hud-item">GHOST <strong id="hud-ghost">OFF</strong></span>
-    <span class="hud-item">TICK <strong id="hud-tick">0</strong></span>
-  </div>
-  <div class="controls-bar">
-    <button type="button" id="btn-preset-1">1: Rock Crawler</button>
-    <button type="button" id="btn-preset-2">2: Dune Runner</button>
-    <button type="button" id="btn-bot">B: Bot</button>
-    <button type="button" id="btn-mode">M: Mode</button>
-    <button type="button" id="btn-reset">R: Reset</button>
-    <button type="button" id="btn-tape">T: Copy #tape=</button>
-    <button type="button" id="btn-audio">Audio: OFF</button>
-    <span class="hint">WASD/Arrows drive · Space handbrake · 1/2 presets · B bot · M mode · R reset · T #tape=</span>
-  </div>
-  <details class="rhai-panel" id="owo-rhai-panel">
-    <summary>Live Rhai (no_float) Script Editor</summary>
-    <textarea id="owo-rhai-src" spellcheck="false"></textarea>
-    <div class="rhai-actions">
-      <button type="button" id="btn-rhai-apply">Apply Rhai Script</button>
-      <button type="button" id="btn-rhai-sync">Sync Active Script</button>
-      <span id="owo-status">Ready</span>
+  <header class="owo-topbar" role="banner">
+    <span class="owo-topbar-title">OwO Engine — SxS 4-Biome Sandbox</span>
+    <span class="owo-topbar-meta">Dual-WASM · WebGPU / WebGL2</span>
+  </header>
+
+  <nav class="owo-subnav" aria-label="OwO Engine Views">
+    <div class="owo-subnav-tabs" role="tablist" aria-label="Engine Workspace Tabs">
+      <button type="button" id="tab-viewport" class="owo-subnav-tab is-active" role="tab" aria-selected="true" aria-controls="panel-viewport" data-web-tab="viewport">3D Viewport</button>
+      <button type="button" id="tab-scripts" class="owo-subnav-tab" role="tab" aria-selected="false" aria-controls="panel-scripts" data-web-tab="scripts">Scripts</button>
+      <button type="button" id="tab-shaders" class="owo-subnav-tab" role="tab" aria-selected="false" aria-controls="panel-shaders" data-web-tab="shaders">Shaders</button>
+      <button type="button" id="tab-wasm" class="owo-subnav-tab" role="tab" aria-selected="false" aria-controls="panel-wasm" data-web-tab="wasm">WASM</button>
     </div>
-  </details>
+    <span id="owo-tab-pill" class="owo-subnav-pill">60.0 FPS · PS1/N64</span>
+  </nav>
+
+  <main class="owo-web-main" role="main">
+    <div id="owo-boot-status" class="owo-boot-status" role="status" aria-live="polite" hidden></div>
+    <section id="panel-viewport" class="owo-web-panel" role="tabpanel" aria-labelledby="tab-viewport" data-web-panel="viewport">
+      <div class="stage-wrap">
+        <canvas id="owo-canvas" width="320" height="180" aria-label="OwO Engine Viewport"></canvas>
+      </div>
+      <div class="hud-bar" id="owo-hud">
+        <span class="hud-item">SPD <strong id="hud-speed">0.0</strong> km/h</span>
+        <span class="hud-item">BIOME <strong id="hud-biome">Red-Rock</strong></span>
+        <span class="hud-item">MODE <strong id="hud-mode">Checkpoint</strong></span>
+        <span class="hud-item">PRESET <strong id="hud-preset">Default</strong></span>
+        <span class="hud-item">CP <strong id="hud-cp">0</strong></span>
+        <span class="hud-item">LAP <strong id="hud-lap">0</strong></span>
+        <span class="hud-item">SCORE <strong id="hud-score">0</strong></span>
+        <span class="hud-item">BOT <strong id="hud-bot">OFF</strong></span>
+        <span class="hud-item">GHOST <strong id="hud-ghost">OFF</strong></span>
+        <span class="hud-item">TICK <strong id="hud-tick">0</strong></span>
+      </div>
+      <div class="controls-bar">
+        <button type="button" id="btn-preset-1">1: Rock Crawler</button>
+        <button type="button" id="btn-preset-2">2: Dune Runner</button>
+        <button type="button" id="btn-bot">B: Bot</button>
+        <button type="button" id="btn-mode">M: Mode</button>
+        <button type="button" id="btn-reset">R: Reset</button>
+        <button type="button" id="btn-tape">T: Copy #tape=</button>
+        <button type="button" id="btn-audio">Audio: OFF</button>
+        <span class="hint">WASD/Arrows · Space · 1/2 · B · M · R · T #tape=</span>
+      </div>
+    </section>
+
+    <section id="panel-scripts" class="owo-web-panel" role="tabpanel" aria-labelledby="tab-scripts" data-web-panel="scripts" hidden>
+      <div class="owo-web-card">
+        <div class="owo-web-card-head">
+          <span class="owo-web-kicker">LIVE RHAI (no_float) SCRIPT EDITOR</span>
+          <span id="owo-status">Ready</span>
+        </div>
+        <textarea id="owo-rhai-src" spellcheck="false" aria-label="Rhai script source"></textarea>
+        <div class="rhai-actions">
+          <button type="button" id="btn-rhai-apply">Apply Rhai Script</button>
+          <button type="button" id="btn-rhai-sync">Sync Active Script</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-shaders" class="owo-web-panel" role="tabpanel" aria-labelledby="tab-shaders" data-web-panel="shaders" hidden>
+      <div class="owo-web-card">
+        <div class="owo-web-card-head">
+          <span class="owo-web-kicker">PS1 / N64 RETRO SHADER PIPELINE</span>
+          <span class="owo-web-badge">WGSL</span>
+        </div>
+        <div class="owo-spec-row"><span>Vertex Snapping</span><strong>160×120 integer grid</strong></div>
+        <div class="owo-spec-row"><span>Color Quantization</span><strong>15-bit + Bayer 4×4 dither</strong></div>
+        <div class="owo-spec-row"><span>Texture Mapping</span><strong>Affine UV (PS1 warp)</strong></div>
+        <div class="owo-spec-row"><span>Framebuffer</span><strong>320×180 crisp-edges</strong></div>
+      </div>
+    </section>
+
+    <section id="panel-wasm" class="owo-web-panel" role="tabpanel" aria-labelledby="tab-wasm" data-web-panel="wasm" hidden>
+      <div class="owo-web-card">
+        <div class="owo-web-card-head">
+          <span class="owo-web-kicker">WASM TARGET BUNDLE</span>
+          <span class="owo-web-badge">wasm32-unknown-unknown</span>
+        </div>
+        <div class="owo-spec-row"><span>Active Backend</span><strong id="wasm-backend">detecting…</strong></div>
+        <div class="owo-spec-row"><span>Loaded Module</span><strong id="wasm-url">./game_webgpu.wasm</strong></div>
+        <div class="owo-spec-row"><span>State Hash</span><strong id="wasm-state-hash">—</strong></div>
+        <div class="owo-spec-row"><span>Chain Hash</span><strong id="wasm-chain-hash">—</strong></div>
+      </div>
+    </section>
+  </main>
 </body>
 </html>

@@ -108,21 +108,15 @@ test('tier2: all 9 OwO themes pass layout token and WCAG AA contrast checks', ()
   const themesJson = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, '.owo-spec/themes/themes.json'), 'utf8')
   );
-  const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(UI_DIR, 'editor.css'), 'utf8');
 
   assert.equal(themesJson.presets.length, 9);
   assert.equal(core.OWO_THEMES.length, 9);
 
-  // Every theme in themes.json is selectable in index.html and passes AA contrast (>= 4.5:1)
+  // Every theme in themes.json is registered in core.OWO_THEMES and passes AA contrast (>= 4.5:1)
   // for primary text on window, panel, and surface backgrounds.
   for (const preset of themesJson.presets) {
     assert.ok(core.OWO_THEMES.includes(preset.id), `missing preset ${preset.id} in OWO_THEMES`);
-    assert.match(
-      html,
-      new RegExp(`value="${preset.id}"`),
-      `theme selector missing option for ${preset.id}`
-    );
 
     const c = preset.colors;
     for (const bgKey of ['bg_window', 'bg_panel', 'bg_surface']) {
@@ -638,16 +632,7 @@ test('tier4 (EDIT-03): fuzz concurrent takeover, Cmd+Z undo, scrubber scrubbing,
 // UI-STD (#95): Unit & Static Contract Checks
 // ---------------------------------------------------------------------------
 
-test('tier1: editor-ui helpers deterministic inspector ids, LUT clamping, disabled states, color-scheme', () => {
-  const idA = uiHelpers.buildInspectorFieldId('hero_sxs', 'components.mesh.palette_index');
-  const idB = uiHelpers.buildInspectorFieldId('hero_sxs', 'components.mesh.palette_index');
-  assert.equal(idA, idB);
-  assert.match(idA, /^inspector-[a-zA-Z0-9_-]+$/);
-  assert.notEqual(
-    uiHelpers.buildInspectorFieldId('hero_sxs', 'transform.position.x_bits'),
-    uiHelpers.buildInspectorFieldId('hero_sxs', 'transform.position.z_bits')
-  );
-
+test('tier1: editor-ui helpers LUT clamping, PIE disabled states, tab resolution, color-scheme', () => {
   // LUT keyboard clamping 0..255 on +/-1 and +/-16
   assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowLeft'), 0);
   assert.equal(uiHelpers.stepPaletteIndex(0, 'ArrowUp'), 0);
@@ -659,19 +644,25 @@ test('tier1: editor-ui helpers deterministic inspector ids, LUT clamping, disabl
   assert.equal(uiHelpers.stepPaletteIndex(255, 'ArrowUp'), 239);
   assert.equal(uiHelpers.stepPaletteIndex(24, 'Enter'), null);
 
-  // Disabled-state syncing for undo/redo and PIE controls
+  // Disabled-state syncing for PIE controls
   assert.deepEqual(
-    uiHelpers.computeControlDisabledStates({ undoStack: [], redoStack: [] }, { mode: 'stopped', tick: 0 }),
-    { undo: true, redo: true, piePause: true, pieStop: true, pieStepBack: true }
+    uiHelpers.computeControlDisabledStates({ mode: 'stopped', tick: 0 }),
+    { piePause: true, pieStop: true, pieStepBack: true }
   );
   assert.deepEqual(
-    uiHelpers.computeControlDisabledStates({ undoStack: ['a'], redoStack: ['b'] }, { mode: 'playing', tick: 5 }),
-    { undo: false, redo: false, piePause: false, pieStop: false, pieStepBack: false }
+    uiHelpers.computeControlDisabledStates({ mode: 'playing', tick: 5 }),
+    { piePause: false, pieStop: false, pieStepBack: false }
   );
   assert.deepEqual(
-    uiHelpers.computeControlDisabledStates({ undoStack: [], redoStack: [] }, { mode: 'paused', tick: 0 }),
-    { undo: true, redo: true, piePause: true, pieStop: false, pieStepBack: true }
+    uiHelpers.computeControlDisabledStates({ mode: 'paused', tick: 0 }),
+    { piePause: true, pieStop: false, pieStepBack: true }
   );
+
+  // Tab resolution defaults fail-closed to viewport
+  assert.deepEqual(uiHelpers.ENGINE_TABS, ['viewport', 'scripts', 'shaders', 'wasm']);
+  assert.equal(uiHelpers.resolveActiveTab('scripts'), 'scripts');
+  assert.equal(uiHelpers.resolveActiveTab('WASM'), 'wasm');
+  assert.equal(uiHelpers.resolveActiveTab('unknown'), 'viewport');
 
   // Color-scheme mapping across light/dark presets
   assert.equal(uiHelpers.resolveColorScheme('owo_brass'), 'dark');
@@ -695,10 +686,10 @@ test('tier1: UI-STD static hygiene for editor UI and WASM boot shell', () => {
   assert.doesNotMatch(webHtml, /<style\b/i, 'WASM index.html must have zero inline <style>');
   assert.match(webHtml, /<meta\s+name="color-scheme"\s+content="dark"/i);
   assert.match(webHtml, /id="owo-canvas"[^>]*aria-label="OwO Engine Viewport"/);
-  assert.match(webCss, /background:\s*#101113/i);
+  assert.match(webCss, /background:\s*var\(--bg-window,\s*var\(--owo-bg-window,\s*#101113\)\)/i);
   assert.match(webBoot, /import\s*\{\s*bootOwoEngine\s*\}\s*from\s*["']\.\/loader\.js["']/);
 
-  // Canonical top-right product badge & zero UI-kit collisions
+  // Canonical product badge & zero UI-kit collisions
   assert.doesNotMatch(editorHtml, /owo-brand-mark/, 'legacy .owo-brand-mark must be removed');
   assert.doesNotMatch(editorCss, /\.owo-brand-mark\b/, 'legacy .owo-brand-mark CSS must be removed');
   assert.doesNotMatch(editorCss, /\.owo-approval-actions\b/, '.owo-approval-actions must not collide with owo-ui.css');
@@ -706,8 +697,35 @@ test('tier1: UI-STD static hygiene for editor UI and WASM boot shell', () => {
   assert.match(editorHtml, /class="owo-product-badge"/);
   assert.match(editorHtml, /src="\.\/assets\/product-icons\/svg\/owo-engine\.svg"/);
   assert.match(editorHtml, /class="owo-gate-triggers"/);
-  assert.match(editorHtml, /class="owo-segmented"/);
-  assert.match(editorHtml, /class="owo-stage-overlay-bottom"/);
+
+  // UI-OVERHAUL (#113): embedded chrome contract, single 32px 4-tab bar, no Hierarchy/Inspector/double tabs
+  assert.match(editorHtml, /<header\s+class="owo-topbar"/);
+  assert.match(editorCss, /html\[data-owo-embedded="true"\]\s+\.owo-topbar\s*\{[^}]*display:\s*none/);
+  assert.match(editorCss, /\.owo-subnav\s*\{[^}]*height:\s*32px/);
+  assert.match(editorHtml, /role="tablist"/);
+  assert.equal((editorHtml.match(/role="tablist"/g) || []).length, 1, 'exactly one tablist (no double tab bar)');
+  for (const label of ['3D Viewport', 'Scripts', 'Shaders', 'WASM']) {
+    assert.ok(editorHtml.includes(label), `editor index.html missing tab label: ${label}`);
+    assert.ok(webHtml.includes(label), `web index.html missing tab label: ${label}`);
+  }
+  for (const forbidden of [
+    'owo-panel-hierarchy',
+    'hierarchy-list',
+    'owo-panel-inspector',
+    'inspector-fields',
+    'owo-tab-row',
+    'data-browser-tab',
+    'id="theme-select"',
+  ]) {
+    assert.ok(!editorHtml.includes(forbidden), `editor index.html must not contain legacy ${forbidden}`);
+  }
+
+  assert.match(webHtml, /<header\s+class="owo-topbar"/);
+  assert.match(webCss, /html\[data-owo-embedded="true"\]\s+\.owo-topbar\s*\{[^}]*display:\s*none/);
+  assert.match(webCss, /\.owo-subnav\s*\{[^}]*height:\s*32px/);
+  assert.equal((webHtml.match(/role="tablist"/g) || []).length, 1, 'web shell must have exactly one tablist');
+  assert.ok(!webHtml.includes('owo-panel-hierarchy'), 'web shell must not contain Hierarchy pane');
+  assert.ok(!webHtml.includes('owo-panel-inspector'), 'web shell must not contain Inspector pane');
 
   // Active button hover contrast >= 4.5:1 across all 9 themes in themes.css
   const themesCss = fs.readFileSync(path.join(REPO_ROOT, '.owo-spec/themes/themes.css'), 'utf8');
