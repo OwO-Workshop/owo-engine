@@ -61,6 +61,7 @@ fn agent_drives_600_tick_session_rewinds_120_branches_streams_events_and_exports
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir,
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,

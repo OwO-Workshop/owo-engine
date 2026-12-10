@@ -1,6 +1,7 @@
 //! Hardened `0700` data-plane directory management and path-traversal / symlink-escape guards.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +12,7 @@ use owo_ctl::{
 
 use crate::config::{EngineConfig, validate_config_path};
 use crate::error::DaemonError;
+use crate::limits::MAX_CONFIG_BYTES;
 
 /// Canonical `0700` data-plane directory layout for `libexec/owo-engined`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +193,75 @@ pub fn resolve_direct_socket_path(
 /// Resolves the default `~/.config/owo/engine.toml` path.
 pub fn default_config_path(home: Option<&Path>) -> Result<PathBuf, DaemonError> {
     resolve_tilde_path("~/.config/owo/engine.toml", home)
+}
+
+/// Resolves the default `~/.config/owo/mcp-policy.toml` path.
+pub fn default_mcp_policy_path(home: Option<&Path>) -> Result<PathBuf, DaemonError> {
+    resolve_tilde_path("~/.config/owo/mcp-policy.toml", home)
+}
+
+/// Reads a private TOML configuration file (`engine.toml` or `mcp-policy.toml`) fail-closed:
+/// rejects traversal/control bytes, symlinks, non-regular files, TOCTOU `dev`/`ino` swaps,
+/// group/world permission bits (`mode & 0o077 != 0`), oversized files (`> MAX_CONFIG_BYTES`),
+/// and non-UTF-8 content.
+pub(crate) fn read_secure_toml_file(
+    path: &Path,
+    label: &str,
+    limit_name: &'static str,
+) -> Result<String, DaemonError> {
+    reject_traversal_or_control(path)?;
+    let lstat = fs::symlink_metadata(path)
+        .map_err(|err| DaemonError::io(format!("lstat {}", path.display()), err))?;
+    if lstat.file_type().is_symlink() {
+        return Err(DaemonError::SymlinkRefused(path.to_path_buf()));
+    }
+    if !lstat.is_file() {
+        return Err(DaemonError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!("{label} path is not a regular file"),
+        });
+    }
+
+    let file =
+        File::open(path).map_err(|err| DaemonError::io(format!("open {}", path.display()), err))?;
+    let fstat = file
+        .metadata()
+        .map_err(|err| DaemonError::io(format!("fstat {}", path.display()), err))?;
+    if !fstat.is_file() {
+        return Err(DaemonError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!("opened {label} target is not a regular file"),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+            return Err(DaemonError::SymlinkRefused(path.to_path_buf()));
+        }
+        let mode = fstat.mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            return Err(DaemonError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode,
+                reason: format!("{label} exposes group or world permission bits (must be 0600)"),
+            });
+        }
+    }
+
+    let mut buf = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| DaemonError::io(format!("read {}", path.display()), err))?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        return Err(DaemonError::LimitExceeded {
+            limit: limit_name,
+            actual: buf.len(),
+            max: MAX_CONFIG_BYTES,
+        });
+    }
+    String::from_utf8(buf)
+        .map_err(|err| DaemonError::ConfigParse(format!("{label} is not valid UTF-8: {err}")))
 }
 
 /// Validates and canonicalizes a non-symlink workspace root directory.

@@ -352,8 +352,8 @@ test('tier1 (EDIT-03): PIE snapshot/restore, +1/-1 stepping, Scrubber seek, Bise
   assert.ok(diverged.probes <= diverged.max_probes);
   assert.ok(diverged.diffs.some((d) => d.system === 'transform' && d.field.includes('x_bits')));
 
-  // Pillar 5 Micro-Approval Card state machine.
-  assert.throws(() => session.approvals.stage('scene_mutate', 'bad', [], '{}'));
+  // Opt-in Pillar 5 Micro-Approval Card state machine (no client-side hardcoded action allowlist).
+  assert.throws(() => session.approvals.stage('../escape', 'bad', [], '{}'));
   const card = session.approvals.stage('config_write', 'Write engine.toml', ['+ max_jobs = 8'], '{"max_jobs":8}');
   assert.equal(card.status, 'pending');
   assert.equal(card.danger, true);
@@ -363,6 +363,86 @@ test('tier1 (EDIT-03): PIE snapshot/restore, +1/-1 stepping, Scrubber seek, Bise
   const consumed = session.approvals.consume(card.approval_id, 'config_write');
   assert.equal(consumed.status, 'consumed');
   assert.throws(() => session.approvals.consume(card.approval_id, 'config_write'));
+});
+
+test('tier1 (CTRL-06): editor UI invokes actions directly by default and opens approval modal only on APPROVAL_REQUIRED', async () => {
+  const session = core.createEditorSession();
+  let modalCalls = 0;
+  const rpcHistory = [];
+
+  // Default-open allow: executes directly without opening approval modal.
+  const direct = await core.invokeEngineActionWithApproval(
+    'config_write',
+    { max_jobs: 8 },
+    {
+      approvals: session.approvals,
+      rpcCall: async (endpoint, body) => {
+        rpcHistory.push({ endpoint, body });
+        return { ok: true };
+      },
+      confirmApproval: async () => {
+        modalCalls += 1;
+        return true;
+      },
+    }
+  );
+  assert.equal(direct.status, 'executed');
+  assert.equal(modalCalls, 0);
+  assert.equal(session.approvals.cards().length, 0);
+  assert.equal(rpcHistory.length, 1);
+  assert.equal(rpcHistory[0].endpoint, '/api/svc/engine/owo_engine_config_write');
+
+  // Opt-in prompt-user: daemon returns APPROVAL_REQUIRED -> opens modal -> retries with approval_token.
+  let attempt = 0;
+  const prompted = await core.invokeEngineActionWithApproval(
+    'baseline_update',
+    { target: 'sxs_01' },
+    {
+      approvals: session.approvals,
+      rpcCall: async (_endpoint, body) => {
+        attempt += 1;
+        if (attempt === 1) {
+          const err = new Error('APPROVAL_REQUIRED');
+          err.code = 'APPROVAL_REQUIRED';
+          err.approval_id = 'apr_daemon_0001';
+          throw err;
+        }
+        assert.equal(body.approval_token, 'apr_daemon_0001');
+        return { updated: true };
+      },
+      confirmApproval: async () => {
+        modalCalls += 1;
+        return true;
+      },
+    }
+  );
+  assert.equal(prompted.status, 'approved');
+  assert.equal(modalCalls, 1);
+  assert.equal(prompted.card.approval_id, 'apr_daemon_0001');
+  assert.equal(session.approvals.get('apr_daemon_0001').status, 'consumed');
+
+  // Opt-in deny: POLICY_DENIED propagates without opening modal.
+  await assert.rejects(
+    () =>
+      core.invokeEngineActionWithApproval(
+        'build_publish_wasm',
+        {},
+        {
+          approvals: session.approvals,
+          rpcCall: async () => {
+            const err = new Error('POLICY_DENIED');
+            err.code = 'POLICY_DENIED';
+            throw err;
+          },
+          confirmApproval: async () => {
+            modalCalls += 1;
+            return true;
+          },
+        }
+      ),
+    /POLICY_DENIED/
+  );
+  assert.equal(modalCalls, 1);
 });
 
 test('tier2 (EDIT-03): Live Agent Mirror edits, play_* ticks, Cmd+Z undo, and seamless takeover', async () => {

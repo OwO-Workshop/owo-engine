@@ -21,7 +21,9 @@ use owo_engine_daemon::abilities::{
 use owo_engine_daemon::cli::{CliParseOutcome, parse_cli_args};
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
-use owo_engine_daemon::mcp::{McpPolicy, authorize_mcp_call, invoke_mcp_tool, list_mcp_tools};
+use owo_engine_daemon::mcp::{
+    McpPolicy, PolicyDecision, evaluate_mcp_tool, invoke_mcp_tool, list_mcp_tools,
+};
 use owo_engine_daemon::play::{
     encode_input_snapshot, input_snapshot_to_core_parity, parse_input_snapshot_args,
 };
@@ -105,7 +107,7 @@ fn canonical_input_snapshot_encoding_and_validation_hold() {
 fn play_tools_have_one_to_one_mcp_cli_and_manifest_parity() {
     let manifest = engine_ability_manifest();
     let mcp_tools = list_mcp_tools();
-    let ro = McpPolicy::default();
+    let policy = McpPolicy::default();
 
     let expected = [
         (
@@ -127,7 +129,10 @@ fn play_tools_have_one_to_one_mcp_cli_and_manifest_parity() {
         assert!(!command_requires_approval(cmd));
         assert_eq!(find_tool_by_mcp_name(mcp), Some(spec));
         assert_eq!(find_tool_by_cli("play", Some(verb)), Some(spec));
-        assert!(authorize_mcp_call(&ro, mcp).is_ok());
+        assert_eq!(
+            evaluate_mcp_tool(&policy, mcp).expect("known play tool").1,
+            PolicyDecision::Allow
+        );
 
         let m_cmd = manifest
             .commands
@@ -178,6 +183,7 @@ fn snapshot_ring_rewind_bounds_and_ghost_tape_export_unit() {
     let sock_path = runtime_dir.join("control.sock");
     let server = DaemonServer::bind(DaemonOptions {
         config: EngineConfig::default(),
+        mcp_policy: McpPolicy::default(),
         runtime_dir,
         control_socket_path: sock_path,
         owod_socket_path: None,

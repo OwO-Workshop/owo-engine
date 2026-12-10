@@ -16,7 +16,7 @@ use owo_ctl::{ErrorCode, PeerAuthPolicy};
 use owo_engine_daemon::abilities::engine_tool_specs;
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
-use owo_engine_daemon::mcp::{McpPolicy, invoke_mcp_tool};
+use owo_engine_daemon::mcp::{McpPolicy, McpPolicyMode, invoke_mcp_tool};
 use serde_json::{Map, Value, json};
 
 fn obj(val: Value) -> Map<String, Value> {
@@ -33,6 +33,7 @@ fn fuzzed_mcp_payloads_fail_closed_without_panics_or_root_escape() {
 
     let server = DaemonServer::bind(DaemonOptions {
         config: EngineConfig::default(),
+        mcp_policy: McpPolicy::default(),
         runtime_dir,
         control_socket_path: sock_path,
         owod_socket_path: None,
@@ -40,7 +41,7 @@ fn fuzzed_mcp_payloads_fail_closed_without_panics_or_root_escape() {
     })
     .expect("bind DaemonServer");
     let state = server.state();
-    let rw = McpPolicy::workspace_write();
+    let rw = McpPolicy::default();
 
     // Create a symlink escape inside artifacts/ pointing outside
     let escape_link = server.dirs().artifacts.join("escape_link");
@@ -152,6 +153,17 @@ fn fuzzed_mcp_payloads_fail_closed_without_panics_or_root_escape() {
     }
 
     // 4. Forged, malformed, unconfirmed, cross-command, and replayed approval tokens
+    // tested under opt-in PromptUser mode.
+    let prompt_server = DaemonServer::bind(DaemonOptions {
+        config: EngineConfig::default(),
+        mcp_policy: McpPolicy::with_mode(McpPolicyMode::PromptUser),
+        runtime_dir: tmp.path().join("rt-prompt"),
+        control_socket_path: tmp.path().join("rt-prompt").join("control.sock"),
+        owod_socket_path: None,
+        peer_policy: PeerAuthPolicy::default(),
+    })
+    .expect("bind prompt-user DaemonServer");
+    let prompt_state = prompt_server.state();
     let forged_tokens = [
         "",
         "not-a-token",
@@ -175,7 +187,7 @@ fn fuzzed_mcp_payloads_fail_closed_without_panics_or_root_escape() {
                 json!({ "toml": "schema_version = 1\nlocal_only = true\n" }),
             ),
         ] {
-            let err = invoke_mcp_tool(state, &rw, tool, obj(args), Some(tok.to_owned()))
+            let err = invoke_mcp_tool(prompt_state, &rw, tool, obj(args), Some(tok.to_owned()))
                 .expect_err("forged approval token must fail closed");
             assert_eq!(
                 err.code,
@@ -256,6 +268,27 @@ fn fuzzed_mcp_payloads_fail_closed_without_panics_or_root_escape() {
             }
         }
         let _ = invoke_mcp_tool(state, &rw, spec.mcp_name, args, None);
+    }
+
+    // 6. Fuzz mcp-policy.toml parser with malformed, unknown-field, and secret payloads.
+    for fuzz_toml in [
+        "",
+        "schema_version = 0\n",
+        "schema_version = 2\n",
+        "schema_version = \"1\"\n",
+        "schema_version = 1\nfail_closed_on_invalid = false\n",
+        "schema_version = 1\n[services.engine]\nmode = \"superadmin\"\n",
+        "schema_version = 1\n[services.engine]\nunknown_knob = true\n",
+        "schema_version = 1\nextra_top_level = 42\n",
+        &format!(
+            "schema_version = 1\n# {}\n",
+            ["sk-", "ant-api03-0123456789abcdef"].concat()
+        ),
+    ] {
+        assert!(
+            McpPolicy::parse_toml(fuzz_toml).is_err(),
+            "fuzzed mcp-policy.toml must fail closed: {fuzz_toml:?}"
+        );
     }
 
     // Verify outside sentinel file was never modified or deleted.

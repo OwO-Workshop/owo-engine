@@ -14,10 +14,13 @@ use std::sync::atomic::Ordering;
 use std::thread;
 
 use common::TempTestDir;
-use owo_ctl::PeerAuthPolicy;
+use owo_ctl::{ErrorCode, PeerAuthPolicy};
+use owo_engine_daemon::abilities::engine_tool_specs;
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
-use owo_engine_daemon::mcp::{McpPolicy, invoke_mcp_tool_over_socket};
+use owo_engine_daemon::mcp::{
+    McpPolicy, McpPolicyMode, confirm_approval_over_socket, invoke_mcp_tool_over_socket,
+};
 use owo_engine_sim::{
     CORE_PARITY_MAP_HASH, CORE_PARITY_TICK_RATE_HZ, hex_encode_32, record_core_parity_tape,
     verify_core_parity_tape,
@@ -58,6 +61,7 @@ fn sim_run_replay_verify_and_replay_bisect_match_cli_and_sim_bit_for_bit() {
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir,
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,
@@ -72,7 +76,7 @@ fn sim_run_replay_verify_and_replay_bisect_match_cli_and_sim_bit_for_bit() {
     };
 
     let ro = McpPolicy::default();
-    let rw = McpPolicy::workspace_write();
+    let rw = McpPolicy::default();
 
     for &(seed, ticks, fault_tick) in &[(1u64, 600u64, 137u64), (0xCAFE_BABE, 1_200, 999)] {
         // Direct in-process owo-engine-sim baseline
@@ -192,6 +196,101 @@ fn sim_run_replay_verify_and_replay_bisect_match_cli_and_sim_bit_for_bit() {
                     .as_u64()
                     .expect("max_probes")
         );
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    srv_thread.join().expect("join server");
+}
+
+#[test]
+fn policy_evaluation_and_opt_in_prompt_user_replay_prevention_are_deterministic() {
+    let policy_toml = r#"
+schema_version = 1
+default_action = "allow"
+fail_closed_on_invalid = true
+
+[services.engine]
+mode = "prompt-user"
+tool_denylist = ["owo_engine_build_publish_wasm"]
+
+[services.engine.actions]
+scene_query = "allow"
+baseline_update = "deny"
+"#;
+
+    // 1. Repeated parses and evaluations produce identical decisions across all 23 tools.
+    let baseline_policy = McpPolicy::parse_toml(policy_toml).expect("parse baseline policy");
+    let baseline_decisions: Vec<_> = engine_tool_specs()
+        .iter()
+        .map(|spec| (spec.command, baseline_policy.evaluate(spec)))
+        .collect();
+    for _ in 0..32 {
+        let p = McpPolicy::parse_toml(policy_toml).expect("re-parse policy");
+        let decisions: Vec<_> = engine_tool_specs()
+            .iter()
+            .map(|spec| (spec.command, p.evaluate(spec)))
+            .collect();
+        assert_eq!(decisions, baseline_decisions);
+    }
+
+    // 2. Under opt-in prompt-user, single-use approval tokens cannot be replayed across cycles.
+    let tmp = TempTestDir::new("c03-t3-policy");
+    let runtime_dir = tmp.path().join("rt");
+    let sock_path = runtime_dir.join("control.sock");
+    let server = Arc::new(
+        DaemonServer::bind(DaemonOptions {
+            config: EngineConfig::default(),
+            mcp_policy: McpPolicy::with_mode(McpPolicyMode::PromptUser),
+            runtime_dir,
+            control_socket_path: sock_path.clone(),
+            owod_socket_path: None,
+            peer_policy: PeerAuthPolicy::default(),
+        })
+        .expect("bind prompt-user server"),
+    );
+    let shutdown = server.shutdown_handle();
+    let srv_thread = {
+        let srv = Arc::clone(&server);
+        thread::spawn(move || srv.run().expect("server run"))
+    };
+
+    let client_policy = McpPolicy::default();
+    let cfg_args = json!({
+        "toml": "schema_version = 1\nlocal_only = true\n",
+        "output_path": "config/engine.toml"
+    });
+    for _ in 0..5 {
+        let staged = invoke_mcp_tool_over_socket(
+            &sock_path,
+            &client_policy,
+            "owo_engine_config_write",
+            obj(cfg_args.clone()),
+            None,
+        )
+        .expect_err("prompt-user must stage ApprovalRequired");
+        assert_eq!(staged.code, ErrorCode::ApprovalRequired);
+        let aid = staged.approval_id.expect("approval_id");
+
+        confirm_approval_over_socket(&sock_path, &aid).expect("confirm approval");
+        let ok = invoke_mcp_tool_over_socket(
+            &sock_path,
+            &client_policy,
+            "owo_engine_config_write",
+            obj(cfg_args.clone()),
+            Some(aid.clone()),
+        )
+        .expect("confirmed invocation succeeds once");
+        assert_eq!(ok["output"]["written"], json!(true));
+
+        let replay = invoke_mcp_tool_over_socket(
+            &sock_path,
+            &client_policy,
+            "owo_engine_config_write",
+            obj(cfg_args.clone()),
+            Some(aid),
+        )
+        .expect_err("replayed approval token must fail closed");
+        assert_eq!(replay.code, ErrorCode::Unauthorized);
     }
 
     shutdown.store(true, Ordering::SeqCst);

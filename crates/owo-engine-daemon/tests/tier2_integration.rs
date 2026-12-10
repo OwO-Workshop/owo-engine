@@ -25,6 +25,7 @@ use owo_ctl::{
 };
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
+use owo_engine_daemon::mcp::McpPolicy;
 use serde_json::{Map, Value, json};
 
 fn client_hello_with(ver: ProtocolVersion, min_ver: ProtocolVersion) -> HelloParams {
@@ -58,6 +59,7 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir: runtime_dir.clone(),
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,
@@ -152,17 +154,32 @@ fn standalone_control_sock_boots_enforces_perms_and_has_zero_network_sockets() {
         Some("2.0.0")
     );
 
-    // Pillar 5: privileged command without approval_token fails closed
+    // Start-Free Default (CTRL-06): privileged command validates required args immediately
+    // and executes directly under default Allow when valid arguments are provided.
     let mut priv_params = Map::new();
     priv_params.insert("command".into(), json!("engine.config_write"));
     priv_params.insert("arguments".into(), json!({}));
     let priv_err = client
         .call("command.invoke", priv_params)
-        .expect_err("privileged command without approval token must fail closed");
+        .expect_err("config_write missing required `toml` must fail with InvalidParams");
     assert!(matches!(
         priv_err,
-        CtlError::Remote(ref obj) if obj.code == ErrorCode::ApprovalRequired
+        CtlError::Remote(ref obj) if obj.code == ErrorCode::InvalidParams
     ));
+
+    let mut priv_ok_params = Map::new();
+    priv_ok_params.insert("command".into(), json!("engine.config_write"));
+    priv_ok_params.insert(
+        "arguments".into(),
+        json!({
+            "toml": "schema_version = 1\nlocal_only = true\n",
+            "output_path": "config/engine.toml"
+        }),
+    );
+    let priv_ok = client
+        .call("command.invoke", priv_ok_params)
+        .expect("default-open config_write with valid args succeeds directly");
+    assert_eq!(priv_ok["output"]["written"], json!(true));
 
     // Nested path traversal and absolute path in command.invoke both fail closed
     for bad_args in [
@@ -356,6 +373,7 @@ fn owod_sock_bridge_registers_and_serves_hub_commands() {
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir: engine_dir,
             control_socket_path: control_sock,
             owod_socket_path: Some(owod_sock),
@@ -441,6 +459,7 @@ fn semver_negotiation_minor_compatible_and_incompatible_fail_closed_on_control_s
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir,
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,
@@ -623,6 +642,7 @@ fn owod_bridge_and_cli_client_fail_closed_on_unsupported_version() {
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir: engine_dir,
             control_socket_path: control_sock,
             owod_socket_path: Some(owod_sock),

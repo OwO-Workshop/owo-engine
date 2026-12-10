@@ -21,7 +21,7 @@ use owo_ctl::{ErrorCode, PeerAuthPolicy};
 use owo_engine_daemon::config::EngineConfig;
 use owo_engine_daemon::control::{DaemonOptions, DaemonServer};
 use owo_engine_daemon::mcp::{
-    McpPolicy, confirm_approval_over_socket, invoke_mcp_tool_over_socket,
+    McpPolicy, McpPolicyMode, confirm_approval_over_socket, invoke_mcp_tool_over_socket,
 };
 use serde_json::{Map, Value, json};
 
@@ -62,6 +62,7 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
     let server = Arc::new(
         DaemonServer::bind(DaemonOptions {
             config: EngineConfig::default(),
+            mcp_policy: McpPolicy::default(),
             runtime_dir,
             control_socket_path: sock_path.clone(),
             owod_socket_path: None,
@@ -76,23 +77,25 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
     };
 
     let ro = McpPolicy::default();
-    let rw = McpPolicy::workspace_write();
+    let rw = McpPolicy::default();
 
-    // 1. scene_mutate (Tier 2): blocked under default read-only MCP policy, succeeds under workspace-write.
+    // 1. scene_mutate (Tier 2): succeeds directly under default-open Allow policy,
+    // and fails closed with PolicyDenied under opt-in ReadOnly policy.
     let spawn_cmd = json!({
         "command": owo_engine_editor_ir::EditorCommand::SpawnEntity {
             entity: owo_engine_editor_ir::EntityIr::new("hero_sxs"),
         }
     });
+    let ro_strict = McpPolicy::with_mode(McpPolicyMode::ReadOnly);
     let ro_err = invoke_mcp_tool_over_socket(
         &sock_path,
-        &ro,
+        &ro_strict,
         "owo_engine_scene_mutate",
         obj(spawn_cmd.clone()),
         None,
     )
-    .expect_err("scene_mutate must be denied in default read-only mode");
-    assert_eq!(ro_err.code, ErrorCode::Unauthorized);
+    .expect_err("scene_mutate must be denied in opt-in read-only mode");
+    assert_eq!(ro_err.code, ErrorCode::PolicyDenied);
 
     let mcp_mutate = invoke_mcp_tool_over_socket(
         &sock_path,
@@ -368,51 +371,17 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
         "target_path": "baselines/canyon_01.png",
         "reason": "approve golden"
     });
-    let base_err = invoke_mcp_tool_over_socket(
-        &sock_path,
-        &rw,
-        "owo_engine_baseline_update",
-        obj(base_args.clone()),
-        None,
-    )
-    .expect_err("baseline_update without token must fail closed");
-    assert_eq!(base_err.code, ErrorCode::ApprovalRequired);
-    let base_aid = base_err.approval_id.expect("staged approval_id");
-    confirm_approval_over_socket(&sock_path, &base_aid).expect("confirm baseline_update");
+    // Under default-open Allow, privileged tools execute directly without ApprovalRequired.
     let mcp_base_ok = invoke_mcp_tool_over_socket(
         &sock_path,
         &rw,
         "owo_engine_baseline_update",
         obj(base_args),
-        Some(base_aid),
+        None,
     )
-    .expect("confirmed baseline_update succeeds");
+    .expect("default-open baseline_update succeeds directly");
     assert_eq!(mcp_base_ok["output"]["updated"], json!(true));
 
-    // CLI baseline update without token fails closed with APPROVAL_REQUIRED, then succeeds once confirmed
-    let (ok, cli_base_err) = run_bin_owo(
-        &sock_path,
-        &[
-            "engine",
-            "baseline",
-            "update",
-            "--scene-id",
-            "canyon_01",
-            "--source-path",
-            "captures/t2.png",
-            "--target-path",
-            "baselines/canyon_01.png",
-            "--reason",
-            "approve golden",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(cli_base_err["code"], json!("APPROVAL_REQUIRED"));
-    let cli_aid = cli_base_err["approval_id"]
-        .as_str()
-        .expect("cli approval_id")
-        .to_owned();
-    confirm_approval_over_socket(&sock_path, &cli_aid).expect("confirm cli baseline_update");
     let (ok, cli_base_ok) = run_bin_owo(
         &sock_path,
         &[
@@ -427,60 +396,26 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
             "baselines/canyon_01.png",
             "--reason",
             "approve golden",
-            "--approval-token",
-            &cli_aid,
         ],
     );
-    assert!(ok, "confirmed cli baseline_update failed: {cli_base_ok}");
+    assert!(ok, "default-open cli baseline_update failed: {cli_base_ok}");
     assert_eq!(
         mcp_base_ok["output"]["digest"],
         cli_base_ok["output"]["digest"]
     );
 
-    // 11b. build_publish_wasm
+    // 11b. build_publish_wasm (executes directly under default-open Allow)
     let pub_args = json!({ "path": "dist/sxs", "game": "sxs-sandbox", "dry_run": true });
-    let pub_err = invoke_mcp_tool_over_socket(
-        &sock_path,
-        &rw,
-        "owo_engine_build_publish_wasm",
-        obj(pub_args.clone()),
-        None,
-    )
-    .expect_err("build_publish_wasm without token must fail closed");
-    assert_eq!(pub_err.code, ErrorCode::ApprovalRequired);
-    let pub_aid = pub_err.approval_id.expect("staged pub approval_id");
-    confirm_approval_over_socket(&sock_path, &pub_aid).expect("confirm build_publish_wasm");
     let pub_ok = invoke_mcp_tool_over_socket(
         &sock_path,
         &rw,
         "owo_engine_build_publish_wasm",
         obj(pub_args),
-        Some(pub_aid),
+        None,
     )
-    .expect("confirmed build_publish_wasm succeeds");
+    .expect("default-open build_publish_wasm succeeds directly");
     assert_eq!(pub_ok["output"]["published"], json!(true));
 
-    let (ok, cli_pub_err) = run_bin_owo(
-        &sock_path,
-        &[
-            "engine",
-            "build",
-            "publish-wasm",
-            "--path",
-            "dist/sxs",
-            "--game",
-            "sxs-sandbox",
-            "--dry-run",
-            "true",
-        ],
-    );
-    assert!(!ok, "unapproved cli build_publish_wasm must fail closed");
-    assert_eq!(cli_pub_err["code"], json!("APPROVAL_REQUIRED"));
-    let cli_pub_aid = cli_pub_err["approval_id"]
-        .as_str()
-        .expect("cli pub approval_id")
-        .to_owned();
-    confirm_approval_over_socket(&sock_path, &cli_pub_aid).expect("confirm cli build_publish_wasm");
     let (ok, cli_pub_ok) = run_bin_owo(
         &sock_path,
         &[
@@ -493,61 +428,32 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
             "sxs-sandbox",
             "--dry-run",
             "true",
-            "--approval-token",
-            &cli_pub_aid,
         ],
     );
-    assert!(ok, "confirmed cli build_publish_wasm failed: {cli_pub_ok}");
+    assert!(
+        ok,
+        "default-open cli build_publish_wasm failed: {cli_pub_ok}"
+    );
     assert_eq!(cli_pub_ok["output"]["published"], json!(true));
     assert_eq!(cli_pub_ok["output"]["game"], pub_ok["output"]["game"]);
 
-    // 11c. config_write
+    // 11c. config_write (executes directly under default-open Allow)
     let new_toml = "schema_version = 1\nlocal_only = true\n[sim]\ntick_rate_hz = 120\n";
     let cfg_args = json!({ "toml": new_toml, "output_path": "config/engine.toml" });
-    let cfg_err = invoke_mcp_tool_over_socket(
-        &sock_path,
-        &rw,
-        "owo_engine_config_write",
-        obj(cfg_args.clone()),
-        None,
-    )
-    .expect_err("config_write without token must fail closed");
-    assert_eq!(cfg_err.code, ErrorCode::ApprovalRequired);
-    let cfg_aid = cfg_err.approval_id.expect("staged config approval_id");
-    confirm_approval_over_socket(&sock_path, &cfg_aid).expect("confirm config_write");
     let cfg_ok = invoke_mcp_tool_over_socket(
         &sock_path,
         &rw,
         "owo_engine_config_write",
         obj(cfg_args),
-        Some(cfg_aid),
+        None,
     )
-    .expect("confirmed config_write succeeds");
+    .expect("default-open config_write succeeds directly");
     assert_eq!(cfg_ok["output"]["written"], json!(true));
     assert_eq!(
         cfg_ok["output"]["config"]["sim"]["tick_rate_hz"],
         json!(120)
     );
 
-    let (ok, cli_cfg_err) = run_bin_owo(
-        &sock_path,
-        &[
-            "engine",
-            "config",
-            "write",
-            "--toml",
-            new_toml,
-            "--output-path",
-            "config/engine.toml",
-        ],
-    );
-    assert!(!ok, "unapproved cli config_write must fail closed");
-    assert_eq!(cli_cfg_err["code"], json!("APPROVAL_REQUIRED"));
-    let cli_cfg_aid = cli_cfg_err["approval_id"]
-        .as_str()
-        .expect("cli cfg approval_id")
-        .to_owned();
-    confirm_approval_over_socket(&sock_path, &cli_cfg_aid).expect("confirm cli config_write");
     let (ok, cli_cfg_ok) = run_bin_owo(
         &sock_path,
         &[
@@ -558,16 +464,93 @@ fn all_16_mcp_tools_execute_identically_via_bin_owo_and_tier3_fails_closed() {
             new_toml,
             "--output-path",
             "config/engine.toml",
-            "--approval-token",
-            &cli_cfg_aid,
         ],
     );
-    assert!(ok, "confirmed cli config_write failed: {cli_cfg_ok}");
+    assert!(ok, "default-open cli config_write failed: {cli_cfg_ok}");
     assert_eq!(cli_cfg_ok["output"]["digest"], cfg_ok["output"]["digest"]);
     assert_eq!(
         cli_cfg_ok["output"]["config"]["sim"]["tick_rate_hz"],
         json!(120)
     );
+
+    shutdown.store(true, Ordering::SeqCst);
+    srv_thread.join().expect("join server");
+}
+
+#[test]
+fn opt_in_prompt_user_and_deny_policies_enforce_approvals_and_policy_denied() {
+    let tmp = TempTestDir::new("c03-t2-optin");
+    let runtime_dir = tmp.path().join("rt");
+    let sock_path = runtime_dir.join("control.sock");
+
+    let mut policy = McpPolicy::with_mode(McpPolicyMode::PromptUser);
+    policy
+        .tool_denylist
+        .insert("owo_engine_build_publish_wasm".to_owned());
+
+    let server = Arc::new(
+        DaemonServer::bind(DaemonOptions {
+            config: EngineConfig::default(),
+            mcp_policy: policy.clone(),
+            runtime_dir,
+            control_socket_path: sock_path.clone(),
+            owod_socket_path: None,
+            peer_policy: PeerAuthPolicy::default(),
+        })
+        .expect("bind opt-in DaemonServer"),
+    );
+    let shutdown = server.shutdown_handle();
+    let srv_thread = {
+        let srv = Arc::clone(&server);
+        thread::spawn(move || srv.run().expect("server run"))
+    };
+
+    // 1. Denylisted tool returns ErrorCode::PolicyDenied.
+    let deny_err = invoke_mcp_tool_over_socket(
+        &sock_path,
+        &McpPolicy::default(),
+        "owo_engine_build_publish_wasm",
+        obj(json!({ "path": "dist/sxs", "game": "sxs-sandbox", "dry_run": true })),
+        None,
+    )
+    .expect_err("denylisted tool must return PolicyDenied");
+    assert_eq!(deny_err.code, ErrorCode::PolicyDenied);
+
+    // 2. Opt-in prompt-user stages -> confirms -> consumes single-use token -> rejects replay.
+    let new_toml = "schema_version = 1\nlocal_only = true\n[sim]\ntick_rate_hz = 120\n";
+    let cfg_args = json!({ "toml": new_toml, "output_path": "config/engine.toml" });
+    let cfg_err = invoke_mcp_tool_over_socket(
+        &sock_path,
+        &McpPolicy::default(),
+        "owo_engine_config_write",
+        obj(cfg_args.clone()),
+        None,
+    )
+    .expect_err("prompt-user config_write without token must return ApprovalRequired");
+    assert_eq!(cfg_err.code, ErrorCode::ApprovalRequired);
+    let aid = cfg_err.approval_id.expect("staged approval_id");
+
+    confirm_approval_over_socket(&sock_path, &aid).expect("confirm approval");
+    let ok_res = invoke_mcp_tool_over_socket(
+        &sock_path,
+        &McpPolicy::default(),
+        "owo_engine_config_write",
+        obj(cfg_args.clone()),
+        Some(aid.clone()),
+    )
+    .expect("confirmed config_write succeeds");
+    assert_eq!(ok_res["output"]["written"], json!(true));
+
+    // Replaying the consumed single-use token fails closed with Unauthorized.
+    let replay_err = invoke_mcp_tool_over_socket(
+        &sock_path,
+        &McpPolicy::default(),
+        "owo_engine_config_write",
+        obj(cfg_args),
+        Some(aid),
+    )
+    .expect_err("replayed approval token must fail closed");
+    assert_eq!(replay_err.code, ErrorCode::Unauthorized);
 
     shutdown.store(true, Ordering::SeqCst);
     srv_thread.join().expect("join server");

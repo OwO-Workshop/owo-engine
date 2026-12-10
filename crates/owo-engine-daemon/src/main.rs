@@ -13,8 +13,10 @@ fn main() -> std::process::ExitCode {
     use owo_ctl::{PeerAuthPolicy, resolve_socket_path, validate_socket_path};
     use owo_engine_daemon::config::EngineConfig;
     use owo_engine_daemon::control::{DAEMON_VERSION, DaemonOptions, DaemonServer};
+    use owo_engine_daemon::mcp::McpPolicy;
     use owo_engine_daemon::paths::{
-        default_config_path, reject_traversal_or_control, resolve_direct_socket_path,
+        default_config_path, default_mcp_policy_path, reject_traversal_or_control,
+        resolve_direct_socket_path,
     };
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,6 +26,7 @@ fn main() -> std::process::ExitCode {
 
     let mut args = raw_args.into_iter();
     let mut config_path: Option<PathBuf> = None;
+    let mut mcp_policy_path: Option<PathBuf> = None;
     let mut socket_override: Option<PathBuf> = None;
     let mut owod_override: Option<PathBuf> = None;
     let mut standalone = false;
@@ -35,6 +38,13 @@ fn main() -> std::process::ExitCode {
                 Some(val) => config_path = Some(PathBuf::from(val)),
                 None => {
                     eprintln!("error: --config requires a path argument");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mcp-policy" => match args.next() {
+                Some(val) => mcp_policy_path = Some(PathBuf::from(val)),
+                None => {
+                    eprintln!("error: --mcp-policy requires a path argument");
                     return ExitCode::from(2);
                 }
             },
@@ -64,7 +74,7 @@ fn main() -> std::process::ExitCode {
             "--help" | "-h" => {
                 println!(
                     "owo-engined {DAEMON_VERSION} (Zone B1 zero-network host daemon)\n\
-                     Usage: owo-engined [--config <path>] [--socket <path>] [--owod-socket <path>] [--standalone] [--validate-config] [--version]"
+                     Usage: owo-engined [--config <path>] [--mcp-policy <path>] [--socket <path>] [--owod-socket <path>] [--standalone] [--validate-config] [--version]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -156,8 +166,41 @@ fn main() -> std::process::ExitCode {
         resolve_socket_path().ok()
     };
 
+    let mcp_policy = match mcp_policy_path {
+        Some(p) => {
+            // Explicit --mcp-policy <path> fails closed if missing, malformed, or insecure.
+            match McpPolicy::load_from_file(&p) {
+                Ok(pol) => pol,
+                Err(err) => {
+                    eprintln!("error [{}]: failed to load mcp-policy.toml", err.code());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => {
+            let default_path = match default_mcp_policy_path(None) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "error [{}]: failed to resolve mcp-policy.toml path",
+                        err.code()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            match McpPolicy::load_or_default(&default_path) {
+                Ok(pol) => pol,
+                Err(err) => {
+                    eprintln!("error [{}]: failed to load mcp-policy.toml", err.code());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+
     let options = DaemonOptions {
         config,
+        mcp_policy,
         runtime_dir,
         control_socket_path,
         owod_socket_path,

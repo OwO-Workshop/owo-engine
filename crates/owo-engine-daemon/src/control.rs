@@ -29,8 +29,8 @@ use owo_engine_editor_ir::{EditorBus, SceneIr};
 use serde_json::{Map, Value};
 
 use crate::abilities::{
-    ENGINE_SERVICE_ID, command_requires_approval, engine_ability_manifest, find_tool_by_command,
-    validate_tool_arguments,
+    ENGINE_SERVICE_ID, engine_ability_manifest, engine_ability_manifest_for_policy,
+    find_tool_by_command, validate_tool_arguments,
 };
 use crate::approval::ApprovalStore;
 use crate::config::EngineConfig;
@@ -42,6 +42,7 @@ use crate::limits::{
     WRITE_TIMEOUT_MS, bytes_digest_hex, lock_unpoisoned, validate_command_timeout_ms,
     validate_event_payload, validate_no_secrets_map,
 };
+use crate::mcp::{McpPolicy, PolicyDecision};
 use crate::paths::{DataPlaneDirs, reject_traversal_or_control};
 use crate::play::PlaySessionStore;
 
@@ -52,16 +53,18 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
     pub config: EngineConfig,
+    pub mcp_policy: McpPolicy,
     pub runtime_dir: PathBuf,
     pub control_socket_path: PathBuf,
     pub owod_socket_path: Option<PathBuf>,
     pub peer_policy: PeerAuthPolicy,
 }
 
-/// Shared state across control-plane connections, editor bus, and Pillar 5 approval cards.
+/// Shared state across control-plane connections, editor bus, and opt-in Pillar 5 approval cards.
 #[derive(Debug)]
 pub struct DaemonState {
     pub config: Mutex<EngineConfig>,
+    pub mcp_policy: Mutex<McpPolicy>,
     pub dirs: DataPlaneDirs,
     pub control_socket_path: PathBuf,
     pub started_at: Instant,
@@ -80,6 +83,12 @@ impl DaemonState {
     #[must_use]
     pub fn config_snapshot(&self) -> EngineConfig {
         lock_unpoisoned(&self.config).clone()
+    }
+
+    /// Returns a cloned snapshot of the active [`McpPolicy`].
+    #[must_use]
+    pub fn mcp_policy_snapshot(&self) -> McpPolicy {
+        lock_unpoisoned(&self.mcp_policy).clone()
     }
 
     /// Returns the monotonic config generation (starts at 1, incremented on `config_write`).
@@ -137,6 +146,7 @@ impl DaemonServer {
 
         let state = Arc::new(DaemonState {
             config: Mutex::new(options.config),
+            mcp_policy: Mutex::new(options.mcp_policy),
             dirs,
             control_socket_path: options.control_socket_path,
             started_at: Instant::now(),
@@ -394,6 +404,7 @@ pub fn dispatch_request(
 
     match method {
         "abilities.get" => {
+            let policy = state.mcp_policy_snapshot();
             let result = AbilitiesGetResult {
                 products: vec![ProductAbilitiesRecord {
                     service_id: ENGINE_SERVICE_ID.into(),
@@ -405,7 +416,7 @@ pub fn dispatch_request(
                     transport: None,
                     protocol_compat: Some(ProtocolCompat::Current),
                     capabilities: engine_capabilities(),
-                    abilities: engine_ability_manifest(),
+                    abilities: engine_ability_manifest_for_policy(&policy),
                 }],
             };
             to_object_map(&result)
@@ -599,49 +610,62 @@ fn handle_command_invoke(
 
     validate_argument_paths_map(&parsed.arguments, &state.dirs)?;
 
-    let tool_spec = find_tool_by_command(&parsed.command);
-    if let Some(spec) = tool_spec {
-        // Always reject unknown fields and wrong types immediately (strict schema).
-        // For Tier-3 calls without an approval token, defer required-field errors so
-        // the Pillar 5 Micro-Approval gate always responds with ApprovalRequired.
-        let check_required = !spec.requires_approval || parsed.approval_token.is_some();
-        if let Err(msg) = validate_tool_arguments(spec, &parsed.arguments, check_required) {
-            return Err(ErrorObject::new(ErrorCode::InvalidParams, msg));
-        }
-    }
+    let Some(spec) = find_tool_by_command(&parsed.command) else {
+        return Err(ErrorObject::new(
+            ErrorCode::MethodNotFound,
+            format!("unknown engine command `{}`", parsed.command),
+        ));
+    };
 
-    let approved_id = if command_requires_approval(&parsed.command) {
-        match parsed.approval_token.as_deref() {
-            None => {
-                let preview = build_approval_preview(&parsed.command, &parsed.arguments);
-                let card = state
-                    .approvals
-                    .stage(&parsed.command, &parsed.arguments, preview);
-                let mut data = Map::new();
-                data.insert("command".into(), Value::String(card.command.clone()));
-                data.insert("args_digest".into(), Value::String(card.args_digest));
-                data.insert("preview".into(), card.preview);
-                return Err(ErrorObject::new(
-                    ErrorCode::ApprovalRequired,
-                    format!(
-                        "command `{}` requires human confirmation via Pillar 5 Micro-Approval Card",
-                        parsed.command
-                    ),
-                )
-                .with_approval_id(card.approval_id)
-                .with_data(data));
+    let policy = state.mcp_policy_snapshot();
+    let approved_id = match policy.evaluate(spec) {
+        PolicyDecision::Deny(reason) => {
+            return Err(ErrorObject::new(ErrorCode::PolicyDenied, reason));
+        }
+        PolicyDecision::Allow => {
+            if let Err(msg) = validate_tool_arguments(spec, &parsed.arguments, true) {
+                return Err(ErrorObject::new(ErrorCode::InvalidParams, msg));
             }
-            Some(token) => {
-                let consumed = state.approvals.verify_and_consume(
-                    token,
-                    &parsed.command,
-                    &parsed.arguments,
-                )?;
-                Some(consumed.approval_id)
+            None
+        }
+        PolicyDecision::PromptUser => {
+            // Always reject unknown fields and wrong types immediately (strict schema).
+            // Without an approval token, defer required-field errors so opt-in `prompt-user`
+            // stages a Micro-Approval Card and responds with ApprovalRequired.
+            let check_required = parsed.approval_token.is_some();
+            if let Err(msg) = validate_tool_arguments(spec, &parsed.arguments, check_required) {
+                return Err(ErrorObject::new(ErrorCode::InvalidParams, msg));
+            }
+            match parsed.approval_token.as_deref() {
+                None => {
+                    let preview = build_approval_preview(&parsed.command, &parsed.arguments);
+                    let card = state
+                        .approvals
+                        .stage(&parsed.command, &parsed.arguments, preview);
+                    let mut data = Map::new();
+                    data.insert("command".into(), Value::String(card.command.clone()));
+                    data.insert("args_digest".into(), Value::String(card.args_digest));
+                    data.insert("preview".into(), card.preview);
+                    return Err(ErrorObject::new(
+                        ErrorCode::ApprovalRequired,
+                        format!(
+                            "command `{}` requires human confirmation via Pillar 5 Micro-Approval Card",
+                            parsed.command
+                        ),
+                    )
+                    .with_approval_id(card.approval_id)
+                    .with_data(data));
+                }
+                Some(token) => {
+                    let consumed = state.approvals.verify_and_consume(
+                        token,
+                        &parsed.command,
+                        &parsed.arguments,
+                    )?;
+                    Some(consumed.approval_id)
+                }
             }
         }
-    } else {
-        None
     };
 
     let output = match parsed.command.as_str() {
@@ -680,15 +704,7 @@ fn handle_command_invoke(
             out.insert("config".into(), cfg_val);
             out
         }
-        active if tool_spec.is_some() => {
-            execute_engine_command(active, &parsed.arguments, state, approved_id.as_deref())?
-        }
-        unknown => {
-            return Err(ErrorObject::new(
-                ErrorCode::MethodNotFound,
-                format!("unknown engine command `{unknown}`"),
-            ));
-        }
+        active => execute_engine_command(active, &parsed.arguments, state, approved_id.as_deref())?,
     };
 
     let result = CommandInvokeResult {
@@ -828,13 +844,14 @@ fn connect_and_register_owod(
     };
     let _ = client.handshake(&hello)?;
 
+    let active_policy = state.mcp_policy_snapshot();
     let register = RegisterParams {
         service_id: ENGINE_SERVICE_ID.to_owned(),
         version: DAEMON_VERSION.to_owned(),
         pid,
         direct_socket_path: Some(state.control_socket_path.display().to_string()),
         capabilities: engine_capabilities(),
-        abilities: engine_ability_manifest(),
+        abilities: engine_ability_manifest_for_policy(&active_policy),
     };
     let reg_map = to_object_map(&register).map_err(|err| {
         DaemonError::ConfigParse(format!("serialize register params: {}", err.message))
@@ -982,6 +999,7 @@ mod tests {
         let cfg = EngineConfig::default();
         let state = DaemonState {
             config: Mutex::new(cfg),
+            mcp_policy: Mutex::new(McpPolicy::default()),
             dirs,
             control_socket_path: base.join("control.sock"),
             started_at: Instant::now(),

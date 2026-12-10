@@ -15,7 +15,7 @@
     "bundle_dir": "share/owo/ui/engine",
     "icon": "owo-engine"
   },
-  "default_policy_tier": "read-only",
+  "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "engine",
     "bundle_id": "dev.constdecimalserrno.owo-engine",
