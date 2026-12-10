@@ -1541,6 +1541,7 @@ dependencies = [
 name = "owo-engine-daemon"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "notify",
  "owo-ctl",

@@ -12,6 +12,7 @@ name = "owo-engined"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = { version = "1", default-features = false, features = ["pure"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 owo-engine-asset = { path = "../owo-engine-asset" }
 owo-engine-audio = { path = "../owo-engine-audio" }
