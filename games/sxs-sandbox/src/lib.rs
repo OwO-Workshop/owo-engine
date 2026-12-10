@@ -13,6 +13,7 @@ pub mod audio_events;
 pub mod biomes;
 pub mod budget;
 pub mod ghost;
+pub mod golden;
 pub mod hud;
 pub mod play_bridge;
 pub mod sandbox;
@@ -40,6 +41,12 @@ pub use ghost::{
     GhostRaceError, GhostStreamState, GhostSyncDelta, MAX_GHOST_TAPE_TICKS, SXS_TAPE_TICK_RATE_HZ,
     SxsGhostRaceSession, SxsGhostTickReport, compute_ghost_sync_delta, decode_sxs_ghost_fragment,
     decode_sxs_ghost_fragment_with_limits,
+};
+pub use golden::{
+    GOLDEN_BIOME_DEFAULT_TICKS, GoldenBiomeReport, GoldenBiomeScenario, GoldenTapeError,
+    SXS_SOAK_DEFAULT_TICKS, SXS_SOAK_SEED, SxsSoakReport, aggregate_golden_corpus_hash,
+    golden_biome_input_for_tick, record_biome_golden_tape, run_sxs_autonomous_soak,
+    verify_biome_golden_tape, verify_biome_golden_tape_bytes,
 };
 pub use hud::{
     SXS_HUD_CHAIN_HASH_OFFSET, SXS_HUD_FLAG_AIRBORNE, SXS_HUD_FLAG_GHOST_ACTIVE,
