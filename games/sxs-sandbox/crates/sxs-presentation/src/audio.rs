@@ -6,11 +6,12 @@ use owo_engine_audio::{
     AudioBackend, AudioBackendError, AudioCommand, AudioEventSink, PcmHash, PlayParams,
     RecipeError, SoundId, compile_recipe_json,
 };
-use owo_engine_math::Fixed;
 use sxs_sandbox::{
     SFXR_BUMP_STOP_RECIPE_JSON, SFXR_ENGINE_RECIPE_JSON, SFXR_SKID_RECIPE_JSON, SxsAudioBatch,
     SxsAudioEvent, SxsAudioKind,
 };
+
+use crate::fixed_to_f32;
 
 /// Pre-loaded [`SoundId`] for the procedural SxS `sfxr` engine pulse.
 pub const SOUND_ENGINE: SoundId = SoundId(1);
@@ -55,53 +56,48 @@ pub struct SxsAudioBridge {
     pub bump_stop_hash: PcmHash,
 }
 
+fn load_recipe<B: AudioBackend + ?Sized>(
+    backend: &mut B,
+    kind: SxsAudioKind,
+    id: SoundId,
+    json: &str,
+) -> Result<PcmHash, SxsAudioInitError> {
+    let pcm =
+        compile_recipe_json(json).map_err(|source| SxsAudioInitError::Recipe { kind, source })?;
+    backend
+        .load_buffer(id, &pcm)
+        .map_err(|source| SxsAudioInitError::Backend { kind, source })?;
+    Ok(pcm.blake3_hash())
+}
+
 impl SxsAudioBridge {
     /// Compile all 3 `sfxr` JSON recipes deterministically and load them into `backend`.
     pub fn compile_and_load<B: AudioBackend + ?Sized>(
         backend: &mut B,
     ) -> Result<Self, SxsAudioInitError> {
-        let engine_pcm = compile_recipe_json(SFXR_ENGINE_RECIPE_JSON).map_err(|source| {
-            SxsAudioInitError::Recipe {
-                kind: SxsAudioKind::Engine,
-                source,
-            }
-        })?;
-        let skid_pcm = compile_recipe_json(SFXR_SKID_RECIPE_JSON).map_err(|source| {
-            SxsAudioInitError::Recipe {
-                kind: SxsAudioKind::Skid,
-                source,
-            }
-        })?;
-        let bump_pcm = compile_recipe_json(SFXR_BUMP_STOP_RECIPE_JSON).map_err(|source| {
-            SxsAudioInitError::Recipe {
-                kind: SxsAudioKind::BumpStop,
-                source,
-            }
-        })?;
-
-        backend
-            .load_buffer(SOUND_ENGINE, &engine_pcm)
-            .map_err(|source| SxsAudioInitError::Backend {
-                kind: SxsAudioKind::Engine,
-                source,
-            })?;
-        backend
-            .load_buffer(SOUND_SKID, &skid_pcm)
-            .map_err(|source| SxsAudioInitError::Backend {
-                kind: SxsAudioKind::Skid,
-                source,
-            })?;
-        backend
-            .load_buffer(SOUND_BUMP_STOP, &bump_pcm)
-            .map_err(|source| SxsAudioInitError::Backend {
-                kind: SxsAudioKind::BumpStop,
-                source,
-            })?;
+        let engine_hash = load_recipe(
+            backend,
+            SxsAudioKind::Engine,
+            SOUND_ENGINE,
+            SFXR_ENGINE_RECIPE_JSON,
+        )?;
+        let skid_hash = load_recipe(
+            backend,
+            SxsAudioKind::Skid,
+            SOUND_SKID,
+            SFXR_SKID_RECIPE_JSON,
+        )?;
+        let bump_stop_hash = load_recipe(
+            backend,
+            SxsAudioKind::BumpStop,
+            SOUND_BUMP_STOP,
+            SFXR_BUMP_STOP_RECIPE_JSON,
+        )?;
 
         Ok(Self {
-            engine_hash: engine_pcm.blake3_hash(),
-            skid_hash: skid_pcm.blake3_hash(),
-            bump_stop_hash: bump_pcm.blake3_hash(),
+            engine_hash,
+            skid_hash,
+            bump_stop_hash,
         })
     }
 
@@ -122,27 +118,10 @@ impl SxsAudioBridge {
         AudioCommand::Play { sound_id, params }
     }
 
-    /// Dispatch a batch directly into `backend` (strictly one-way, returns `()`).
-    pub fn dispatch_to_backend<B: AudioBackend + ?Sized>(
-        &self,
-        batch: &SxsAudioBatch,
-        backend: &mut B,
-    ) {
-        for event in batch.iter() {
-            backend.submit(self.to_command(event));
-        }
-        backend.flush();
-    }
-
     /// Enqueue a batch into a bounded [`AudioEventSink`] (strictly one-way, returns `()`).
     pub fn dispatch_to_sink(&self, batch: &SxsAudioBatch, sink: &mut AudioEventSink) {
         for event in batch.iter() {
             sink.push(self.to_command(event));
         }
     }
-}
-
-#[inline]
-fn fixed_to_f32(v: Fixed) -> f32 {
-    (v.to_bits() as f32) / (Fixed::SCALE as f32)
 }

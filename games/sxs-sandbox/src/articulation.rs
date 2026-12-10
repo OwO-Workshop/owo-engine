@@ -9,7 +9,7 @@
 //!
 //! Strictly read-only: takes `&SxsWorld` and never mutates simulation state.
 
-use owo_engine_math::{Angle, Fixed, FxQuat, FxVec3, UnitVec3, WorldVec3, atan2_fixed, isqrt_u64};
+use owo_engine_math::{Angle, Fixed, FxQuat, FxVec3, UnitVec3, WorldVec3, atan2_fixed};
 use owo_engine_sim::{SxsConfig, WHEEL_COUNT, WHEEL_FL, WHEEL_FR};
 
 use crate::SxsWorld;
@@ -144,7 +144,7 @@ impl SxsArticulation {
             };
 
             let arm_delta = hub_local.saturating_sub(pivot_local);
-            let arm_len = fixed_vec3_len(arm_delta).max(Fixed::from_bits(64));
+            let arm_len = arm_delta.length().max(Fixed::from_bits(64));
             let arm_dir_local = UnitVec3::from_fx_vec3_or(arm_delta, arm_axis_ref);
             let arm_local_rot = FxQuat::from_rotation_arc(arm_axis_ref, arm_dir_local);
             let arm_mid_local = midpoint_fx(pivot_local, hub_local);
@@ -167,14 +167,11 @@ impl SxsArticulation {
             );
             let coil_delta = hub_local.saturating_sub(upper_tower_local);
             let rest_coil_delta = rest_hub_local.saturating_sub(upper_tower_local);
-            let coilover_length = fixed_vec3_len(coil_delta).max(Fixed::from_bits(64));
-            let rest_coil_length = fixed_vec3_len(rest_coil_delta).max(Fixed::from_bits(64));
-            let coilover_compression_ratio = div_fixed_clamped(
-                coilover_length,
-                rest_coil_length,
-                MIN_COILOVER_RATIO,
-                MAX_COILOVER_RATIO,
-            );
+            let coilover_length = coil_delta.length().max(Fixed::from_bits(64));
+            let rest_coil_length = rest_coil_delta.length().max(Fixed::from_bits(64));
+            let coilover_compression_ratio = coilover_length
+                .saturating_div(rest_coil_length)
+                .clamp(MIN_COILOVER_RATIO, MAX_COILOVER_RATIO);
 
             let coil_dir_local = UnitVec3::from_fx_vec3_or(coil_delta, UnitVec3::Y.neg());
             let coil_local_rot = FxQuat::from_rotation_arc(UnitVec3::Y.neg(), coil_dir_local);
@@ -237,59 +234,9 @@ impl SxsArticulation {
 
 #[inline]
 const fn midpoint_fx(a: FxVec3, b: FxVec3) -> FxVec3 {
-    let mx = ((a.x.to_bits() as i64) + (b.x.to_bits() as i64)) >> 1;
-    let my = ((a.y.to_bits() as i64) + (b.y.to_bits() as i64)) >> 1;
-    let mz = ((a.z.to_bits() as i64) + (b.z.to_bits() as i64)) >> 1;
     FxVec3::new(
-        Fixed::from_bits(saturate_i64_to_i32(mx)),
-        Fixed::from_bits(saturate_i64_to_i32(my)),
-        Fixed::from_bits(saturate_i64_to_i32(mz)),
+        Fixed::from_bits(a.x.to_bits().midpoint(b.x.to_bits())),
+        Fixed::from_bits(a.y.to_bits().midpoint(b.y.to_bits())),
+        Fixed::from_bits(a.z.to_bits().midpoint(b.z.to_bits())),
     )
-}
-
-#[inline]
-const fn fixed_vec3_len(v: FxVec3) -> Fixed {
-    let x = v.x.to_bits().unsigned_abs() as u64;
-    let y = v.y.to_bits().unsigned_abs() as u64;
-    let z = v.z.to_bits().unsigned_abs() as u64;
-    let sq = x
-        .saturating_mul(x)
-        .saturating_add(y.saturating_mul(y))
-        .saturating_add(z.saturating_mul(z));
-    let root = isqrt_u64(sq);
-    let max_i32 = i32::MAX.cast_unsigned();
-    let clamped = if root > max_i32 { max_i32 } else { root };
-    Fixed::from_bits(clamped.cast_signed())
-}
-
-#[inline]
-const fn div_fixed_clamped(num: Fixed, den: Fixed, min: Fixed, max: Fixed) -> Fixed {
-    let d = den.to_bits() as i64;
-    if d <= 0 {
-        return max;
-    }
-    let q = ((num.to_bits() as i64) << Fixed::FRAC_BITS) / d;
-    let lo = min.to_bits() as i64;
-    let hi = max.to_bits() as i64;
-    let clamped = if q < lo {
-        lo
-    } else if q > hi {
-        hi
-    } else {
-        q
-    };
-    Fixed::from_bits(saturate_i64_to_i32(clamped))
-}
-
-#[inline]
-const fn saturate_i64_to_i32(v: i64) -> i32 {
-    let clamped = if v < i32::MIN as i64 {
-        i32::MIN as i64
-    } else if v > i32::MAX as i64 {
-        i32::MAX as i64
-    } else {
-        v
-    };
-    let b = clamped.to_le_bytes();
-    i32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }

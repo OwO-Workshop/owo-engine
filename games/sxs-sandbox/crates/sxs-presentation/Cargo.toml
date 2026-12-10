@@ -11,8 +11,10 @@ publish = false
 owo-engine-audio = { path = "../../../../crates/owo-engine-audio" }
 owo-engine-math = { path = "../../../../crates/owo-engine-math" }
 owo-engine-render = { path = "../../../../crates/owo-engine-render" }
-owo-engine-sim = { path = "../../../../crates/owo-engine-sim" }
 sxs-sandbox = { path = "../.." }
+
+[dev-dependencies]
+owo-engine-sim = { path = "../../../../crates/owo-engine-sim" }
 
 [lints]
 workspace = true

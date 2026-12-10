@@ -36,44 +36,26 @@ impl SxsInput {
     #[inline]
     pub const fn to_phys_input(self, drivetrain: DrivetrainMode) -> PhysSxsInput {
         PhysSxsInput::new(
-            milli_to_fixed_signed(self.throttle),
-            milli_to_fixed_unsigned(self.brake),
-            milli_to_fixed_signed(self.steer),
+            milli_to_fixed(self.throttle, -1_000),
+            milli_to_fixed(self.brake, 0),
+            milli_to_fixed(self.steer, -1_000),
             drivetrain,
             self.handbrake != 0,
         )
     }
 }
 
-/// Convert signed milli-units (`-1000..=1000`) to `I16F16` clamped to `[-1.0, 1.0]`.
+/// Convert milli-units clamped to `[min, 1000]` into `I16F16` via exact integer ratio.
 #[inline]
-const fn milli_to_fixed_signed(milli: i16) -> Fixed {
-    let clamped = if milli < -1_000 {
-        -1_000_i64
+const fn milli_to_fixed(milli: i16, min: i16) -> Fixed {
+    let clamped = if milli < min {
+        min
     } else if milli > 1_000 {
-        1_000_i64
+        1_000
     } else {
-        milli as i64
+        milli
     };
-    let raw = (clamped * (Fixed::SCALE as i64)) / 1_000;
-    let bytes = raw.to_le_bytes();
-    Fixed::from_bits(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-/// Convert non-negative milli-units (`0..=1000`) to `I16F16` clamped to `[0.0, 1.0]`.
-#[inline]
-const fn milli_to_fixed_unsigned(milli: i16) -> Fixed {
-    if milli <= 0 {
-        return Fixed::ZERO;
-    }
-    let clamped = if milli > 1_000 {
-        1_000_i64
-    } else {
-        milli as i64
-    };
-    let raw = (clamped * (Fixed::SCALE as i64)) / 1_000;
-    let bytes = raw.to_le_bytes();
-    Fixed::from_bits(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    Fixed::saturating_from_ratio(clamped as i32, 1_000)
 }
 
 /// 296-byte zero-padding `#[repr(C)]` POD SxS simulation world with [`SimHeader`] at byte offset `0`.
@@ -283,7 +265,7 @@ impl World for SxsWorld {
     }
 }
 
-/// Transparent 256-byte `#[repr(C)]` wrapper enabling [`owo_engine_sim::SimDriver`] to step
+/// Transparent 296-byte `#[repr(C)]` wrapper enabling [`owo_engine_sim::SimDriver`] to step
 /// [`SxsWorld`] against an explicit terrain [`StaticBvh`] and [`SxsConfig`].
 ///
 /// Shares the exact byte representation and `SimHeader` offset (`0`) of [`SxsWorld`], so its

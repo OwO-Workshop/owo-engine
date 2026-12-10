@@ -303,6 +303,23 @@ fn tier2_workspace_manifest_is_isolated_and_host_daemon_free() {
         manifest_dir.join("Cargo.lock").is_file(),
         "games/sxs-sandbox must own its own Cargo.lock"
     );
+    let lock_contents = std::fs::read_to_string(manifest_dir.join("Cargo.lock"))
+        .expect("games/sxs-sandbox/Cargo.lock must be readable");
+    assert!(
+        !lock_contents.contains("owo-engine-daemon"),
+        "games/sxs-sandbox/Cargo.lock must exclude host-only owo-engine-daemon"
+    );
+    let pres_toml = std::fs::read_to_string(
+        manifest_dir
+            .join("crates")
+            .join("sxs-presentation")
+            .join("Cargo.toml"),
+    )
+    .expect("sxs-presentation Cargo.toml must be readable");
+    assert!(
+        !pres_toml.contains("owo-engine-daemon"),
+        "sxs-presentation Cargo.toml must exclude host-only owo-engine-daemon"
+    );
     assert!(
         manifest_dir.join("game.toml").is_file(),
         "games/sxs-sandbox/game.toml must exist on disk"

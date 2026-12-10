@@ -130,6 +130,62 @@ fn tier1_articulation_readout_is_read_only_and_geometry_consistent() {
     }
 }
 
+#[test]
+fn tier1_extreme_config_bounds_and_rear_only_handbrake_skid() {
+    let mut world = SxsWorld::new(WASHBOARD_SEED, WASHBOARD_MAP_HASH);
+    let flat = build_flat_ground_bvh(SurfaceTag::Rock);
+    let bp = DualBroadphase::static_only(&flat);
+    let cfg = SxsConfig::default();
+
+    // Build moderate forward speed on flat ground.
+    for _ in 0..80 {
+        let accel = SxsInput {
+            throttle: 1000,
+            brake: 0,
+            steer: 0,
+            handbrake: 0,
+            input_ref_yaw: Angle::ZERO,
+        };
+        let _ = world.step_on_broadphase(&accel, &cfg, &bp, WorldVec3::ZERO);
+    }
+
+    // Pull handbrake with zero throttle/steer: only rear wheels (RL=2, RR=3) may emit skid events.
+    let mut tracker = SxsAudioTracker::new();
+    let hb_input = SxsInput {
+        throttle: 0,
+        brake: 0,
+        steer: 0,
+        handbrake: 1,
+        input_ref_yaw: Angle::ZERO,
+    };
+    let batch = tracker.observe(&world, &cfg, &hb_input);
+    let skid_wheels: Vec<u8> = batch
+        .iter()
+        .filter(|e| e.kind == SxsAudioKind::Skid)
+        .map(|e| e.wheel_index)
+        .collect();
+    assert!(
+        !skid_wheels.is_empty(),
+        "expected rear handbrake skid events"
+    );
+    for wi in skid_wheels {
+        assert!(
+            usize::from(wi) >= WHEEL_RL,
+            "front wheel {wi} must not emit handbrake skid event"
+        );
+    }
+
+    // Extreme Fixed::MAX / Fixed::MIN SxsConfig values must never panic in articulation or audio.
+    let extreme_cfg = SxsConfig {
+        bump_stop_start: Fixed::MAX,
+        max_compression: Fixed::MIN,
+        rest_length: Fixed::MIN,
+        ..SxsConfig::default()
+    };
+    let _art = SxsArticulation::derive(&world, &extreme_cfg);
+    let _batch = tracker.observe(&world, &extreme_cfg, &hb_input);
+}
+
 // ---------------------------------------------------------------------------
 // Tier 3 (Sim, 2–10 s): Washboard course produces bit-exact deterministic
 // chassis/wheel chain_hash and articulation transforms (plus rewind parity)

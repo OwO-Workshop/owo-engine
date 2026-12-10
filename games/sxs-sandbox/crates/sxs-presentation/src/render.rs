@@ -1,10 +1,11 @@
 //! `RNDR-02` procedural low-poly SxS meshes and read-only `DrawInstance` builder.
 
-use owo_engine_math::Fixed;
 use owo_engine_render::{
     DEFAULT_QUANT_SCALE, DrawInstance, MegaBuffer, MeshHandle, PackedVertex12, RenderError,
 };
 use sxs_sandbox::{ArmKind, PartTransform, SxsArticulation};
+
+use crate::fixed_to_f32;
 
 /// Number of `DrawInstance`s emitted per SxS vehicle:
 /// `1` chassis + `4` suspension arms (`2` front A-arms + `2` rear trailing arms) +
@@ -89,11 +90,6 @@ pub fn build_sxs_draw_instances(
     }
 
     out
-}
-
-#[inline]
-fn fixed_to_f32(v: Fixed) -> f32 {
-    (v.to_bits() as f32) / (Fixed::SCALE as f32)
 }
 
 #[inline]
@@ -263,13 +259,56 @@ fn build_wheel_mesh(
         for i in 0..SIDES {
             let i0 = rim_start + u16::try_from(i).expect("side fits u16");
             let i1 = rim_start + u16::try_from((i + 1) % SIDES).expect("side fits u16");
+            // Rim advances in (sin θ, cos θ), so (v(i0) - c) × (v(i1) - c) points -X.
             if x_sign > 0.0 {
-                indices.extend_from_slice(&[center_idx, i0, i1]);
-            } else {
                 indices.extend_from_slice(&[center_idx, i1, i0]);
+            } else {
+                indices.extend_from_slice(&[center_idx, i0, i1]);
             }
         }
     }
 
     (verts, indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use owo_engine_render::decode_octahedral_i8;
+
+    use super::*;
+
+    fn assert_outward_ccw_winding(verts: &[PackedVertex12], indices: &[u16], label: &str) {
+        let (tris, rem) = indices.as_chunks::<3>();
+        assert!(
+            rem.is_empty(),
+            "{label}: index count must be a multiple of 3"
+        );
+        for (tri_idx, tri) in tris.iter().enumerate() {
+            let v0 = verts[usize::from(tri[0])].unpack_pos(DEFAULT_QUANT_SCALE);
+            let v1 = verts[usize::from(tri[1])].unpack_pos(DEFAULT_QUANT_SCALE);
+            let v2 = verts[usize::from(tri[2])].unpack_pos(DEFAULT_QUANT_SCALE);
+            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+            let cross = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let n = decode_octahedral_i8(verts[usize::from(tri[0])].normal_oct);
+            let dot = cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2];
+            assert!(
+                dot > 0.0,
+                "{label} triangle {tri_idx} has inward/degenerate winding (dot={dot})"
+            );
+        }
+    }
+
+    #[test]
+    fn procedural_box_and_wheel_meshes_have_outward_ccw_winding() {
+        let (box_v, box_i) = build_box_mesh([0.95, 0.55, 1.60], PALETTE_CHASSIS);
+        assert_outward_ccw_winding(&box_v, &box_i, "box");
+
+        let (wheel_v, wheel_i) = build_wheel_mesh(0.40, 0.16, PALETTE_WHEEL);
+        assert_outward_ccw_winding(&wheel_v, &wheel_i, "wheel");
+    }
 }

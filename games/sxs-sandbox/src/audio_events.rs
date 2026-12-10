@@ -237,7 +237,10 @@ impl SxsAudioTracker {
             .saturating_abs()
             .saturating_add(vel.z.saturating_abs());
         let bump_start_bits = config.bump_stop_start.to_bits();
-        let max_comp_bits = config.max_compression.to_bits().max(bump_start_bits + 1);
+        let max_comp_bits = config
+            .max_compression
+            .to_bits()
+            .max(bump_start_bits.saturating_add(1));
 
         // 2. Per-wheel bump-stop impacts & tire skids.
         for wi in 0..WHEEL_COUNT {
@@ -276,8 +279,10 @@ impl SxsAudioTracker {
                 self.skid_cooldown[wi] -= 1;
             } else if w.grounded != 0 {
                 let wheel_omega = Fixed::from_bits(w.angular_velocity).saturating_abs();
-                let handbrake_skid =
-                    input.handbrake != 0 && chassis_speed_l1 > SKID_SPEED_THRESHOLD;
+                // PHYS-05 applies the handbrake strictly to the rear axle (RL, RR).
+                let handbrake_skid = wi >= WHEEL_RL
+                    && input.handbrake != 0
+                    && chassis_speed_l1 > SKID_SPEED_THRESHOLD;
                 let spin_skid = wheel_omega > SKID_OMEGA_THRESHOLD
                     && (i32::from(input.steer.unsigned_abs()) > 250
                         || input.brake > 300
