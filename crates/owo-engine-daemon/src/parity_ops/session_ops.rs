@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::control::{DaemonState, to_object_map};
 use crate::engine_ops::{req_str, resolve_artifact};
 use crate::limits::lock_unpoisoned;
+use crate::logging::{LogLevel, fields, log_state_event};
 
 // ---------------------------------------------------------------------------
 // GAP-06: Active-Scene PIE Control
@@ -106,6 +107,19 @@ pub(crate) fn op_pie_control(
     if let Some(ch) = pie.chain_hash() {
         out.insert("chain_hash".into(), Value::String(hex_encode_32(&ch)));
     }
+    if action != "status" {
+        let lvl = match action {
+            "step_forward" | "step_backward" => LogLevel::Debug,
+            _ => LogLevel::Info,
+        };
+        log_state_event(
+            state,
+            lvl,
+            "engine::pie",
+            &format!("pie.{action}"),
+            fields(&[("tick", json!(pie.tick()))]),
+        );
+    }
     Ok(out)
 }
 
@@ -181,6 +195,16 @@ pub(crate) fn op_replay_scrub(
                 Value::String(hex_encode_32(&scrubber.chain_hash())),
             );
             *slot = Some(scrubber);
+            log_state_event(
+                state,
+                LogLevel::Info,
+                "engine::replay",
+                "replay.scrub_loaded",
+                fields(&[
+                    ("ticks", json!(ticks)),
+                    ("tick_rate_hz", json!(tick_rate_hz)),
+                ]),
+            );
             Ok(out)
         }
         "seek" => {
@@ -212,6 +236,16 @@ pub(crate) fn op_replay_scrub(
             out.insert(
                 "chain_hash".into(),
                 Value::String(hex_encode_32(&res.chain_hash)),
+            );
+            log_state_event(
+                state,
+                LogLevel::Debug,
+                "engine::replay",
+                "replay.scrub_seeked",
+                fields(&[
+                    ("tick", json!(res.tick)),
+                    ("ticks_replayed", json!(res.ticks_replayed)),
+                ]),
             );
             Ok(out)
         }
@@ -251,6 +285,16 @@ pub(crate) fn op_replay_scrub(
             out.insert(
                 "frame_bytes".into(),
                 Value::from(baked_input_to_le_bytes(new_input).len() as u64),
+            );
+            log_state_event(
+                state,
+                LogLevel::Info,
+                "engine::replay",
+                "replay.scrub_edited",
+                fields(&[
+                    ("edited_tick_index", json!(rep.edited_tick_index)),
+                    ("total_ticks", json!(rep.total_ticks)),
+                ]),
             );
             Ok(out)
         }
@@ -502,7 +546,15 @@ pub(crate) fn op_viewport_pick(
     let hit = raycast_pick_scene(bus.scene(), &ray);
 
     let mut out = Map::new();
-    out.insert("matched".into(), Value::Bool(hit.is_some()));
+    let matched = hit.is_some();
+    out.insert("matched".into(), Value::Bool(matched));
+    log_state_event(
+        state,
+        LogLevel::Debug,
+        "engine::viewport",
+        "viewport.pick",
+        fields(&[("matched", json!(matched))]),
+    );
     out.insert(
         "hit".into(),
         match hit {

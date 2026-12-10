@@ -22,7 +22,11 @@ pub mod engine_ops;
 #[cfg(unix)]
 pub mod jobs;
 #[cfg(unix)]
+pub mod logging;
+#[cfg(unix)]
 pub mod mcp;
+#[cfg(unix)]
+pub(crate) mod owod_bridge;
 #[cfg(unix)]
 pub mod parity_ops;
 #[cfg(unix)]

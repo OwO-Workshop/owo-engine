@@ -7,21 +7,21 @@
 //! - Live `<= 4 KiB` metadata-only `engine.play.tick` event streaming for `owo ui engine` mirroring.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Mutex, mpsc};
 
 use owo_ctl::{ErrorCode, ErrorObject};
 use owo_engine_sim::{
     CORE_PARITY_MAP_HASH, CORE_PARITY_SEED, CORE_PARITY_TICK_RATE_HZ, CoreParityInput,
-    CoreParityWorld, InputSnapshot, SimDriver, SnapshotRing, Tape, TapeBuilder,
-    encode_tape_fragment, hex_decode_32, hex_encode_32,
+    CoreParityWorld, InputSnapshot, SimDriver, SnapshotRing, Tape, TapeBuilder, hex_decode_32,
+    hex_encode_32,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::control::DaemonState;
-use crate::engine_ops::{capture_viewport_artifact, resolve_scoped_artifact, write_artifact_bytes};
-use crate::limits::{bytes_digest_hex, lock_unpoisoned, validate_event_payload};
+use crate::engine_ops::{capture_viewport_artifact, export_tape_payload, resolve_scoped_artifact};
+use crate::limits::{lock_unpoisoned, validate_event_payload};
+use crate::logging::{LogContext, LogLevel, OwoLogger, emit_with_logger, fields, log_play_event};
 
 /// Canonical `owo-ctl/v1` event topic for live play session mirroring in `owo ui engine`.
 pub const PLAY_EVENT_TOPIC: &str = "engine.play.tick";
@@ -37,9 +37,6 @@ pub const MAX_ACT_TICKS: u64 = 10_000;
 
 /// Maximum snapshot ring capacity per play session.
 pub const MAX_SNAPSHOT_CAPACITY: usize = 4_096;
-
-/// Maximum base64url inline `.tape` string length returned in `play_observe` responses.
-const MAX_INLINE_TAPE_B64_BYTES: usize = 196_608;
 
 /// Minimum allowed signed stick axis value (`-32767`, symmetric around `0`).
 pub const MIN_AXIS_VALUE: i64 = -32_767;
@@ -154,6 +151,18 @@ pub enum PlayEventKind {
     SessionClosed,
 }
 
+impl PlayEventKind {
+    const fn as_slug(self) -> &'static str {
+        match self {
+            Self::SessionStarted => "session_started",
+            Self::TickAdvanced => "tick_advanced",
+            Self::SessionRewound => "session_rewound",
+            Self::TapeExported => "tape_exported",
+            Self::SessionClosed => "session_closed",
+        }
+    }
+}
+
 /// Bounded (`<= 4 KiB`), secret-free `engine.play.tick` broadcast envelope for live mirroring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayEventEnvelope {
@@ -262,8 +271,10 @@ struct PlayStoreInner {
 }
 
 impl PlayStoreInner {
+    #[allow(clippy::too_many_arguments)]
     fn emit_event(
         &mut self,
+        logger: Option<&OwoLogger>,
         session_id: &str,
         kind: PlayEventKind,
         tick: u64,
@@ -272,14 +283,16 @@ impl PlayStoreInner {
         detail: Option<String>,
     ) -> Result<u64, ErrorObject> {
         let seq = self.next_event_seq.saturating_add(1);
+        let state_hex = hex_encode_32(&state_hash);
+        let chain_hex = hex_encode_32(&chain_hash);
         let env = PlayEventEnvelope {
             topic: PLAY_EVENT_TOPIC.to_owned(),
             seq,
             session_id: session_id.to_owned(),
             kind,
             tick,
-            state_hash: hex_encode_32(&state_hash),
-            chain_hash: hex_encode_32(&chain_hash),
+            state_hash: state_hex.clone(),
+            chain_hash: chain_hex.clone(),
             detail,
         };
         // Validate <= 4 KiB & zero-secret guard before committing sequence or broadcasting.
@@ -291,6 +304,14 @@ impl PlayStoreInner {
                 Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
                 Err(mpsc::TrySendError::Disconnected(_)) => false,
             });
+        log_play_event(
+            logger,
+            session_id,
+            kind.as_slug(),
+            tick,
+            &state_hex,
+            &chain_hex,
+        );
 
         Ok(seq)
     }
@@ -326,10 +347,15 @@ impl PlaySessionStore {
 
     /// Closes and drops all active play sessions (invoked on clean daemon shutdown).
     pub fn close_all(&self) {
+        self.close_all_with_logger(None);
+    }
+
+    pub(crate) fn close_all_with_logger(&self, logger: Option<&OwoLogger>) {
         let mut guard = lock_unpoisoned(&self.inner);
         let drained = std::mem::take(&mut guard.sessions);
         for (id, s) in drained {
             if let Err(err) = guard.emit_event(
+                logger,
                 &id,
                 PlayEventKind::SessionClosed,
                 s.driver.tick_count(),
@@ -337,7 +363,17 @@ impl PlaySessionStore {
                 s.driver.chain_hash(),
                 Some("daemon_shutdown".into()),
             ) {
-                eprintln!("owo-engined: SessionClosed emit failed for {id}: {err:?}");
+                emit_with_logger(
+                    logger,
+                    LogLevel::Warn,
+                    "engine::play",
+                    "play.session_close_emit_failed",
+                    LogContext {
+                        session_id: Some(&id),
+                        request_id: None,
+                    },
+                    fields(&[("error", json!(err.message))]),
+                );
             }
         }
     }
@@ -423,7 +459,9 @@ pub(crate) fn op_play_session_start(
     let next_seq = guard.next_session_seq.saturating_add(1);
     let session_id = format!("play_{next_seq:08x}");
 
+    let logger = state.logger_snapshot();
     let event_seq = guard.emit_event(
+        logger.as_deref(),
         &session_id,
         PlayEventKind::SessionStarted,
         0,
@@ -560,10 +598,12 @@ pub(crate) fn op_play_observe(
 
     // Phase 3: emit tape_exported and/or close session cleanly (guarding against concurrent close).
     let mut event_seq = 0u64;
+    let logger = state.logger_snapshot();
     {
         let mut guard = lock_unpoisoned(&state.play_sessions.inner);
         if let Some(rel) = exported_rel {
             event_seq = guard.emit_event(
+                logger.as_deref(),
                 session_id,
                 PlayEventKind::TapeExported,
                 tick,
@@ -574,6 +614,7 @@ pub(crate) fn op_play_observe(
         }
         if close && let Some(removed) = guard.sessions.remove(session_id) {
             event_seq = guard.emit_event(
+                logger.as_deref(),
                 session_id,
                 PlayEventKind::SessionClosed,
                 removed.driver.tick_count(),
@@ -717,7 +758,9 @@ pub(crate) fn op_play_act(
     let chain_hash = session.driver.chain_hash();
     let branch_count = session.branch_count;
 
+    let logger = state.logger_snapshot();
     let event_seq = guard.emit_event(
+        logger.as_deref(),
         session_id,
         PlayEventKind::TickAdvanced,
         to_tick,
@@ -872,7 +915,9 @@ pub(crate) fn op_play_rewind(
             None
         };
 
+        let logger = state.logger_snapshot();
         let event_seq = guard.emit_event(
+            logger.as_deref(),
             session_id,
             PlayEventKind::SessionRewound,
             target_tick,
@@ -918,8 +963,10 @@ pub(crate) fn op_play_rewind(
         let dest_pair = resolved_tape_dest.as_ref().map(|(r, p)| (*r, p.as_path()));
         let export_info = export_tape_payload(&tape, dest_pair, false, state_hash, chain_hash)?;
         if let Some((rel, _)) = resolved_tape_dest {
+            let logger = state.logger_snapshot();
             let mut guard = lock_unpoisoned(&state.play_sessions.inner);
             event_seq = guard.emit_event(
+                logger.as_deref(),
                 session_id,
                 PlayEventKind::TapeExported,
                 to_tick,
@@ -933,55 +980,6 @@ pub(crate) fn op_play_rewind(
     out.insert("event_seq".into(), Value::from(event_seq));
 
     Ok(out)
-}
-
-fn export_tape_payload(
-    tape: &Tape,
-    dest_pair: Option<(&str, &Path)>,
-    include_tape_b64: bool,
-    state_hash: [u8; 32],
-    chain_hash: [u8; 32],
-) -> Result<Value, ErrorObject> {
-    let encoded = tape.encode().map_err(|err| {
-        ErrorObject::new(
-            ErrorCode::InternalError,
-            format!("ghost .tape encode failed: {err}"),
-        )
-    })?;
-    let digest = bytes_digest_hex(&encoded);
-
-    let mut info = Map::from_iter([
-        ("ticks".into(), Value::from(tape.header().total_ticks)),
-        ("tape_bytes".into(), Value::from(encoded.len() as u64)),
-        ("digest".into(), Value::String(digest)),
-        ("state_hash".into(), hex_encode_32(&state_hash).into()),
-        ("chain_hash".into(), hex_encode_32(&chain_hash).into()),
-    ]);
-
-    if let Some((rel, dest)) = dest_pair {
-        write_artifact_bytes(dest, &encoded, 0o600)?;
-        info.insert("output_path".into(), Value::String(rel.to_owned()));
-    }
-    if include_tape_b64 {
-        let frag = encode_tape_fragment(tape).map_err(|err| {
-            ErrorObject::new(
-                ErrorCode::InternalError,
-                format!("ghost .tape base64url encode failed: {err}"),
-            )
-        })?;
-        if frag.len() > MAX_INLINE_TAPE_B64_BYTES {
-            return Err(ErrorObject::new(
-                ErrorCode::FrameTooLarge,
-                format!(
-                    "inline tape_b64 length {} exceeds limit {MAX_INLINE_TAPE_B64_BYTES}; use export_tape_path instead",
-                    frag.len()
-                ),
-            ));
-        }
-        info.insert("tape_b64".into(), Value::String(frag));
-    }
-
-    Ok(Value::Object(info))
 }
 
 fn req_session_id(args: &Map<String, Value>) -> Result<&str, ErrorObject> {

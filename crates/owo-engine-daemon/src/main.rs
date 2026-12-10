@@ -13,11 +13,13 @@ fn main() -> std::process::ExitCode {
     use owo_ctl::{PeerAuthPolicy, resolve_socket_path, validate_socket_path};
     use owo_engine_daemon::config::EngineConfig;
     use owo_engine_daemon::control::{DAEMON_VERSION, DaemonOptions, DaemonServer};
+    use owo_engine_daemon::logging::{self, LogLevel};
     use owo_engine_daemon::mcp::McpPolicy;
     use owo_engine_daemon::paths::{
         default_config_path, default_mcp_policy_path, reject_traversal_or_control,
         resolve_direct_socket_path,
     };
+    use serde_json::json;
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.first().map(String::as_str) == Some("cli") {
@@ -198,6 +200,8 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    let _ = logging::init_global_engine_logger(None, None);
+
     let options = DaemonOptions {
         config,
         mcp_policy,
@@ -210,6 +214,15 @@ fn main() -> std::process::ExitCode {
     let server = match DaemonServer::bind(options) {
         Ok(s) => s,
         Err(err) => {
+            logging::log_event(
+                LogLevel::Error,
+                "engine::main",
+                "daemon.bind_failed",
+                logging::fields(&[
+                    ("code", json!(err.code())),
+                    ("error", json!(err.to_string())),
+                ]),
+            );
             eprintln!("error [{}]: {err}", err.code());
             return ExitCode::FAILURE;
         }
@@ -217,6 +230,15 @@ fn main() -> std::process::ExitCode {
     server.state().set_config_path(cfg_path);
 
     if let Err(err) = server.run() {
+        logging::log_event(
+            LogLevel::Error,
+            "engine::main",
+            "daemon.run_failed",
+            logging::fields(&[
+                ("code", json!(err.code())),
+                ("error", json!(err.to_string())),
+            ]),
+        );
         eprintln!("error [{}]: {err}", err.code());
         return ExitCode::FAILURE;
     }

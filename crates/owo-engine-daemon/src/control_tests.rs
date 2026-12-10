@@ -1,5 +1,5 @@
 use super::*;
-use owo_ctl::{ProtocolVersion, negotiate_hello};
+use owo_ctl::{ClientIdentity, HelloParams, PeerRole, ProtocolVersion, negotiate_hello};
 
 static TEST_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -24,6 +24,8 @@ fn test_state() -> TestStateGuard {
     let state = DaemonState {
         config: Mutex::new(cfg),
         config_path: Mutex::new(None),
+        owo_config_path: Mutex::new(None),
+        logger: Mutex::new(None),
         mcp_policy: Mutex::new(McpPolicy::default()),
         dirs,
         control_socket_path: base.join("control.sock"),

@@ -170,3 +170,63 @@ pub(crate) fn write_artifact_bytes(
         .map_err(|err| ErrorObject::new(ErrorCode::InternalError, err.to_string()))?;
     Ok(())
 }
+
+/// Maximum base64url inline `.tape` string length returned in `play_observe` responses.
+const MAX_INLINE_TAPE_B64_BYTES: usize = 196_608;
+
+/// Encodes a deterministic ghost `.tape`, optionally writes it to a scoped artifact path
+/// (`0600`, non-symlink), and/or embeds a bounded base64url fragment.
+pub(crate) fn export_tape_payload(
+    tape: &owo_engine_sim::Tape,
+    dest_pair: Option<(&str, &Path)>,
+    include_tape_b64: bool,
+    state_hash: [u8; 32],
+    chain_hash: [u8; 32],
+) -> Result<Value, ErrorObject> {
+    let encoded = tape.encode().map_err(|err| {
+        ErrorObject::new(
+            ErrorCode::InternalError,
+            format!("ghost .tape encode failed: {err}"),
+        )
+    })?;
+    let digest = crate::limits::bytes_digest_hex(&encoded);
+
+    let mut info = Map::from_iter([
+        ("ticks".into(), Value::from(tape.header().total_ticks)),
+        ("tape_bytes".into(), Value::from(encoded.len() as u64)),
+        ("digest".into(), Value::String(digest)),
+        (
+            "state_hash".into(),
+            owo_engine_sim::hex_encode_32(&state_hash).into(),
+        ),
+        (
+            "chain_hash".into(),
+            owo_engine_sim::hex_encode_32(&chain_hash).into(),
+        ),
+    ]);
+
+    if let Some((rel, dest)) = dest_pair {
+        write_artifact_bytes(dest, &encoded, 0o600)?;
+        info.insert("output_path".into(), Value::String(rel.to_owned()));
+    }
+    if include_tape_b64 {
+        let frag = owo_engine_sim::encode_tape_fragment(tape).map_err(|err| {
+            ErrorObject::new(
+                ErrorCode::InternalError,
+                format!("ghost .tape base64url encode failed: {err}"),
+            )
+        })?;
+        if frag.len() > MAX_INLINE_TAPE_B64_BYTES {
+            return Err(ErrorObject::new(
+                ErrorCode::FrameTooLarge,
+                format!(
+                    "inline tape_b64 length {} exceeds limit {MAX_INLINE_TAPE_B64_BYTES}; use export_tape_path instead",
+                    frag.len()
+                ),
+            ));
+        }
+        info.insert("tape_b64".into(), Value::String(frag));
+    }
+
+    Ok(Value::Object(info))
+}

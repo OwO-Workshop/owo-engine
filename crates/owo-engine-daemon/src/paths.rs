@@ -200,6 +200,11 @@ pub fn default_mcp_policy_path(home: Option<&Path>) -> Result<PathBuf, DaemonErr
     resolve_tilde_path("~/.config/owo/mcp-policy.toml", home)
 }
 
+/// Resolves the default `~/.config/owo/owo.toml` hub configuration path.
+pub fn default_owo_config_path(home: Option<&Path>) -> Result<PathBuf, DaemonError> {
+    resolve_tilde_path("~/.config/owo/owo.toml", home)
+}
+
 /// Reads a private TOML configuration file (`engine.toml` or `mcp-policy.toml`) fail-closed:
 /// rejects traversal/control bytes, symlinks, non-regular files, TOCTOU `dev`/`ino` swaps,
 /// group/world permission bits (`mode & 0o077 != 0`), oversized files (`> MAX_CONFIG_BYTES`),
@@ -288,4 +293,48 @@ pub(crate) fn validate_workspace_root(workspace_root: &Path) -> Result<PathBuf, 
             err,
         )
     })
+}
+
+/// Validates all `path` and `*_path` string arguments recursively against `DataPlaneDirs`.
+pub(crate) fn validate_argument_paths_map(
+    args: &serde_json::Map<String, serde_json::Value>,
+    dirs: &DataPlaneDirs,
+) -> Result<(), owo_ctl::ErrorObject> {
+    for (key, value) in args {
+        match value {
+            serde_json::Value::String(s) if key == "path" || key.ends_with("_path") => {
+                let p = Path::new(s);
+                if let Err(err) = reject_traversal_or_control(p) {
+                    return Err(owo_ctl::ErrorObject::new(
+                        owo_ctl::ErrorCode::InvalidParams,
+                        err.to_string(),
+                    ));
+                }
+                if let Err(err) = dirs.resolve_artifact_path(p) {
+                    return Err(owo_ctl::ErrorObject::new(
+                        owo_ctl::ErrorCode::InvalidParams,
+                        err.to_string(),
+                    ));
+                }
+            }
+            serde_json::Value::Object(nested) => validate_argument_paths_map(nested, dirs)?,
+            serde_json::Value::Array(items) => validate_argument_paths_array(items, dirs)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_argument_paths_array(
+    items: &[serde_json::Value],
+    dirs: &DataPlaneDirs,
+) -> Result<(), owo_ctl::ErrorObject> {
+    for item in items {
+        match item {
+            serde_json::Value::Object(nested) => validate_argument_paths_map(nested, dirs)?,
+            serde_json::Value::Array(inner) => validate_argument_paths_array(inner, dirs)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
