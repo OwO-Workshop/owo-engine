@@ -60,6 +60,11 @@ pub(crate) fn execute_engine_command(
         "engine.baseline_update" => op_baseline_update(args, state, approved_id),
         "engine.build_publish_wasm" => op_build_publish_wasm(args, state, approved_id),
         "engine.config_write" => op_config_write(args, state, approved_id),
+        // CTRL-04: First-Class Agent Play Surface
+        "engine.play_session_start" => crate::play::op_play_session_start(args, state),
+        "engine.play_observe" => crate::play::op_play_observe(args, state),
+        "engine.play_act" => crate::play::op_play_act(args, state),
+        "engine.play_rewind" => crate::play::op_play_rewind(args, state),
         other => Err(ErrorObject::new(
             ErrorCode::MethodNotFound,
             format!("unknown engine command `{other}`"),
@@ -466,11 +471,21 @@ fn op_viewport_capture(
         .get("output_path")
         .and_then(Value::as_str)
         .unwrap_or("captures/viewport.png");
-    let backend_pref = match args
+    let backend = args
         .get("backend")
         .and_then(Value::as_str)
-        .unwrap_or("auto")
-    {
+        .unwrap_or("auto");
+    capture_viewport_artifact(width, height, rel_out, backend, state)
+}
+
+pub(crate) fn capture_viewport_artifact(
+    width: u32,
+    height: u32,
+    rel_out: &str,
+    backend: &str,
+    state: &DaemonState,
+) -> Result<Map<String, Value>, ErrorObject> {
+    let backend_pref = match backend {
         "metal" => HeadlessBackend::Metal,
         "vulkan" => HeadlessBackend::Vulkan,
         "fallback" => HeadlessBackend::Fallback,
@@ -1126,7 +1141,7 @@ fn resolve_artifact(dirs: &DataPlaneDirs, rel: &str) -> Result<PathBuf, ErrorObj
 
 /// Resolves a write target strictly inside `dirs.artifacts/<scope_dir>/...` (Pillar 5 tier
 /// confinement: prevents Tier-1/Tier-2 tools from overwriting Tier-3 `baselines/` or `config/`).
-fn resolve_scoped_artifact(
+pub(crate) fn resolve_scoped_artifact(
     dirs: &DataPlaneDirs,
     rel: &str,
     scope_dir: &str,
@@ -1193,7 +1208,11 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, ErrorObjec
     })
 }
 
-fn write_artifact_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ErrorObject> {
+pub(crate) fn write_artifact_bytes(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), ErrorObject> {
     if let Some(parent) = path.parent() {
         DirBuilder::new()
             .recursive(true)

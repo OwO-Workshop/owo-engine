@@ -42,6 +42,7 @@ use crate::limits::{
     validate_event_payload, validate_no_secrets_map,
 };
 use crate::paths::{DataPlaneDirs, reject_traversal_or_control};
+use crate::play::PlaySessionStore;
 
 /// Daemon version string reported in `hello`, `register`, and `engine.version`.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -68,6 +69,7 @@ pub struct DaemonState {
     pub job_pool: Arc<JobPool>,
     pub editor_bus: Mutex<EditorBus>,
     pub approvals: ApprovalStore,
+    pub play_sessions: PlaySessionStore,
     config_generation: AtomicU64,
     next_session_seq: AtomicU64,
 }
@@ -142,6 +144,7 @@ impl DaemonServer {
             job_pool,
             editor_bus: Mutex::new(EditorBus::new(SceneIr::new("default", 0))),
             approvals: ApprovalStore::new(),
+            play_sessions: PlaySessionStore::new(),
             config_generation: AtomicU64::new(1),
             next_session_seq: AtomicU64::new(0),
         });
@@ -253,6 +256,7 @@ impl DaemonServer {
         if let Some(handle) = bridge_handle {
             let _ = handle.join();
         }
+        self.state.play_sessions.close_all();
         self.state.job_pool.shutdown();
         Ok(())
     }
@@ -656,18 +660,6 @@ fn handle_command_invoke(
         }
         active if tool_spec.is_some() => {
             execute_engine_command(active, &parsed.arguments, state, approved_id.as_deref())?
-        }
-        // shortcut: PLAY-01 session commands return Unavailable until their session runtime wires in.
-        known
-            if engine_ability_manifest()
-                .commands
-                .iter()
-                .any(|spec| spec.name == known) =>
-        {
-            return Err(ErrorObject::new(
-                ErrorCode::Unavailable,
-                format!("command `{known}` is registered but not yet active in this daemon build"),
-            ));
         }
         unknown => {
             return Err(ErrorObject::new(

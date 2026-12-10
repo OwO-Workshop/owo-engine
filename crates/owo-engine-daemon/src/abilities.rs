@@ -12,6 +12,7 @@ pub const ENGINE_SERVICE_ID: &str = "engine";
 pub enum ArgType {
     String { min_len: usize, max_len: usize },
     Uint { min: u64, max: u64 },
+    Int { min: i64, max: i64 },
     Bool,
     JsonObject,
 }
@@ -71,6 +72,11 @@ impl EngineToolSpec {
                     prop.insert("maxLength".into(), Value::from(max_len as u64));
                 }
                 ArgType::Uint { min, max } => {
+                    prop.insert("type".into(), Value::String("integer".into()));
+                    prop.insert("minimum".into(), Value::from(min));
+                    prop.insert("maximum".into(), Value::from(max));
+                }
+                ArgType::Int { min, max } => {
                     prop.insert("type".into(), Value::String("integer".into()));
                     prop.insert("minimum".into(), Value::from(min));
                     prop.insert("maximum".into(), Value::from(max));
@@ -704,7 +710,221 @@ const ARGS_CONFIG_WRITE: &[ArgSpec] = &[
     },
 ];
 
-/// Complete 1:1 registry of all CTRL-03 MCP/CLI tools + core daemon control commands.
+const ARGS_PLAY_SESSION_START: &[ArgSpec] = &[
+    ArgSpec {
+        key: "seed",
+        cli_flag: "seed",
+        description: "Deterministic 64-bit world seed (defaults to CORE_PARITY_SEED).",
+        arg_type: ArgType::Uint {
+            min: 0,
+            max: u64::MAX,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "tick_rate_hz",
+        cli_flag: "tick-rate-hz",
+        description: "Fixed simulation tick rate in Hz (15..=240, default 60).",
+        arg_type: ArgType::Uint { min: 15, max: 240 },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "map_hash",
+        cli_flag: "map-hash",
+        description: "Optional 64-hex map digest (defaults to CORE_PARITY_MAP_HASH).",
+        arg_type: ArgType::String {
+            min_len: 64,
+            max_len: 64,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "snapshot_capacity",
+        cli_flag: "snapshot-capacity",
+        description: "Bounded SnapshotRing capacity in ticks (1..=4096, default config snapshot_ring_len).",
+        arg_type: ArgType::Uint { min: 1, max: 4096 },
+        required: false,
+        allowed_values: None,
+    },
+];
+
+const ARGS_PLAY_OBSERVE: &[ArgSpec] = &[
+    ArgSpec {
+        key: "session_id",
+        cli_flag: "session-id",
+        description: "Active play session identifier returned by play_session_start.",
+        arg_type: ArgType::String {
+            min_len: 1,
+            max_len: 64,
+        },
+        required: true,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "capture_viewport",
+        cli_flag: "capture-viewport",
+        description: "When true, render a deterministic offscreen viewport capture PNG.",
+        arg_type: ArgType::Bool,
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "export_tape_path",
+        cli_flag: "export-tape-path",
+        description: "Optional relative ghost .tape output path inside artifacts/tapes/.",
+        arg_type: ArgType::String {
+            min_len: 1,
+            max_len: 256,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "include_tape_b64",
+        cli_flag: "include-tape-b64",
+        description: "When true, include inline base64url ghost .tape payload.",
+        arg_type: ArgType::Bool,
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "close",
+        cli_flag: "close",
+        description: "When true, cleanly tear down the play session after observing.",
+        arg_type: ArgType::Bool,
+        required: false,
+        allowed_values: None,
+    },
+];
+
+const ARGS_PLAY_ACT: &[ArgSpec] = &[
+    ArgSpec {
+        key: "session_id",
+        cli_flag: "session-id",
+        description: "Active play session identifier returned by play_session_start.",
+        arg_type: ArgType::String {
+            min_len: 1,
+            max_len: 64,
+        },
+        required: true,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "buttons",
+        cli_flag: "buttons",
+        description: "Canonical InputSnapshot 32-bit button bitmask (0..=4294967295).",
+        arg_type: ArgType::Uint {
+            min: 0,
+            max: u32::MAX as u64,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "move_x",
+        cli_flag: "move-x",
+        description: "Canonical InputSnapshot lateral axis (-32767..=32767).",
+        arg_type: ArgType::Int {
+            min: -32_767,
+            max: 32_767,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "move_z",
+        cli_flag: "move-z",
+        description: "Canonical InputSnapshot forward/back axis (-32767..=32767).",
+        arg_type: ArgType::Int {
+            min: -32_767,
+            max: 32_767,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "ticks",
+        cli_flag: "ticks",
+        description: "Number of deterministic ticks to hold this InputSnapshot (1..=10000, default 1).",
+        arg_type: ArgType::Uint {
+            min: 1,
+            max: 10_000,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "expected_tick",
+        cli_flag: "expected-tick",
+        description: "Optional expected current tick guard; rejects out-of-order act calls.",
+        arg_type: ArgType::Uint {
+            min: 0,
+            max: 100_000,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "input",
+        cli_flag: "input",
+        description: "Optional canonical InputSnapshot JSON object {buttons, move_x, move_z}.",
+        arg_type: ArgType::JsonObject,
+        required: false,
+        allowed_values: None,
+    },
+];
+
+const ARGS_PLAY_REWIND: &[ArgSpec] = &[
+    ArgSpec {
+        key: "session_id",
+        cli_flag: "session-id",
+        description: "Active play session identifier returned by play_session_start.",
+        arg_type: ArgType::String {
+            min_len: 1,
+            max_len: 64,
+        },
+        required: true,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "target_tick",
+        cli_flag: "target-tick",
+        description: "Exact target tick to restore from SnapshotRing (mutually exclusive with ticks_back).",
+        arg_type: ArgType::Uint {
+            min: 0,
+            max: 100_000,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "ticks_back",
+        cli_flag: "ticks-back",
+        description: "Relative ticks to rewind from current tick (mutually exclusive with target_tick).",
+        arg_type: ArgType::Uint {
+            min: 1,
+            max: 100_000,
+        },
+        required: false,
+        allowed_values: None,
+    },
+    ArgSpec {
+        key: "export_tape_path",
+        cli_flag: "export-tape-path",
+        description: "Optional relative ghost .tape output path inside artifacts/tapes/ after rewind.",
+        arg_type: ArgType::String {
+            min_len: 1,
+            max_len: 256,
+        },
+        required: false,
+        allowed_values: None,
+    },
+];
+
+/// Complete 1:1 registry of all CTRL-03/CTRL-04 MCP/CLI tools + core daemon control commands.
 pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
     // Core daemon control-plane commands
     EngineToolSpec {
@@ -900,6 +1120,47 @@ pub const ENGINE_TOOL_SPECS: &[EngineToolSpec] = &[
         requires_approval: true,
         args: ARGS_CONFIG_WRITE,
     },
+    // Pillar 5 Tier 1: Read-Only / Session (4 CTRL-04 Agent Play tools)
+    EngineToolSpec {
+        command: "engine.play_session_start",
+        mcp_name: "owo_engine_play_session_start",
+        cli_group: "play",
+        cli_verb: "start",
+        description: "Start a live-watchable deterministic play session.",
+        risk_tier: RiskTier::ReadOnly,
+        requires_approval: false,
+        args: ARGS_PLAY_SESSION_START,
+    },
+    EngineToolSpec {
+        command: "engine.play_observe",
+        mcp_name: "owo_engine_play_observe",
+        cli_group: "play",
+        cli_verb: "observe",
+        description: "Observe current play session state, viewport, and optional ghost .tape export.",
+        risk_tier: RiskTier::ReadOnly,
+        requires_approval: false,
+        args: ARGS_PLAY_OBSERVE,
+    },
+    EngineToolSpec {
+        command: "engine.play_act",
+        mcp_name: "owo_engine_play_act",
+        cli_group: "play",
+        cli_verb: "act",
+        description: "Submit canonical InputSnapshot actions to an active play session.",
+        risk_tier: RiskTier::ReadOnly,
+        requires_approval: false,
+        args: ARGS_PLAY_ACT,
+    },
+    EngineToolSpec {
+        command: "engine.play_rewind",
+        mcp_name: "owo_engine_play_rewind",
+        cli_group: "play",
+        cli_verb: "rewind",
+        description: "Rewind or branch an active play session via snapshot ring buffer.",
+        risk_tier: RiskTier::ReadOnly,
+        requires_approval: false,
+        args: ARGS_PLAY_REWIND,
+    },
 ];
 
 /// Returns all registered 1:1 engine tool specifications.
@@ -1007,6 +1268,17 @@ pub fn validate_tool_arguments(
                     ));
                 }
             }
+            ArgType::Int { min, max } => {
+                let Some(n) = val.as_i64() else {
+                    return Err(format!("argument `{}` must be a signed integer", arg.key));
+                };
+                if n < min || n > max {
+                    return Err(format!(
+                        "argument `{}` value {n} out of bounds ({min}..={max})",
+                        arg.key
+                    ));
+                }
+            }
             ArgType::Bool => {
                 if !val.is_boolean() {
                     return Err(format!("argument `{}` must be a boolean", arg.key));
@@ -1050,7 +1322,7 @@ fn cmd(
 /// and `share/owo/components/engine.json`.
 #[must_use]
 pub fn engine_ability_manifest() -> AbilityManifest {
-    let mut commands: Vec<CommandSpec> = ENGINE_TOOL_SPECS
+    let commands: Vec<CommandSpec> = ENGINE_TOOL_SPECS
         .iter()
         .map(|spec| {
             cmd(
@@ -1062,35 +1334,6 @@ pub fn engine_ability_manifest() -> AbilityManifest {
             )
         })
         .collect();
-
-    // Agent-play session commands (declared for 3-surface parity; wired in PLAY tickets).
-    let play_specs = [
-        (
-            "engine.play_session_start",
-            "Start a live-watchable deterministic play session.",
-        ),
-        (
-            "engine.play_observe",
-            "Observe current play session state and viewport.",
-        ),
-        (
-            "engine.play_act",
-            "Submit canonical InputSnapshot actions to an active play session.",
-        ),
-        (
-            "engine.play_rewind",
-            "Rewind or branch an active play session via snapshot ring buffer.",
-        ),
-    ];
-    for (name, desc) in play_specs {
-        commands.push(cmd(
-            name,
-            desc,
-            open_object_schema(),
-            RiskTier::ReadOnly,
-            false,
-        ));
-    }
 
     let events = vec![
         EventSpec {
