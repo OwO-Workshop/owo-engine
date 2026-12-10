@@ -12,6 +12,7 @@ use sxs_sandbox::{
 
 use crate::fixed_to_f32;
 
+// shortcut: CPU 320x180 Canvas 2D blit used for both WebGPU and WebGL2 bundles, upgrade to native wgpu surface presentation when wired
 /// Framebuffer width in pixels (crisp PS1/N64 16:9 widescreen).
 pub const FB_WIDTH: usize = 320;
 /// Framebuffer height in pixels (crisp PS1/N64 16:9 widescreen).
@@ -86,20 +87,14 @@ struct CameraBasis {
 
 /// Presentation-side smoothed chase camera (never feeds back into sim).
 #[derive(Clone, Copy, Debug)]
-pub struct ChaseCamera {
+struct ChaseCamera {
     eye: Vec3,
     target: Vec3,
     initialized: bool,
 }
 
-impl Default for ChaseCamera {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ChaseCamera {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             eye: Vec3::new(0.0, 4.0, -7.5),
             target: Vec3::new(0.0, 1.2, 4.0),
@@ -107,7 +102,7 @@ impl ChaseCamera {
         }
     }
 
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.initialized = false;
     }
 

@@ -7,8 +7,7 @@ const MODES = ["FreeRoam", "Checkpoint", "Jump", "RockCrawl"];
 const PRESETS = ["Default", "RockCrawler", "DuneRunner"];
 const STEP_MS = 1000 / 60;
 
-// Unused transitive wasm-bindgen linker stubs (e.g. from rhai/getrandom/wgpu) are never called
-// on the direct C-ABI path; fail closed if a throw stub is ever invoked.
+// shortcut: stubs unknown transitive wasm-bindgen imports (from rhai/getrandom/wgpu) to 0, replace with explicit allowlist when transitive deps are pruned
 const wasmImports = new Proxy({}, {
   get: (_t, mod) => new Proxy({}, {
     get: (_m, fn) => (...args) => {
@@ -175,6 +174,7 @@ export async function bootOwoEngine(env = globalThis) {
     audioEnabled = true;
     if (audioBtn) audioBtn.textContent = "Audio: ON";
   };
+  // shortcut: per-tick AudioBufferSourceNode scheduling can jitter under tab throttling, upgrade to AudioWorklet for continuous streaming
   const queueAudioFrame = () => {
     if (!audioEnabled || !audioCtx || audioCtx.state !== "running") return;
     const pcm = api.audioPcm();
@@ -263,6 +263,7 @@ export async function bootOwoEngine(env = globalThis) {
     else if (e.code === "KeyT") onAction.tape();
   });
   env.addEventListener?.("keyup", (e) => { setKeyBit(e.code, false); });
+  env.addEventListener?.("blur", () => { keyBits = 0; });
   env.addEventListener?.("hashchange", () => {
     const h = env.location?.hash ?? "";
     if (h.includes("tape=")) {

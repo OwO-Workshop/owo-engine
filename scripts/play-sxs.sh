@@ -5,7 +5,9 @@ set -euo pipefail
 export LC_ALL=C
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-OUT_DIR="${1:-/Volumes/Tabletop/.tmp/owo-engine/sxs-dist}"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+DEFAULT_BASE="${TMPDIR:-${REPO_ROOT}/games/sxs-sandbox/target}"
+OUT_DIR="${1:-${OWO_SXS_DIST_DIR:-${DEFAULT_BASE%/}/owo-engine/sxs-dist}}"
 PORT="${PORT:-8787}"
 
 if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1024 || PORT > 65535 )); then

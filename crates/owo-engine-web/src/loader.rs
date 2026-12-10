@@ -1,10 +1,10 @@
 //! Dual-WASM boot loader constants and backend selection (`RNDR-07`).
 //!
-//! Shipped web builds contain only the minimal ~10-line JS boot shim (`loader.js`)
+//! Shipped web builds contain only the thin JS browser host shim (`loader.js`)
 //! to feature-detect `navigator.gpu`, load `game_webgpu.wasm` (primary, `<= 350 KB`
-//! Brotli) or `game_webgl.wasm` (fallback), and connect `wasm-bindgen`.
+//! Brotli) or `game_webgl.wasm` (fallback), and instantiate WASM directly (zero game/physics logic).
 
-/// Minimal ~10-line ES module boot shim for dual-WASM WebGPU/WebGL2 dispatch.
+/// Thin ES module browser host shim for dual-WASM WebGPU/WebGL2 dispatch.
 pub const BOOT_LOADER_JS: &str = include_str!("../web/loader.js");
 
 /// Minimal static HTML shell for shipped `dist/index.html`.

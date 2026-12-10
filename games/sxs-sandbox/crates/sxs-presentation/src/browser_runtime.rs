@@ -23,7 +23,7 @@ use sxs_sandbox::{
 
 use crate::fixed_to_f32;
 use crate::hud::SxsHudBridge;
-use crate::software_renderer::{FB_BYTE_LEN, FB_HEIGHT, FB_WIDTH, SoftwareRenderer};
+use crate::software_renderer::SoftwareRenderer;
 
 /// Canonical deterministic map hash for the 4-biome browser sandbox.
 pub const BROWSER_MAP_HASH: [u8; 32] = [0x53; 32];
@@ -243,6 +243,18 @@ pub struct SxsBrowserRuntime {
     io_buf: Vec<u8>,
 }
 
+fn init_rewind_ring(
+    race: &SxsGhostRaceSession,
+) -> Result<(SnapshotRing<SxsSandboxWorld>, BTreeMap<u64, SxsRewindMeta>), String> {
+    let mut snapshots = SnapshotRing::try_new(REWIND_RING_CAP).map_err(|e| e.to_string())?;
+    snapshots
+        .push(race.player().driver().snapshot())
+        .map_err(|e| e.to_string())?;
+    let mut rewind_meta = BTreeMap::new();
+    rewind_meta.insert(0, race.player().capture_rewind_meta());
+    Ok((snapshots, rewind_meta))
+}
+
 impl SxsBrowserRuntime {
     /// Initialize a fresh 4-biome playable SxS runtime for `backend`.
     pub fn new(backend: WasmBackendKind) -> Result<Self, String> {
@@ -264,12 +276,7 @@ impl SxsBrowserRuntime {
         let mut hud = SxsHudBridge::new(backend);
         hud.sync(race.player().hud());
 
-        let mut snapshots = SnapshotRing::try_new(REWIND_RING_CAP).map_err(|e| e.to_string())?;
-        snapshots
-            .push(race.player().driver().snapshot())
-            .map_err(|e| e.to_string())?;
-        let mut rewind_meta = BTreeMap::new();
-        rewind_meta.insert(0, race.player().capture_rewind_meta());
+        let (snapshots, rewind_meta) = init_rewind_ring(&race)?;
 
         let mut rt = Self {
             backend,
@@ -292,13 +299,9 @@ impl SxsBrowserRuntime {
         Ok(rt)
     }
 
-    /// Reset the vehicle, ghost, rewind ring, and chase camera while preserving active preset/mode/bot.
+    /// Reset the vehicle, ghost, rewind ring, and chase camera while preserving active preset/mode/bot/script.
     pub fn reset(&mut self) -> Result<(), String> {
-        let script = if self.bot_enabled {
-            DRIVER_BOT_RHAI.to_owned()
-        } else {
-            self.active_script_source.clone()
-        };
+        let script = self.active_script_source.clone();
         let checkpoints = four_biome_loop_checkpoints();
         let race = SxsGhostRaceSession::with_script_and_spawn(
             SANDBOX_WORLD_SEED,
@@ -316,12 +319,7 @@ impl SxsBrowserRuntime {
         )
         .map_err(|e| e.to_string())?;
 
-        let mut snapshots = SnapshotRing::try_new(REWIND_RING_CAP).map_err(|e| e.to_string())?;
-        snapshots
-            .push(race.player().driver().snapshot())
-            .map_err(|e| e.to_string())?;
-        let mut rewind_meta = BTreeMap::new();
-        rewind_meta.insert(0, race.player().capture_rewind_meta());
+        let (snapshots, rewind_meta) = init_rewind_ring(&race)?;
 
         self.race = race;
         self.snapshots = snapshots;
@@ -609,6 +607,7 @@ impl SxsBrowserRuntime {
             GhostStreamState::InvalidTape => "invalid",
         };
         let sync = self.race.sync_delta();
+        // shortcut: hand-formatted JSON assumes numeric/hex/static-enum fields only, upgrade to serde_json if dynamic strings are added
         format!(
             "{{\"topic\":\"engine.play.tick\",\"tick\":{},\"state_hash\":\"{}\",\"chain_hash\":\"{}\",\"pos_x_m\":{},\"pos_z_m\":{},\"speed_mm_s\":{},\"biome\":{},\"mode\":{},\"preset\":{},\"bot\":{},\"checkpoint\":{},\"lap\":{},\"score\":{},\"ghost_state\":\"{}\",\"ghost_delta_z_mm\":{}}}",
             summary.tick,
@@ -647,20 +646,27 @@ impl SxsBrowserRuntime {
     }
 
     /// Rewind deterministically to `target_tick` from the bounded `SnapshotRing`.
+    // shortcut: rewinds player sim snapshot/meta without truncating SxsGhostRaceSession's TapeBuilder recorder, upgrade if post-rewind #tape= export is needed
     pub fn play_rewind(&mut self, target_tick: u64) -> Result<String, String> {
-        let snap = *self
-            .snapshots
-            .get_tick(target_tick)
-            .ok_or_else(|| format!("rewind tick {target_tick} not in snapshot ring"))?;
-        let meta = self
-            .rewind_meta
-            .get(&target_tick)
-            .cloned()
-            .ok_or_else(|| format!("rewind metadata for tick {target_tick} missing"))?;
-        self.race
+        let Some(&snap) = self.snapshots.get_tick(target_tick) else {
+            let msg = format!("rewind tick {target_tick} not in snapshot ring");
+            self.last_error = msg.clone();
+            return Err(msg);
+        };
+        let Some(meta) = self.rewind_meta.get(&target_tick).cloned() else {
+            let msg = format!("rewind metadata for tick {target_tick} missing");
+            self.last_error = msg.clone();
+            return Err(msg);
+        };
+        if let Err(e) = self
+            .race
             .player_mut()
             .restore_snapshot_with_meta(&snap, &meta)
-            .map_err(|e| e.to_string())?;
+        {
+            let msg = e.to_string();
+            self.last_error = msg.clone();
+            return Err(msg);
+        }
         let _ = self.snapshots.truncate_after(target_tick);
         self.rewind_meta.retain(|&k, _| k <= target_tick);
         self.hud.sync(self.race.player().hud());
@@ -671,21 +677,6 @@ impl SxsBrowserRuntime {
     }
 
     // --- Accessors for WASM C-ABI and native tests ---
-
-    #[inline]
-    pub const fn fb_width(&self) -> usize {
-        FB_WIDTH
-    }
-
-    #[inline]
-    pub const fn fb_height(&self) -> usize {
-        FB_HEIGHT
-    }
-
-    #[inline]
-    pub const fn fb_byte_len(&self) -> usize {
-        FB_BYTE_LEN
-    }
 
     #[inline]
     pub fn fb_bytes(&self) -> &[u8] {
@@ -713,16 +704,6 @@ impl SxsBrowserRuntime {
     }
 
     #[inline]
-    pub const fn mode(&self) -> SandboxMode {
-        self.mode
-    }
-
-    #[inline]
-    pub const fn preset(&self) -> SxsPreset {
-        self.preset
-    }
-
-    #[inline]
     pub fn active_script_source(&self) -> &str {
         &self.active_script_source
     }
@@ -730,6 +711,11 @@ impl SxsBrowserRuntime {
     #[inline]
     pub fn last_error(&self) -> &str {
         &self.last_error
+    }
+
+    #[inline]
+    pub fn set_last_error(&mut self, msg: String) {
+        self.last_error = msg;
     }
 
     #[inline]
@@ -757,17 +743,12 @@ impl SxsBrowserRuntime {
         self.io_buf.as_mut_ptr()
     }
 
-    #[inline]
-    pub const fn io_buf_cap(&self) -> usize {
-        IO_BUF_CAP
-    }
-
-    /// Write UTF-8 bytes into `io_buf` (truncating safely at `IO_BUF_CAP`) and return bytes written.
+    /// Write UTF-8 bytes into `io_buf` (clamping on a valid UTF-8 char boundary at `IO_BUF_CAP`)
+    /// and return bytes written.
     pub fn write_io_str(&mut self, s: &str) -> usize {
-        let bytes = s.as_bytes();
-        let n = bytes.len().min(self.io_buf.len());
-        self.io_buf[..n].copy_from_slice(&bytes[..n]);
-        n
+        let end = s.floor_char_boundary(self.io_buf.len());
+        self.io_buf[..end].copy_from_slice(&s.as_bytes()[..end]);
+        end
     }
 
     /// Read a UTF-8 string of length `len` from `io_buf`, failing closed if `len > IO_BUF_CAP`

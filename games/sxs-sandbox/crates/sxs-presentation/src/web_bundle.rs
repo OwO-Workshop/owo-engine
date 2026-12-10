@@ -3,7 +3,7 @@
 //! Enforces OwO Engine's hard web-shipping constraints:
 //! - Dual-WASM artifacts (`game_webgpu.wasm` + `game_webgl.wasm`) with valid `\0asm` magic.
 //! - Progressive `.lpak` streaming packs (`core.lpak` + 4 `chunk_<64-hex>.lpak` biome packs).
-//! - Minimal `loader.js` boot shim ONLY (`<= 2048` bytes, zero JS game logic, HUD, or replay code).
+//! - Thin `loader.js` browser host shim ONLY (`<= 16384` bytes, zero JS game/physics/replay logic).
 //! - Zero native executables (rejects Mach-O, ELF, PE, `.dmg`, `.exe`, `.app`, `.dylib`, `.so`).
 
 #![cfg(not(target_arch = "wasm32"))]

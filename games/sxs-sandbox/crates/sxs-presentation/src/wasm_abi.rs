@@ -201,27 +201,21 @@ pub extern "C" fn sxs_get_bot() -> u32 {
 }
 
 /// Hot-eval a user-edited Rhai (`no_float`) script stored in `io_buf[..len]`.
-/// Returns `0` on success, or `-1` on invalid length / syntax error (writing error message into `io_buf`,
-/// while retaining the Last-Known-Good AST).
+/// Returns `0` on success, or `-1` on invalid length / syntax error (recording error in
+/// `last_error` while retaining the Last-Known-Good AST).
 #[unsafe(no_mangle)]
 pub extern "C" fn sxs_eval_rhai(len: u32) -> i32 {
     with_runtime(-1, |rt| {
         let src = match rt.read_io_str(len as usize) {
             Ok(s) => s,
             Err(msg) => {
-                let _ = rt.write_io_str(&msg);
+                rt.set_last_error(msg);
                 return -1;
             }
         };
         match rt.eval_rhai(&src) {
-            Ok(()) => {
-                let _ = rt.write_io_str("ok");
-                0
-            }
-            Err(msg) => {
-                let _ = rt.write_io_str(&msg);
-                -1
-            }
+            Ok(()) => 0,
+            Err(_) => -1,
         }
     })
 }
@@ -252,27 +246,32 @@ pub extern "C" fn sxs_load_tape(len: u32) -> i32 {
         let frag = match rt.read_io_str(len as usize) {
             Ok(s) => s,
             Err(msg) => {
-                let _ = rt.write_io_str(&msg);
+                rt.set_last_error(msg);
                 return -1;
             }
         };
         match rt.load_tape_fragment(&frag) {
             Ok(ticks) => i32::try_from(ticks).unwrap_or(i32::MAX),
-            Err(msg) => {
-                let _ = rt.write_io_str(&msg);
-                -1
-            }
+            Err(_) => -1,
         }
     })
 }
 
 /// Export the recorded player run as `#tape=<base64url>` into `io_buf` and return its byte length.
+/// Fails closed (`0` + `last_error`) if the fragment exceeds `IO_BUF_CAP`.
 #[unsafe(no_mangle)]
 pub extern "C" fn sxs_export_tape() -> u32 {
     with_runtime(0, |rt| match rt.export_tape_fragment() {
-        Ok(frag) => rt.write_io_str(&frag) as u32,
+        Ok(frag) if frag.len() <= IO_BUF_CAP => rt.write_io_str(&frag) as u32,
+        Ok(frag) => {
+            rt.set_last_error(format!(
+                "#tape= length {} exceeds io_buf capacity {IO_BUF_CAP}",
+                frag.len()
+            ));
+            0
+        }
         Err(msg) => {
-            let _ = rt.write_io_str(&msg);
+            rt.set_last_error(msg);
             0
         }
     })
@@ -296,7 +295,7 @@ pub extern "C" fn sxs_play_act(buttons: u32, move_x: i32, move_z: i32, ticks: u3
     with_runtime(0, |rt| match rt.play_act(buttons, mx, mz, ticks) {
         Ok(json) => rt.write_io_str(&json) as u32,
         Err(msg) => {
-            let _ = rt.write_io_str(&msg);
+            rt.set_last_error(msg);
             0
         }
     })
@@ -308,10 +307,7 @@ pub extern "C" fn sxs_play_act(buttons: u32, move_x: i32, move_z: i32, ticks: u3
 pub extern "C" fn sxs_play_rewind(target_tick: u32) -> i32 {
     with_runtime(-1, |rt| match rt.play_rewind(u64::from(target_tick)) {
         Ok(json) => rt.write_io_str(&json) as i32,
-        Err(msg) => {
-            let _ = rt.write_io_str(&msg);
-            -1
-        }
+        Err(_) => -1,
     })
 }
 

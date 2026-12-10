@@ -33,7 +33,7 @@ pub use render::{
     PALETTE_GHOST, SXS_DRAW_INSTANCE_COUNT, SxsMeshSet, build_sxs_draw_instances,
     build_sxs_ghost_draw_instances, upload_sxs_meshes,
 };
-pub use software_renderer::{ChaseCamera, FB_BYTE_LEN, FB_HEIGHT, FB_WIDTH, SoftwareRenderer};
+pub use software_renderer::{FB_BYTE_LEN, FB_HEIGHT, FB_WIDTH, SoftwareRenderer};
 pub use streaming::{BiomeStreamer, DEFAULT_BIOME_VISIBLE_RADIUS_M};
 #[cfg(not(target_arch = "wasm32"))]
 pub use web_bundle::{

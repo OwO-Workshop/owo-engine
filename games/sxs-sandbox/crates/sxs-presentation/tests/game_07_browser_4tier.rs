@@ -157,6 +157,14 @@ fn tier3_sim_driver_bot_parity_with_native_sxs_sandbox() {
 
     assert_eq!(
         rt.state_hash_hex(),
+        "48dd7a0c9f39ba7632b329d1210a4d7a48780130fece11b725d2b18f5d31ab10"
+    );
+    assert_eq!(
+        rt.chain_hash_hex(),
+        "26f31306a63ed3d20279d7a7d72f20b332d5f0443472f14bb251827b5d96d1c9"
+    );
+    assert_eq!(
+        rt.state_hash_hex(),
         hex_encode_32(&native.driver().state_hash()),
         "browser runtime state_hash must match native sxs-sandbox bit-for-bit"
     );
@@ -188,6 +196,10 @@ fn tier4_fuzz_malformed_scripts_corrupt_tapes_oob_wasm_args_and_rapid_toggles() 
     assert_eq!(wasm_abi::sxs_set_mode(99), 0);
     assert_eq!(wasm_abi::sxs_set_mode(u32::MAX), 0);
     assert_eq!(wasm_abi::sxs_play_rewind(999_999), -1);
+    assert!(
+        wasm_abi::sxs_get_last_error() > 0,
+        "sxs_play_rewind error must be recorded in last_error"
+    );
 
     // Fuzz malformed Rhai scripts, corrupt #tape= fragments, and rapid toggles on SxsBrowserRuntime.
     let mut rt = SxsBrowserRuntime::new(WasmBackendKind::WebGl2).expect("rt");

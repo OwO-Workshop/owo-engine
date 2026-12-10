@@ -180,7 +180,7 @@ mod wasm_exports {
     use super::WebShell;
     use crate::loader::WasmBackendKind;
 
-    /// `wasm-bindgen` handle exposed to the ~10-line `loader.js` boot shim.
+    /// Optional `wasm-bindgen` handle exposed when the `wasm-bindgen-glue` feature is enabled.
     #[wasm_bindgen]
     pub struct WebShellHandle {
         inner: WebShell,
