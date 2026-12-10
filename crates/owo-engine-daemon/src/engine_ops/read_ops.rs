@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 
 use crate::control::DaemonState;
 use crate::limits::{MAX_CONFIG_BYTES, bytes_digest_hex, lock_unpoisoned};
+use crate::logging::{LogLevel, fields, log_state_event};
 use crate::paths::DataPlaneDirs;
 
 use super::io_helpers::{
@@ -238,6 +239,17 @@ pub(super) fn op_sim_run(
             Value::String(hex_encode_32(&driver.chain_hash())),
         );
         out.insert("tape_bytes".into(), Value::from(encoded.len() as u64));
+        log_state_event(
+            state,
+            LogLevel::Info,
+            "engine::sim",
+            "sim.run_completed",
+            fields([
+                ("target", json!("active_scene")),
+                ("ticks", json!(driver.tick_count())),
+                ("tape_bytes", json!(encoded.len() as u64)),
+            ]),
+        );
         return Ok(out);
     }
 
@@ -282,6 +294,17 @@ pub(super) fn op_sim_run(
         Value::String(hex_encode_32(&report.final_chain_hash)),
     );
     out.insert("tape_bytes".into(), Value::from(encoded.len() as u64));
+    log_state_event(
+        state,
+        LogLevel::Info,
+        "engine::sim",
+        "sim.run_completed",
+        fields([
+            ("target", json!(target)),
+            ("ticks", json!(report.ticks_verified)),
+            ("tape_bytes", json!(encoded.len() as u64)),
+        ]),
+    );
     Ok(out)
 }
 
@@ -374,6 +397,16 @@ pub(super) fn op_replay_verify(
     if let Some(exp_state) = args.get("expected_state_hash").and_then(Value::as_str)
         && exp_state != actual_state
     {
+        log_state_event(
+            state,
+            LogLevel::Warn,
+            "engine::replay",
+            "replay.verify_failed",
+            fields([
+                ("target", json!(target)),
+                ("reason", json!("state_hash_mismatch")),
+            ]),
+        );
         return Err(ErrorObject::new(
             ErrorCode::InvalidParams,
             format!("state_hash mismatch: expected {exp_state}, got {actual_state}"),
@@ -382,11 +415,34 @@ pub(super) fn op_replay_verify(
     if let Some(exp_chain) = args.get("expected_chain_hash").and_then(Value::as_str)
         && exp_chain != actual_chain
     {
+        log_state_event(
+            state,
+            LogLevel::Warn,
+            "engine::replay",
+            "replay.verify_failed",
+            fields([
+                ("target", json!(target)),
+                ("reason", json!("chain_hash_mismatch")),
+            ]),
+        );
         return Err(ErrorObject::new(
             ErrorCode::InvalidParams,
             format!("chain_hash mismatch: expected {exp_chain}, got {actual_chain}"),
         ));
     }
+
+    log_state_event(
+        state,
+        LogLevel::Info,
+        "engine::replay",
+        "replay.verified",
+        fields([
+            ("target", json!(target)),
+            ("ticks", json!(report.ticks_verified)),
+            ("state_hash", json!(actual_state)),
+            ("chain_hash", json!(actual_chain)),
+        ]),
+    );
 
     let mut out = Map::new();
     out.insert("target".into(), Value::String(target.to_owned()));
@@ -463,11 +519,35 @@ pub(super) fn op_replay_bisect(
     out.insert("max_probes".into(), Value::from(max_probes));
     match report.outcome {
         BisectOutcome::NoDivergence => {
+            log_state_event(
+                state,
+                LogLevel::Info,
+                "engine::replay",
+                "replay.bisect_completed",
+                fields([
+                    ("target", json!(target)),
+                    ("outcome", json!("identical")),
+                    ("total_ticks", json!(report.total_ticks)),
+                    ("probes", json!(report.probes)),
+                ]),
+            );
             out.insert("outcome".into(), Value::String("identical".into()));
             out.insert("divergent_tick".into(), Value::Null);
             out.insert("diffs".into(), Value::Array(Vec::new()));
         }
         BisectOutcome::Diverged(detail) => {
+            log_state_event(
+                state,
+                LogLevel::Warn,
+                "engine::replay",
+                "replay.bisect_completed",
+                fields([
+                    ("target", json!(target)),
+                    ("outcome", json!("diverged")),
+                    ("divergent_tick", json!(detail.tick)),
+                    ("probes", json!(report.probes)),
+                ]),
+            );
             out.insert("outcome".into(), Value::String("diverged".into()));
             out.insert("divergent_tick".into(), Value::from(detail.tick));
             out.insert(
@@ -664,6 +744,25 @@ fn capture_viewport_artifact_with_camera(
 
     write_artifact_bytes(&dest, &png_bytes, 0o600)?;
     let digest = bytes_digest_hex(&png_bytes);
+    let cap_level = if backend_name == "SoftwareFallback" {
+        LogLevel::Warn
+    } else {
+        LogLevel::Debug
+    };
+    log_state_event(
+        state,
+        cap_level,
+        "engine::viewport",
+        "viewport.captured",
+        fields([
+            ("width", json!(width)),
+            ("height", json!(height)),
+            ("backend", json!(backend_name)),
+            ("source", json!(source)),
+            ("entity_count", json!(entity_count)),
+            ("png_bytes", json!(png_bytes.len() as u64)),
+        ]),
+    );
 
     let mut out = Map::new();
     out.insert("output_path".into(), Value::String(rel_out.to_owned()));

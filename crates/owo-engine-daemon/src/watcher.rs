@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use owo_engine_editor_ir::{EditorBus, EditorEvent, SceneFormat};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::DaemonError;
 use crate::limits::{
     MAX_EVENT_PAYLOAD_BYTES, contains_secret_pattern, duration_to_ms, lock_unpoisoned,
     sanitize_text, validate_event_payload,
 };
+use crate::logging::{LogLevel, fields, log_event};
 use crate::paths::{validate_contained_path, validate_workspace_root};
 
 /// Canonical `owo-ctl/v1` event topic for debounced workspace/editor broadcasts.
@@ -326,6 +327,7 @@ impl WorkspaceWatcher {
                 DaemonError::WatcherError(format!("watch `{}`: {err}", canonical_root.display()))
             })?;
 
+        let watched_scene_present = watched_scene_rel.is_some();
         let worker_root = canonical_root;
         let worker_raw_root = config.workspace_root;
         let worker_shutdown = Arc::clone(&shutdown);
@@ -346,6 +348,16 @@ impl WorkspaceWatcher {
                 );
             })
             .map_err(|err| DaemonError::io("spawn workspace watcher thread", err))?;
+
+        log_event(
+            LogLevel::Info,
+            "engine::watcher",
+            "watcher.started",
+            fields([
+                ("debounce_ms", json!(config.debounce_ms)),
+                ("has_watched_scene", json!(watched_scene_present)),
+            ]),
+        );
 
         Ok(Self {
             shutdown,
@@ -436,14 +448,20 @@ fn watcher_loop(
 
         // If the raw notify channel overflowed under extreme churn, mark the watched scene dirty
         // so its final state is never missed.
-        if raw_overflow.swap(false, Ordering::SeqCst)
-            && let Some(scene_rel) = watched_scene_rel
-        {
-            coalescer.push(RawWatchEvent {
-                timestamp_ms: duration_to_ms(origin.elapsed()),
-                rel_path: scene_rel.to_owned(),
-                kind: WatchEventKind::Modified,
-            });
+        if raw_overflow.swap(false, Ordering::SeqCst) {
+            log_event(
+                LogLevel::Warn,
+                "engine::watcher",
+                "watcher.overflow",
+                fields([("has_watched_scene", json!(watched_scene_rel.is_some()))]),
+            );
+            if let Some(scene_rel) = watched_scene_rel {
+                coalescer.push(RawWatchEvent {
+                    timestamp_ms: duration_to_ms(origin.elapsed()),
+                    rel_path: scene_rel.to_owned(),
+                    kind: WatchEventKind::Modified,
+                });
+            }
         }
 
         let now_ms = duration_to_ms(origin.elapsed());
@@ -490,12 +508,31 @@ fn ingest_os_path(
             }
         }
         Err(DaemonError::SymlinkRefused(_)) => {
-            let mut s = lock_unpoisoned(shared);
-            s.stats.rejected_symlink_escapes = s.stats.rejected_symlink_escapes.saturating_add(1);
+            let count = {
+                let mut s = lock_unpoisoned(shared);
+                s.stats.rejected_symlink_escapes =
+                    s.stats.rejected_symlink_escapes.saturating_add(1);
+                s.stats.rejected_symlink_escapes
+            };
+            log_event(
+                LogLevel::Warn,
+                "engine::watcher",
+                "watcher.symlink_rejected",
+                fields([("rejected_count", json!(count))]),
+            );
         }
         Err(_) => {
-            let mut s = lock_unpoisoned(shared);
-            s.stats.rejected_invalid_paths = s.stats.rejected_invalid_paths.saturating_add(1);
+            let count = {
+                let mut s = lock_unpoisoned(shared);
+                s.stats.rejected_invalid_paths = s.stats.rejected_invalid_paths.saturating_add(1);
+                s.stats.rejected_invalid_paths
+            };
+            log_event(
+                LogLevel::Warn,
+                "engine::watcher",
+                "watcher.invalid_path_rejected",
+                fields([("rejected_count", json!(count))]),
+            );
         }
     }
 }
@@ -522,6 +559,12 @@ fn process_coalesced_batch(
             match atomic_reload_scene(canonical_root, Path::new(scene_rel), editor_bus) {
                 Ok(new_rev) => {
                     reload_succeeded = true;
+                    log_event(
+                        LogLevel::Info,
+                        "engine::watcher",
+                        "watcher.scene_reloaded",
+                        fields([("scene", json!(scene_rel)), ("revision", json!(new_rev))]),
+                    );
                     editor_events.push(EditorEvent::TransactionApplied {
                         label: format!("workspace.reload:{scene_rel}"),
                         revision: new_rev,
@@ -530,6 +573,15 @@ fn process_coalesced_batch(
                 }
                 Err(err) => {
                     reload_failed = true;
+                    log_event(
+                        LogLevel::Warn,
+                        "engine::watcher",
+                        "watcher.scene_reload_failed",
+                        fields([
+                            ("scene", json!(scene_rel)),
+                            ("error", json!(err.to_string())),
+                        ]),
+                    );
                     reload_error = Some(err.to_string());
                 }
             }
@@ -547,6 +599,17 @@ fn process_coalesced_batch(
         broadcast.omitted_paths = broadcast
             .omitted_paths
             .saturating_add(batch.overflow_omitted);
+        log_event(
+            LogLevel::Debug,
+            "engine::watcher",
+            "watcher.batch_processed",
+            fields([
+                ("revision", json!(broadcast.revision)),
+                ("coalesced_count", json!(broadcast.coalesced_count)),
+                ("changed_paths_count", json!(broadcast.changed_paths.len())),
+                ("omitted_paths", json!(broadcast.omitted_paths)),
+            ]),
+        );
         let mut s = lock_unpoisoned(shared);
         s.stats.batches_emitted = s.stats.batches_emitted.saturating_add(1);
         if reload_succeeded {

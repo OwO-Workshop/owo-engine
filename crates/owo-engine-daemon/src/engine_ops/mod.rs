@@ -13,8 +13,8 @@ use crate::control::DaemonState;
 
 use admin_ops::{op_baseline_update, op_build_publish_wasm, op_config_write};
 pub(crate) use io_helpers::{
-    read_bounded_bytes, read_bounded_utf8, req_str, resolve_artifact, resolve_scoped_artifact,
-    validate_safe_identifier, write_artifact_bytes,
+    export_tape_payload, read_bounded_bytes, read_bounded_utf8, req_str, resolve_artifact,
+    resolve_scoped_artifact, validate_safe_identifier, write_artifact_bytes,
 };
 pub(crate) use read_ops::capture_viewport_artifact;
 use read_ops::{

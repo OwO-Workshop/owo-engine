@@ -6,31 +6,28 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AbilitiesGetResult, BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult,
-    ConfigGetParams, ConfigGetResult, CtlClient, CtlError, CtlServerSession, CtlUnixListener,
-    Envelope, ErrorCode, ErrorObject, EventEmitParams, FleetHealthEntry, FleetHealthStatus,
-    HealthGetResult, HealthReportParams, HelloParams, HelloSnapshot, MIN_PROTOCOL_VERSION,
+    AbilitiesGetResult, CommandInvokeParams, CommandInvokeResult, ConfigGetParams, ConfigGetResult,
+    CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
+    FleetHealthEntry, FleetHealthStatus, HealthGetResult, HelloSnapshot, MIN_PROTOCOL_VERSION,
     MIN_PROTOCOL_VERSION_STR, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, PollInterest, ProductAbilitiesRecord,
-    ProtocolCompat, ReconnectMachine, RegisterParams, ServerConfig, ServiceHealthStatus,
-    SubsystemHealth, ThemePreset, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, VerifiedPeer, event_topic_matches_service, is_valid_command_name,
-    wait_ready,
+    PROTOCOL_VERSION_STR, PeerAuthPolicy, PollInterest, ProductAbilitiesRecord, ProtocolCompat,
+    ServerConfig, ServiceHealthStatus, SubsystemHealth, ThemePreset, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, VerifiedPeer,
+    event_topic_matches_service, is_valid_command_name, wait_ready,
 };
 use owo_engine_editor_ir::{
     AgentMirrorSession, EditorBus, PIE_DEFAULT_SNAPSHOT_CAPACITY, PieSession, ReplayScrubber,
     SceneIr,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::abilities::{
     ENGINE_SERVICE_ID, engine_ability_manifest, engine_ability_manifest_for_policy,
@@ -46,8 +43,13 @@ use crate::limits::{
     WRITE_TIMEOUT_MS, bytes_digest_hex, lock_unpoisoned, validate_command_timeout_ms,
     validate_event_payload, validate_no_secrets_map,
 };
+use crate::logging::{
+    LogLevel, OwoConfigWatcher, OwoLogger, fields, handle_config_changed, log_state_event,
+};
 use crate::mcp::{McpPolicy, PolicyDecision};
-use crate::paths::{DataPlaneDirs, default_config_path, reject_traversal_or_control};
+use crate::paths::{
+    DataPlaneDirs, default_config_path, default_owo_config_path, validate_argument_paths_map,
+};
 use crate::play::PlaySessionStore;
 use crate::watcher::{WorkspaceWatcher, WorkspaceWatcherConfig};
 
@@ -69,6 +71,8 @@ pub struct DaemonOptions {
 pub struct DaemonState {
     pub config: Mutex<EngineConfig>,
     pub config_path: Mutex<Option<PathBuf>>,
+    pub owo_config_path: Mutex<Option<PathBuf>>,
+    pub logger: Mutex<Option<Arc<OwoLogger>>>,
     pub mcp_policy: Mutex<McpPolicy>,
     pub dirs: DataPlaneDirs,
     pub control_socket_path: PathBuf,
@@ -116,6 +120,28 @@ impl DaemonState {
         lock_unpoisoned(&self.config_path).clone()
     }
 
+    /// Sets the `~/.config/owo/owo.toml` path used for live `[logging]` hot reload.
+    pub fn set_owo_config_path(&self, path: PathBuf) {
+        *lock_unpoisoned(&self.owo_config_path) = Some(path);
+    }
+
+    /// Returns the configured `owo.toml` path, if resolved.
+    #[must_use]
+    pub fn owo_config_path_snapshot(&self) -> Option<PathBuf> {
+        lock_unpoisoned(&self.owo_config_path).clone()
+    }
+
+    /// Attaches a dedicated [`OwoLogger`] to this daemon state (falls back to `OwoLogger::global()`).
+    pub fn set_logger(&self, logger: Arc<OwoLogger>) {
+        *lock_unpoisoned(&self.logger) = Some(logger);
+    }
+
+    /// Returns the attached [`OwoLogger`], if any.
+    #[must_use]
+    pub fn logger_snapshot(&self) -> Option<Arc<OwoLogger>> {
+        lock_unpoisoned(&self.logger).clone()
+    }
+
     /// Returns a cloned snapshot of the active [`McpPolicy`].
     #[must_use]
     pub fn mcp_policy_snapshot(&self) -> McpPolicy {
@@ -134,7 +160,7 @@ impl DaemonState {
         self.config_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn uptime_secs(&self) -> u64 {
+    pub(crate) fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
 
@@ -191,6 +217,8 @@ impl DaemonServer {
         let state = Arc::new(DaemonState {
             config: Mutex::new(options.config),
             config_path: Mutex::new(default_config_path(None).ok()),
+            owo_config_path: Mutex::new(default_owo_config_path(None).ok()),
+            logger: Mutex::new(None),
             mcp_policy: Mutex::new(options.mcp_policy),
             dirs,
             control_socket_path: options.control_socket_path,
@@ -239,6 +267,35 @@ impl DaemonServer {
     /// Runs the standalone `control.sock` accept loop (and optional `owod.sock` bridge thread)
     /// until `shutdown` is signalled via `shutdown_handle()` or `update.drain`.
     pub fn run(&self) -> Result<(), DaemonError> {
+        let owo_cfg_watcher = self.state.owo_config_path_snapshot().and_then(|p| {
+            match OwoConfigWatcher::start(p, self.state.logger_snapshot()) {
+                Ok(w) => Some(w),
+                Err(reason) => {
+                    log_state_event(
+                        &self.state,
+                        LogLevel::Debug,
+                        "engine::logging",
+                        "config.watcher_skipped",
+                        fields([("reason", json!(reason))]),
+                    );
+                    None
+                }
+            }
+        });
+        log_state_event(
+            &self.state,
+            LogLevel::Info,
+            "engine::control",
+            "daemon.started",
+            fields([
+                ("version", json!(DAEMON_VERSION)),
+                ("owod_bridge", json!(self.owod_socket_path.is_some())),
+                (
+                    "standalone_config_watcher",
+                    json!(owo_cfg_watcher.is_some()),
+                ),
+            ]),
+        );
         let bridge_handle = match self.owod_socket_path.as_ref() {
             Some(owod_path) => {
                 let owod_path = owod_path.clone();
@@ -247,7 +304,7 @@ impl DaemonServer {
                 let handle = thread::Builder::new()
                     .name("owo-engined-owod-bridge".into())
                     .spawn(move || {
-                        run_owod_bridge_loop(&owod_path, &state, &policy);
+                        crate::owod_bridge::run_owod_bridge_loop(&owod_path, &state, &policy);
                     })
                     .map_err(|err| DaemonError::io("spawn owod bridge thread", err))?;
                 Some(handle)
@@ -285,6 +342,13 @@ impl DaemonServer {
                     let current = self.state.active_connections.fetch_add(1, Ordering::SeqCst);
                     if current >= MAX_CONCURRENT_CONNECTIONS {
                         self.state.active_connections.fetch_sub(1, Ordering::SeqCst);
+                        log_state_event(
+                            &self.state,
+                            LogLevel::Warn,
+                            "engine::ipc",
+                            "ipc.connection_limit_reached",
+                            fields([("max_connections", json!(MAX_CONCURRENT_CONNECTIONS))]),
+                        );
                         drop(stream);
                         continue;
                     }
@@ -296,11 +360,29 @@ impl DaemonServer {
                         .spawn(move || {
                             let _guard = guard;
                             if let Err(err) = handle_unix_connection(stream, peer, &state) {
-                                eprintln!("owo-engined: client error (pid={peer_pid}): {err}");
+                                log_state_event(
+                                    &state,
+                                    LogLevel::Warn,
+                                    "engine::ipc",
+                                    "ipc.client_error",
+                                    fields([
+                                        ("peer_pid", json!(peer_pid)),
+                                        ("error", json!(err.to_string())),
+                                    ]),
+                                );
                             }
                         });
                     if let Err(err) = spawn_res {
-                        eprintln!("owo-engined: client spawn error (pid={peer_pid}): {err}");
+                        log_state_event(
+                            &self.state,
+                            LogLevel::Error,
+                            "engine::ipc",
+                            "ipc.client_spawn_failed",
+                            fields([
+                                ("peer_pid", json!(peer_pid)),
+                                ("error", json!(err.to_string())),
+                            ]),
+                        );
                         continue;
                     }
                 }
@@ -310,25 +392,43 @@ impl DaemonServer {
                     continue;
                 }
                 Err(err) => {
-                    eprintln!("owo-engined: failed to accept peer connection: {err}");
+                    log_state_event(
+                        &self.state,
+                        LogLevel::Warn,
+                        "engine::ipc",
+                        "ipc.accept_failed",
+                        fields([("error", json!(err.to_string()))]),
+                    );
                     continue;
                 }
             }
         }
 
+        if let Some(watcher) = owo_cfg_watcher {
+            watcher.shutdown();
+        }
         if let Some(handle) = bridge_handle {
             let _ = handle.join();
         }
         if let Some(watcher) = lock_unpoisoned(&self.state.watcher).take() {
             watcher.shutdown();
         }
-        self.state.play_sessions.close_all();
+        self.state
+            .play_sessions
+            .close_all_with_logger(self.state.logger_snapshot().as_deref());
         self.state.job_pool.shutdown();
+        log_state_event(
+            &self.state,
+            LogLevel::Info,
+            "engine::control",
+            "daemon.stopped",
+            fields([("uptime_secs", json!(self.state.uptime_secs()))]),
+        );
         Ok(())
     }
 }
 
-fn engine_capabilities() -> Vec<String> {
+pub(crate) fn engine_capabilities() -> Vec<String> {
     [
         "abilities",
         "commands",
@@ -438,10 +538,21 @@ fn serve_handshaken_stream<S: Read + Write>(
                 owo_ctl::write_frame(stream, &response, cap)?;
             }
             Envelope::Notify { method, params, .. } => {
-                if method == "event.emit"
+                if method == "config.changed" {
+                    let _ = handle_config_changed(&params, state, "control.config.changed");
+                } else if method == "event.emit"
                     && let Err(err) = validate_event_emit(params)
                 {
-                    eprintln!("owo-engined: rejected event.emit notify: {err:?}");
+                    log_state_event(
+                        state,
+                        LogLevel::Warn,
+                        "engine::ipc",
+                        "ipc.event_emit_rejected",
+                        fields([
+                            ("code", json!(err.code.as_str())),
+                            ("error", json!(err.message)),
+                        ]),
+                    );
                 }
             }
             Envelope::ResOk { .. } | Envelope::ResErr { .. } | _ => {}
@@ -767,49 +878,22 @@ fn handle_command_invoke(
     };
 
     let result = CommandInvokeResult {
-        command: parsed.command,
+        command: parsed.command.clone(),
         service_id: ENGINE_SERVICE_ID.to_owned(),
         duration_ms: Some(0),
         output,
     };
+    log_state_event(
+        state,
+        LogLevel::Debug,
+        "engine::ipc",
+        "ipc.command_invoked",
+        fields([("command", json!(parsed.command))]),
+    );
     to_object_map(&result)
 }
 
-fn validate_argument_paths_map(
-    args: &Map<String, Value>,
-    dirs: &DataPlaneDirs,
-) -> Result<(), ErrorObject> {
-    for (key, value) in args {
-        match value {
-            Value::String(s) if key == "path" || key.ends_with("_path") => {
-                let p = Path::new(s);
-                if let Err(err) = reject_traversal_or_control(p) {
-                    return Err(ErrorObject::new(ErrorCode::InvalidParams, err.to_string()));
-                }
-                if let Err(err) = dirs.resolve_artifact_path(p) {
-                    return Err(ErrorObject::new(ErrorCode::InvalidParams, err.to_string()));
-                }
-            }
-            Value::Object(nested) => validate_argument_paths_map(nested, dirs)?,
-            Value::Array(items) => validate_argument_paths_array(items, dirs)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn validate_argument_paths_array(items: &[Value], dirs: &DataPlaneDirs) -> Result<(), ErrorObject> {
-    for item in items {
-        match item {
-            Value::Object(nested) => validate_argument_paths_map(nested, dirs)?,
-            Value::Array(inner) => validate_argument_paths_array(inner, dirs)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn engine_subsystems() -> Vec<SubsystemHealth> {
+pub(crate) fn engine_subsystems() -> Vec<SubsystemHealth> {
     vec![
         SubsystemHealth {
             name: "control_plane".into(),
@@ -845,191 +929,6 @@ pub(crate) fn to_object_map<T: serde::Serialize>(
             ErrorCode::InternalError,
             "response did not serialize to JSON object",
         )),
-    }
-}
-
-fn send_health_report_frame(
-    stream: &mut UnixStream,
-    max_frame_bytes: usize,
-    state: &DaemonState,
-) -> Result<(), DaemonError> {
-    let health = HealthReportParams {
-        service_id: ENGINE_SERVICE_ID.to_owned(),
-        status: ServiceHealthStatus::Healthy,
-        version: DAEMON_VERSION.to_owned(),
-        uptime_secs: state.uptime_secs(),
-        heartbeat_age_ms: None,
-        ui_hang_count: None,
-        subsystems: engine_subsystems(),
-        last_error: None,
-    };
-    let health_map = to_object_map(&health).map_err(|err| {
-        DaemonError::ConfigParse(format!("serialize health report: {}", err.message))
-    })?;
-    owo_ctl::write_frame(
-        stream,
-        &Envelope::Notify {
-            method: "health.report".into(),
-            seq: None,
-            ts_ms: None,
-            params: health_map,
-        },
-        max_frame_bytes,
-    )?;
-    Ok(())
-}
-
-fn connect_and_register_owod(
-    owod_socket_path: &Path,
-    state: &DaemonState,
-    policy: &PeerAuthPolicy,
-) -> Result<CtlClient<UnixStream>, DaemonError> {
-    let timeout = Duration::from_millis(HANDSHAKE_TIMEOUT_MS);
-    let mut client = CtlClient::connect_with_policy(owod_socket_path, timeout, policy)?;
-    let pid = std::process::id();
-
-    let hello = HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: None,
-        max_frame_bytes: MAX_RPC_FRAME_BYTES as u32,
-        role: PeerRole::Product,
-        client: ClientIdentity {
-            service_id: Some(ENGINE_SERVICE_ID.to_owned()),
-            version: DAEMON_VERSION.to_owned(),
-            pid,
-            instance_id: format!("owo-engined-{pid}"),
-        },
-        capabilities: engine_capabilities(),
-    };
-    let _ = client.handshake(&hello)?;
-
-    let active_policy = state.mcp_policy_snapshot();
-    let register = RegisterParams {
-        service_id: ENGINE_SERVICE_ID.to_owned(),
-        version: DAEMON_VERSION.to_owned(),
-        pid,
-        direct_socket_path: Some(state.control_socket_path.display().to_string()),
-        capabilities: engine_capabilities(),
-        abilities: engine_ability_manifest_for_policy(&active_policy),
-    };
-    let reg_map = to_object_map(&register).map_err(|err| {
-        DaemonError::ConfigParse(format!("serialize register params: {}", err.message))
-    })?;
-    let _ = client.call("register", reg_map)?;
-
-    let health = HealthReportParams {
-        service_id: ENGINE_SERVICE_ID.to_owned(),
-        status: ServiceHealthStatus::Healthy,
-        version: DAEMON_VERSION.to_owned(),
-        uptime_secs: state.uptime_secs(),
-        heartbeat_age_ms: None,
-        ui_hang_count: None,
-        subsystems: engine_subsystems(),
-        last_error: None,
-    };
-    let health_map = to_object_map(&health).map_err(|err| {
-        DaemonError::ConfigParse(format!("serialize health report: {}", err.message))
-    })?;
-    client.send_notify("health.report", None, None, health_map)?;
-
-    Ok(client)
-}
-
-fn run_owod_bridge_loop(owod_socket_path: &Path, state: &DaemonState, policy: &PeerAuthPolicy) {
-    let mut reconnect = ReconnectMachine::new(BackoffConfig::default(), 0x0E16_1E01);
-    while !state.shutdown.load(Ordering::SeqCst) {
-        reconnect.on_connect_start();
-        match connect_and_register_owod(owod_socket_path, state, policy) {
-            Ok(client) => {
-                reconnect.on_handshake_complete();
-                let max_bytes = client.max_frame_bytes().min(MAX_RPC_FRAME_BYTES);
-                let mut stream = client.into_inner();
-                let timeout_ok = stream
-                    .set_read_timeout(Some(Duration::from_millis(MAX_COMMAND_TIMEOUT_MS)))
-                    .is_ok()
-                    && stream
-                        .set_write_timeout(Some(Duration::from_millis(WRITE_TIMEOUT_MS)))
-                        .is_ok();
-                if timeout_ok {
-                    serve_owod_client_loop(&mut stream, max_bytes, state);
-                }
-                if !state.shutdown.load(Ordering::SeqCst) {
-                    let delay = reconnect.on_failure();
-                    sleep_interruptible(delay, &state.shutdown);
-                }
-            }
-            Err(_) => {
-                let delay = reconnect.on_failure();
-                sleep_interruptible(delay, &state.shutdown);
-            }
-        }
-    }
-}
-
-fn serve_owod_client_loop(stream: &mut UnixStream, max_frame_bytes: usize, state: &DaemonState) {
-    let cap = max_frame_bytes.min(MAX_RPC_FRAME_BYTES);
-    let poll_step = Duration::from_millis(250);
-    let heartbeat_interval = Duration::from_millis(PING_INTERVAL_MS);
-    let mut last_heartbeat = Instant::now();
-
-    while !state.shutdown.load(Ordering::SeqCst) {
-        if last_heartbeat.elapsed() >= heartbeat_interval {
-            if send_health_report_frame(stream, cap, state).is_err() {
-                return;
-            }
-            last_heartbeat = Instant::now();
-        }
-
-        let ready = match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_step) {
-            Ok(r) => r,
-            Err(CtlError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::Interrupted =>
-            {
-                continue;
-            }
-            Err(_) => return,
-        };
-        if ready.hangup && !ready.readable {
-            return;
-        }
-        if !ready.readable {
-            continue;
-        }
-
-        match owo_ctl::read_frame(stream, cap) {
-            Ok(Envelope::Ping { ts_ms }) => {
-                if owo_ctl::write_frame(stream, &Envelope::Pong { ts_ms }, cap).is_err() {
-                    return;
-                }
-            }
-            Ok(Envelope::Req { id, method, params }) => {
-                let response = match dispatch_request(&method, params, state) {
-                    Ok(result) => Envelope::ResOk { id, result },
-                    Err(error) => Envelope::ResErr { id, error },
-                };
-                if owo_ctl::write_frame(stream, &response, cap).is_err() {
-                    return;
-                }
-            }
-            Ok(Envelope::Notify { method, .. }) if method == "hub.draining" => {
-                return;
-            }
-            Ok(_) => {}
-            Err(_) => return,
-        }
-    }
-}
-
-fn sleep_interruptible(total: Duration, shutdown: &AtomicBool) {
-    let step = Duration::from_millis(25);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < total && !shutdown.load(Ordering::SeqCst) {
-        let remaining = total.saturating_sub(elapsed);
-        let chunk = remaining.min(step);
-        thread::sleep(chunk);
-        elapsed = elapsed.saturating_add(chunk);
     }
 }
 
