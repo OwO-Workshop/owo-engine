@@ -107,6 +107,8 @@ pub(crate) fn op_pie_control(
     if let Some(ch) = pie.chain_hash() {
         out.insert("chain_hash".into(), Value::String(hex_encode_32(&ch)));
     }
+    let pie_tick = pie.tick();
+    drop(pie);
     if action != "status" {
         let lvl = match action {
             "step_forward" | "step_backward" => LogLevel::Debug,
@@ -117,7 +119,7 @@ pub(crate) fn op_pie_control(
             lvl,
             "engine::pie",
             &format!("pie.{action}"),
-            fields(&[("tick", json!(pie.tick()))]),
+            fields([("tick", json!(pie_tick))]),
         );
     }
     Ok(out)
@@ -195,12 +197,13 @@ pub(crate) fn op_replay_scrub(
                 Value::String(hex_encode_32(&scrubber.chain_hash())),
             );
             *slot = Some(scrubber);
+            drop(slot);
             log_state_event(
                 state,
                 LogLevel::Info,
                 "engine::replay",
                 "replay.scrub_loaded",
-                fields(&[
+                fields([
                     ("ticks", json!(ticks)),
                     ("tick_rate_hz", json!(tick_rate_hz)),
                 ]),
@@ -237,12 +240,13 @@ pub(crate) fn op_replay_scrub(
                 "chain_hash".into(),
                 Value::String(hex_encode_32(&res.chain_hash)),
             );
+            drop(slot);
             log_state_event(
                 state,
                 LogLevel::Debug,
                 "engine::replay",
                 "replay.scrub_seeked",
-                fields(&[
+                fields([
                     ("tick", json!(res.tick)),
                     ("ticks_replayed", json!(res.ticks_replayed)),
                 ]),
@@ -286,12 +290,13 @@ pub(crate) fn op_replay_scrub(
                 "frame_bytes".into(),
                 Value::from(baked_input_to_le_bytes(new_input).len() as u64),
             );
+            drop(slot);
             log_state_event(
                 state,
                 LogLevel::Info,
                 "engine::replay",
                 "replay.scrub_edited",
-                fields(&[
+                fields([
                     ("edited_tick_index", json!(rep.edited_tick_index)),
                     ("total_ticks", json!(rep.total_ticks)),
                 ]),
@@ -544,6 +549,7 @@ pub(crate) fn op_viewport_pick(
     let ray = owo_engine_editor_ir::IntRay::new(origin, direction);
     let bus = lock_unpoisoned(&state.editor_bus);
     let hit = raycast_pick_scene(bus.scene(), &ray);
+    drop(bus);
 
     let mut out = Map::new();
     let matched = hit.is_some();
@@ -553,7 +559,7 @@ pub(crate) fn op_viewport_pick(
         LogLevel::Debug,
         "engine::viewport",
         "viewport.pick",
-        fields(&[("matched", json!(matched))]),
+        fields([("matched", json!(matched))]),
     );
     out.insert(
         "hit".into(),

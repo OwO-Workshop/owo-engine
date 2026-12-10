@@ -244,7 +244,7 @@ pub(super) fn op_sim_run(
             LogLevel::Info,
             "engine::sim",
             "sim.run_completed",
-            fields(&[
+            fields([
                 ("target", json!("active_scene")),
                 ("ticks", json!(driver.tick_count())),
                 ("tape_bytes", json!(encoded.len() as u64)),
@@ -299,7 +299,7 @@ pub(super) fn op_sim_run(
         LogLevel::Info,
         "engine::sim",
         "sim.run_completed",
-        fields(&[
+        fields([
             ("target", json!(target)),
             ("ticks", json!(report.ticks_verified)),
             ("tape_bytes", json!(encoded.len() as u64)),
@@ -402,7 +402,7 @@ pub(super) fn op_replay_verify(
             LogLevel::Warn,
             "engine::replay",
             "replay.verify_failed",
-            fields(&[
+            fields([
                 ("target", json!(target)),
                 ("reason", json!("state_hash_mismatch")),
             ]),
@@ -420,7 +420,7 @@ pub(super) fn op_replay_verify(
             LogLevel::Warn,
             "engine::replay",
             "replay.verify_failed",
-            fields(&[
+            fields([
                 ("target", json!(target)),
                 ("reason", json!("chain_hash_mismatch")),
             ]),
@@ -436,7 +436,7 @@ pub(super) fn op_replay_verify(
         LogLevel::Info,
         "engine::replay",
         "replay.verified",
-        fields(&[
+        fields([
             ("target", json!(target)),
             ("ticks", json!(report.ticks_verified)),
             ("state_hash", json!(actual_state)),
@@ -524,7 +524,7 @@ pub(super) fn op_replay_bisect(
                 LogLevel::Info,
                 "engine::replay",
                 "replay.bisect_completed",
-                fields(&[
+                fields([
                     ("target", json!(target)),
                     ("outcome", json!("identical")),
                     ("total_ticks", json!(report.total_ticks)),
@@ -541,7 +541,7 @@ pub(super) fn op_replay_bisect(
                 LogLevel::Warn,
                 "engine::replay",
                 "replay.bisect_completed",
-                fields(&[
+                fields([
                     ("target", json!(target)),
                     ("outcome", json!("diverged")),
                     ("divergent_tick", json!(detail.tick)),
@@ -754,7 +754,7 @@ fn capture_viewport_artifact_with_camera(
         cap_level,
         "engine::viewport",
         "viewport.captured",
-        fields(&[
+        fields([
             ("width", json!(width)),
             ("height", json!(height)),
             ("backend", json!(backend_name)),

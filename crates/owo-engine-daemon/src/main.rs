@@ -218,7 +218,7 @@ fn main() -> std::process::ExitCode {
                 LogLevel::Error,
                 "engine::main",
                 "daemon.bind_failed",
-                logging::fields(&[
+                logging::fields([
                     ("code", json!(err.code())),
                     ("error", json!(err.to_string())),
                 ]),
@@ -234,7 +234,7 @@ fn main() -> std::process::ExitCode {
             LogLevel::Error,
             "engine::main",
             "daemon.run_failed",
-            logging::fields(&[
+            logging::fields([
                 ("code", json!(err.code())),
                 ("error", json!(err.to_string())),
             ]),

@@ -4,11 +4,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use owo_ctl::ConfigChangedParams;
 pub use owo_ctl::logging::{
     DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, LogContext, LogLevel, LoggerConfig,
     MAX_MAX_FILE_MB, MAX_MAX_ROTATED_FILES, MIN_MAX_FILE_MB, MIN_MAX_ROTATED_FILES, OwoLogger,
@@ -17,19 +16,26 @@ use serde_json::{Map, Value, json};
 
 use crate::abilities::ENGINE_SERVICE_ID;
 use crate::control::DaemonState;
-use crate::limits::lock_unpoisoned;
-use crate::paths::{default_owo_config_path, read_secure_toml_file};
+use crate::error::DaemonError;
+use crate::paths::{default_owo_config_path, read_secure_toml_file, reject_traversal_or_control};
 
 /// Canonical OwO service ID for `~/Library/Logs/OwO/engine.jsonl`.
 pub const LOG_SERVICE_ID: &str = ENGINE_SERVICE_ID;
 
+static CONFIG_WARNED: AtomicBool = AtomicBool::new(false);
 static SINK_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Emits at most one process-wide stderr warning when the log sink or config fails
+fn warn_config_once(msg: &str) {
+    if !CONFIG_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("owo-engined: logging config warning: {msg}");
+    }
+}
+
+/// Emits at most one process-wide stderr warning when the log sink fails
 /// (`policies/logging.md` §3.1, §5.1, `RULE-025`).
 fn warn_sink_once(msg: &str) {
     if !SINK_WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!("owo-engined: logging warning: {msg}");
+        eprintln!("owo-engined: logging sink warning: {msg}");
     }
 }
 
@@ -109,16 +115,16 @@ pub fn parse_owo_toml_logging(raw: &str, service_id: &str) -> Result<OwoLoggingS
 }
 
 /// Loads `[logging]` settings from `path` (default `~/.config/owo/owo.toml`) fail-closed:
-/// missing file yields defaults; symlinks, group/world perms, traversal, or malformed TOML fail.
+/// validates traversal/control bytes first, returns defaults when absent, and rejects symlinks,
+/// group/world perms, TOCTOU swaps, or malformed TOML.
 pub fn load_owo_toml_logging(path: &Path, service_id: &str) -> Result<OwoLoggingSettings, String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {
-            let raw = read_secure_toml_file(path, "owo.toml", "owo_toml_bytes")
-                .map_err(|err| err.to_string())?;
-            parse_owo_toml_logging(&raw, service_id)
+    reject_traversal_or_control(path).map_err(|err| err.to_string())?;
+    match read_secure_toml_file(path, "owo.toml", "owo_toml_bytes") {
+        Ok(raw) => parse_owo_toml_logging(&raw, service_id),
+        Err(DaemonError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(OwoLoggingSettings::default())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(OwoLoggingSettings::default()),
-        Err(err) => Err(format!("lstat {}: {err}", path.display())),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -128,25 +134,16 @@ pub fn build_engine_logger_config(
     owo_toml_path: Option<&Path>,
     log_dir: Option<PathBuf>,
 ) -> LoggerConfig {
-    let settings = match owo_toml_path {
-        Some(path) => match load_owo_toml_logging(path, LOG_SERVICE_ID) {
-            Ok(s) => s,
-            Err(err) => {
-                warn_sink_once(&err);
-                OwoLoggingSettings::default()
-            }
-        },
-        None => match default_owo_config_path(None) {
-            Ok(path) => match load_owo_toml_logging(&path, LOG_SERVICE_ID) {
-                Ok(s) => s,
-                Err(err) => {
-                    warn_sink_once(&err);
-                    OwoLoggingSettings::default()
-                }
-            },
-            Err(_) => OwoLoggingSettings::default(),
-        },
-    };
+    let resolved_path = owo_toml_path
+        .map(Path::to_path_buf)
+        .or_else(|| default_owo_config_path(None).ok());
+    let settings = resolved_path
+        .and_then(|p| {
+            load_owo_toml_logging(&p, LOG_SERVICE_ID)
+                .map_err(|err| warn_config_once(&err))
+                .ok()
+        })
+        .unwrap_or_default();
 
     let mut cfg = LoggerConfig::for_service(LOG_SERVICE_ID)
         .with_max_file_mb(settings.max_file_mb)
@@ -172,14 +169,21 @@ pub fn init_global_engine_logger(
     }
 }
 
-/// Builds a JSON field map from static key/value pairs.
+/// Builds a JSON field map from key/value pairs without cloning values.
 #[must_use]
-pub fn fields(pairs: &[(&str, Value)]) -> Map<String, Value> {
-    let mut map = Map::with_capacity(pairs.len());
+pub fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
+    let mut map = Map::with_capacity(N);
     for (k, v) in pairs {
-        map.insert((*k).to_owned(), v.clone());
+        map.insert(k.to_owned(), v);
     }
     map
+}
+
+fn resolve_active_logger(logger: Option<&OwoLogger>) -> Option<&OwoLogger> {
+    match logger {
+        Some(l) => Some(l),
+        None => OwoLogger::global(),
+    }
 }
 
 /// Emits a structured JSONL event using `logger` if provided, falling back to `OwoLogger::global()`.
@@ -191,12 +195,8 @@ pub fn emit_with_logger(
     ctx: LogContext<'_>,
     event_fields: Map<String, Value>,
 ) {
-    let active: &OwoLogger = match logger {
-        Some(l) => l,
-        None => match OwoLogger::global() {
-            Some(g) => g,
-            None => return,
-        },
+    let Some(active) = resolve_active_logger(logger) else {
+        return;
     };
     if let Err(err) = active.emit(level, target, event, ctx, event_fields) {
         warn_sink_once(&err.to_string());
@@ -234,19 +234,6 @@ pub fn log_state_event(
     );
 }
 
-/// Emits a structured JSONL event with correlation IDs using `state`'s logger (or global).
-pub fn log_state_event_ctx(
-    state: &DaemonState,
-    level: LogLevel,
-    target: &str,
-    event: &str,
-    ctx: LogContext<'_>,
-    event_fields: Map<String, Value>,
-) {
-    let logger = state.logger_snapshot();
-    emit_with_logger(logger.as_deref(), level, target, event, ctx, event_fields);
-}
-
 /// Emits a structured JSONL event for a deterministic play session lifecycle milestone.
 pub fn log_play_event(
     logger: Option<&OwoLogger>,
@@ -270,7 +257,7 @@ pub fn log_play_event(
             session_id: Some(session_id),
             request_id: None,
         },
-        fields(&[
+        fields([
             ("tick", json!(tick)),
             ("state_hash", json!(state_hash)),
             ("chain_hash", json!(chain_hash)),
@@ -290,36 +277,63 @@ pub fn reload_logger_from_owo_toml(
     Ok((previous, settings.level))
 }
 
-/// Handles an `owod` `config.changed` notification, reloading `[logging]` live when `owo.toml`
-/// changes without restarting `owo-engined`.
-pub fn handle_config_changed(params: &Map<String, Value>, state: &DaemonState) -> bool {
-    let parsed = serde_json::from_value::<ConfigChangedParams>(Value::Object(params.clone()));
-    let (file, changed_keys) = match parsed {
-        Ok(p) => (p.file, p.changed_keys),
-        Err(_) => {
-            let Some(file) = params.get("file").and_then(Value::as_str) else {
-                return false;
-            };
-            let keys = params
-                .get("changed_keys")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            (file.to_owned(), keys)
+fn reload_and_log(active: &OwoLogger, path: &Path, source: &str, log_unchanged: bool) -> bool {
+    match reload_logger_from_owo_toml(active, path) {
+        Ok((prev, next)) => {
+            if prev != next || log_unchanged {
+                let lvl = if prev != next {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Debug
+                };
+                emit_with_logger(
+                    Some(active),
+                    lvl,
+                    "engine::logging",
+                    "config.logging_reloaded",
+                    LogContext::default(),
+                    fields([
+                        ("source", json!(source)),
+                        ("previous_level", json!(prev.as_str())),
+                        ("level", json!(next.as_str())),
+                        ("effective_level", json!(active.effective_level().as_str())),
+                    ]),
+                );
+            }
+            true
         }
-    };
+        Err(err) => {
+            emit_with_logger(
+                Some(active),
+                LogLevel::Warn,
+                "engine::logging",
+                "config.logging_reload_failed",
+                LogContext::default(),
+                fields([("source", json!(source)), ("reason", json!(err))]),
+            );
+            false
+        }
+    }
+}
 
+/// Handles a `config.changed` notification, reloading `[logging]` live when `owo.toml`
+/// changes without restarting `owo-engined`.
+pub fn handle_config_changed(
+    params: &Map<String, Value>,
+    state: &DaemonState,
+    source: &str,
+) -> bool {
+    let Some(file) = params.get("file").and_then(Value::as_str) else {
+        return false;
+    };
     if file != "owo.toml" {
         return false;
     }
-    if !changed_keys.is_empty()
-        && !changed_keys
+    if let Some(arr) = params.get("changed_keys").and_then(Value::as_array)
+        && !arr.is_empty()
+        && !arr
             .iter()
+            .filter_map(Value::as_str)
             .any(|k| k == "logging" || k.starts_with("logging."))
     {
         return false;
@@ -333,79 +347,51 @@ pub fn handle_config_changed(params: &Map<String, Value>, state: &DaemonState) -
     };
 
     let state_logger = state.logger_snapshot();
-    let active: &OwoLogger = match state_logger.as_deref() {
-        Some(l) => l,
-        None => match OwoLogger::global() {
-            Some(g) => g,
-            None => return false,
-        },
+    let Some(active) = resolve_active_logger(state_logger.as_deref()) else {
+        return false;
     };
 
-    match reload_logger_from_owo_toml(active, &owo_path) {
-        Ok((prev, next)) => {
-            let lvl = if prev != next {
-                LogLevel::Info
-            } else {
-                LogLevel::Debug
-            };
-            emit_with_logger(
-                Some(active),
-                lvl,
-                "engine::logging",
-                "config.logging_reloaded",
-                LogContext::default(),
-                fields(&[
-                    ("source", json!("owod.config.changed")),
-                    ("previous_level", json!(prev.as_str())),
-                    ("level", json!(next.as_str())),
-                    ("effective_level", json!(active.effective_level().as_str())),
-                ]),
-            );
-            true
-        }
-        Err(err) => {
-            emit_with_logger(
-                Some(active),
-                LogLevel::Warn,
-                "engine::logging",
-                "config.logging_reload_failed",
-                LogContext::default(),
-                fields(&[
-                    ("source", json!("owod.config.changed")),
-                    ("reason", json!(err)),
-                ]),
-            );
-            false
-        }
-    }
+    reload_and_log(active, &owo_path, source, true)
 }
 
 /// Standalone `owo.toml` file watcher for live `[logging]` hot reload when `owod` is absent.
 pub struct OwoConfigWatcher {
-    _watcher: Mutex<Option<RecommendedWatcher>>,
+    _watcher: RecommendedWatcher,
 }
 
 impl OwoConfigWatcher {
-    /// Starts watching `owo_toml_path`'s parent directory for changes to `owo.toml` and applies
-    /// `[logging]` level updates live via `set_level()`.
+    /// Starts watching `owo_toml_path`'s non-symlink parent directory for changes to `owo.toml`
+    /// and applies `[logging]` level updates live via `set_level()`.
     pub fn start(owo_toml_path: PathBuf, logger: Option<Arc<OwoLogger>>) -> Result<Self, String> {
+        reject_traversal_or_control(&owo_toml_path).map_err(|err| err.to_string())?;
         let parent = owo_toml_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| "owo.toml path has no parent directory".to_owned())?
             .to_path_buf();
-        if !parent.is_dir() {
+        let meta = fs::symlink_metadata(&parent)
+            .map_err(|err| format!("lstat {}: {err}", parent.display()))?;
+        if meta.file_type().is_symlink() {
             return Err(format!(
-                "owo.toml parent directory does not exist: {}",
+                "refusing symlink owo.toml parent directory: {}",
                 parent.display()
             ));
         }
+        if !meta.is_dir() {
+            return Err(format!(
+                "owo.toml parent path is not a directory: {}",
+                parent.display()
+            ));
+        }
+        let canonical_parent = fs::canonicalize(&parent)
+            .map_err(|err| format!("canonicalize {}: {err}", parent.display()))?;
         let target_name = owo_toml_path
             .file_name()
             .ok_or_else(|| "owo.toml path has no filename".to_owned())?
             .to_os_string();
 
         let watch_path = owo_toml_path;
+        let filter_parent = canonical_parent.clone();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
@@ -413,71 +399,27 @@ impl OwoConfigWatcher {
             if matches!(event.kind, EventKind::Access(_)) {
                 return;
             }
-            let touches_target = event
-                .paths
-                .iter()
-                .any(|p| p.file_name() == Some(target_name.as_os_str()));
+            let touches_target = event.paths.iter().any(|p| {
+                p.file_name() == Some(target_name.as_os_str())
+                    && p.parent()
+                        .is_some_and(|dir| dir == filter_parent || dir == parent)
+            });
             if !touches_target {
                 return;
             }
-            let active: &OwoLogger = match logger.as_deref() {
-                Some(l) => l,
-                None => match OwoLogger::global() {
-                    Some(g) => g,
-                    None => return,
-                },
-            };
-            match reload_logger_from_owo_toml(active, &watch_path) {
-                Ok((prev, next)) if prev != next => {
-                    emit_with_logger(
-                        Some(active),
-                        LogLevel::Info,
-                        "engine::logging",
-                        "config.logging_reloaded",
-                        LogContext::default(),
-                        fields(&[
-                            ("source", json!("standalone.owo_toml")),
-                            ("previous_level", json!(prev.as_str())),
-                            ("level", json!(next.as_str())),
-                            ("effective_level", json!(active.effective_level().as_str())),
-                        ]),
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    emit_with_logger(
-                        Some(active),
-                        LogLevel::Warn,
-                        "engine::logging",
-                        "config.logging_reload_failed",
-                        LogContext::default(),
-                        fields(&[
-                            ("source", json!("standalone.owo_toml")),
-                            ("reason", json!(err)),
-                        ]),
-                    );
-                }
+            if let Some(active) = resolve_active_logger(logger.as_deref()) {
+                let _ = reload_and_log(active, &watch_path, "standalone.owo_toml", false);
             }
         })
         .map_err(|err| format!("create owo.toml watcher: {err}"))?;
 
         watcher
-            .watch(&parent, RecursiveMode::NonRecursive)
-            .map_err(|err| format!("watch {}: {err}", parent.display()))?;
+            .watch(&canonical_parent, RecursiveMode::NonRecursive)
+            .map_err(|err| format!("watch {}: {err}", canonical_parent.display()))?;
 
-        Ok(Self {
-            _watcher: Mutex::new(Some(watcher)),
-        })
+        Ok(Self { _watcher: watcher })
     }
 
     /// Stops the standalone `owo.toml` watcher cleanly.
-    pub fn shutdown(&self) {
-        let _ = lock_unpoisoned(&self._watcher).take();
-    }
-}
-
-impl Drop for OwoConfigWatcher {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
+    pub fn shutdown(self) {}
 }

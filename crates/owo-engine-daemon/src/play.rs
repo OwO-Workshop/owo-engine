@@ -372,7 +372,7 @@ impl PlaySessionStore {
                         session_id: Some(&id),
                         request_id: None,
                     },
-                    fields(&[("error", json!(err.message))]),
+                    fields([("error", json!(err.message))]),
                 );
             }
         }
@@ -447,6 +447,7 @@ pub(crate) fn op_play_session_start(
     let state_hash = driver.state_hash();
     let chain_hash = driver.chain_hash();
 
+    let logger = state.logger_snapshot();
     let mut guard = lock_unpoisoned(&state.play_sessions.inner);
     if guard.sessions.len() >= MAX_PLAY_SESSIONS {
         return Err(ErrorObject::new(
@@ -459,7 +460,6 @@ pub(crate) fn op_play_session_start(
     let next_seq = guard.next_session_seq.saturating_add(1);
     let session_id = format!("play_{next_seq:08x}");
 
-    let logger = state.logger_snapshot();
     let event_seq = guard.emit_event(
         logger.as_deref(),
         &session_id,
@@ -677,6 +677,7 @@ pub(crate) fn op_play_act(
     let encoded_hex = format!("{:016x}", u64::from_be_bytes(encoded_bytes));
     let core_input = input_snapshot_to_core_parity(input);
 
+    let logger = state.logger_snapshot();
     let mut guard = lock_unpoisoned(&state.play_sessions.inner);
     let session = guard.sessions.get_mut(session_id).ok_or_else(|| {
         ErrorObject::new(
@@ -758,7 +759,6 @@ pub(crate) fn op_play_act(
     let chain_hash = session.driver.chain_hash();
     let branch_count = session.branch_count;
 
-    let logger = state.logger_snapshot();
     let event_seq = guard.emit_event(
         logger.as_deref(),
         session_id,
@@ -824,6 +824,7 @@ pub(crate) fn op_play_rewind(
         mut event_seq,
         maybe_tape,
     ) = {
+        let logger = state.logger_snapshot();
         let mut guard = lock_unpoisoned(&state.play_sessions.inner);
         let session = guard.sessions.get_mut(session_id).ok_or_else(|| {
             ErrorObject::new(
@@ -915,7 +916,6 @@ pub(crate) fn op_play_rewind(
             None
         };
 
-        let logger = state.logger_snapshot();
         let event_seq = guard.emit_event(
             logger.as_deref(),
             session_id,

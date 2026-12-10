@@ -151,7 +151,7 @@ pub(crate) fn run_owod_bridge_loop(
                         LogLevel::Warn,
                         "engine::owod",
                         "owod.disconnected",
-                        fields(&[("retry_delay_ms", json!(delay.as_millis() as u64))]),
+                        fields([("retry_delay_ms", json!(delay.as_millis() as u64))]),
                     );
                     sleep_interruptible(delay, &state.shutdown);
                 }
@@ -210,7 +210,7 @@ fn serve_owod_client_loop(stream: &mut UnixStream, max_frame_bytes: usize, state
                 }
             }
             Ok(Envelope::Notify { method, params, .. }) if method == "config.changed" => {
-                let _ = handle_config_changed(&params, state);
+                let _ = handle_config_changed(&params, state, "owod.config.changed");
             }
             Ok(Envelope::Notify { method, .. }) if method == "hub.draining" => {
                 return;

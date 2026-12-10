@@ -30,8 +30,10 @@ use owo_engine_daemon::mcp::McpPolicy;
 use serde_json::{Map, Value, json};
 
 fn write_private_file(path: &Path, content: &str) {
-    fs::write(path, content).expect("write private file");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let tmp_path = path.with_extension("toml.tmp");
+    fs::write(&tmp_path, content).expect("write temp private file");
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    fs::rename(&tmp_path, path).expect("atomic rename private file");
 }
 
 fn read_jsonl_records(path: &Path) -> Vec<Value> {
@@ -112,6 +114,17 @@ fn parses_owo_toml_logging_precedence_and_rejects_insecure_files() {
     let link = tmp.path().join("owo-link.toml");
     symlink(&cfg, &link).expect("symlink");
     assert!(load_owo_toml_logging(&link, LOG_SERVICE_ID).is_err());
+
+    // Missing path containing '..' traversal must fail closed (not return defaults)
+    let traversal = tmp.path().join("../nonexistent-owo.toml");
+    assert!(load_owo_toml_logging(&traversal, LOG_SERVICE_ID).is_err());
+
+    // Symlinked parent directory must be rejected by OwoConfigWatcher::start
+    let real_dir = tmp.path().join("real_cfg_dir");
+    fs::create_dir_all(&real_dir).expect("mkdir real_cfg_dir");
+    let link_dir = tmp.path().join("link_cfg_dir");
+    symlink(&real_dir, &link_dir).expect("symlink dir");
+    assert!(OwoConfigWatcher::start(link_dir.join("owo.toml"), None).is_err());
 }
 
 #[test]
@@ -226,7 +239,11 @@ fn emits_schema_compliant_redacted_jsonl_and_reloads_live_via_config_changed() {
     })
     .expect("serialize ConfigChangedParams");
     let params_map = params_val.as_object().expect("object").clone();
-    assert!(handle_config_changed(&params_map, server.state()));
+    assert!(handle_config_changed(
+        &params_map,
+        server.state(),
+        "owod.config.changed"
+    ));
     assert_eq!(logger.level(), LogLevel::Debug);
 
     // 3. Now Debug events (viewport.pick, ipc.command_invoked, play.tick_advanced) are emitted
@@ -407,7 +424,6 @@ fn owod_bridge_applies_live_config_changed_notification() {
     })
     .expect("bind daemon");
     server.state().set_logger(Arc::clone(&logger));
-    // Point standalone watcher at a nonexistent subdir so ONLY owod config.changed triggers reload
     server.state().set_owo_config_path(owo_toml.clone());
     let shutdown = server.shutdown_handle();
 
@@ -467,7 +483,16 @@ fn owod_bridge_applies_live_config_changed_notification() {
     owo_ctl::write_frame(&mut raw, &notify, 256 * 1024).expect("send config.changed");
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && logger.level() != LogLevel::Debug {
+    while Instant::now() < deadline {
+        let records = read_jsonl_records(&logger.log_path());
+        if logger.level() == LogLevel::Debug
+            && records.iter().any(|r| {
+                r["event"] == "config.logging_reloaded"
+                    && r["fields"]["source"] == "owod.config.changed"
+            })
+        {
+            break;
+        }
         thread::sleep(Duration::from_millis(20));
     }
 

@@ -353,7 +353,7 @@ impl WorkspaceWatcher {
             LogLevel::Info,
             "engine::watcher",
             "watcher.started",
-            fields(&[
+            fields([
                 ("debounce_ms", json!(config.debounce_ms)),
                 ("has_watched_scene", json!(watched_scene_present)),
             ]),
@@ -453,7 +453,7 @@ fn watcher_loop(
                 LogLevel::Warn,
                 "engine::watcher",
                 "watcher.overflow",
-                fields(&[("has_watched_scene", json!(watched_scene_rel.is_some()))]),
+                fields([("has_watched_scene", json!(watched_scene_rel.is_some()))]),
             );
             if let Some(scene_rel) = watched_scene_rel {
                 coalescer.push(RawWatchEvent {
@@ -508,23 +508,30 @@ fn ingest_os_path(
             }
         }
         Err(DaemonError::SymlinkRefused(_)) => {
-            let mut s = lock_unpoisoned(shared);
-            s.stats.rejected_symlink_escapes = s.stats.rejected_symlink_escapes.saturating_add(1);
+            let count = {
+                let mut s = lock_unpoisoned(shared);
+                s.stats.rejected_symlink_escapes =
+                    s.stats.rejected_symlink_escapes.saturating_add(1);
+                s.stats.rejected_symlink_escapes
+            };
             log_event(
                 LogLevel::Warn,
                 "engine::watcher",
                 "watcher.symlink_rejected",
-                fields(&[("rejected_count", json!(s.stats.rejected_symlink_escapes))]),
+                fields([("rejected_count", json!(count))]),
             );
         }
         Err(_) => {
-            let mut s = lock_unpoisoned(shared);
-            s.stats.rejected_invalid_paths = s.stats.rejected_invalid_paths.saturating_add(1);
+            let count = {
+                let mut s = lock_unpoisoned(shared);
+                s.stats.rejected_invalid_paths = s.stats.rejected_invalid_paths.saturating_add(1);
+                s.stats.rejected_invalid_paths
+            };
             log_event(
                 LogLevel::Warn,
                 "engine::watcher",
                 "watcher.invalid_path_rejected",
-                fields(&[("rejected_count", json!(s.stats.rejected_invalid_paths))]),
+                fields([("rejected_count", json!(count))]),
             );
         }
     }
@@ -556,7 +563,7 @@ fn process_coalesced_batch(
                         LogLevel::Info,
                         "engine::watcher",
                         "watcher.scene_reloaded",
-                        fields(&[("scene", json!(scene_rel)), ("revision", json!(new_rev))]),
+                        fields([("scene", json!(scene_rel)), ("revision", json!(new_rev))]),
                     );
                     editor_events.push(EditorEvent::TransactionApplied {
                         label: format!("workspace.reload:{scene_rel}"),
@@ -570,7 +577,7 @@ fn process_coalesced_batch(
                         LogLevel::Warn,
                         "engine::watcher",
                         "watcher.scene_reload_failed",
-                        fields(&[
+                        fields([
                             ("scene", json!(scene_rel)),
                             ("error", json!(err.to_string())),
                         ]),
@@ -596,7 +603,7 @@ fn process_coalesced_batch(
             LogLevel::Debug,
             "engine::watcher",
             "watcher.batch_processed",
-            fields(&[
+            fields([
                 ("revision", json!(broadcast.revision)),
                 ("coalesced_count", json!(broadcast.coalesced_count)),
                 ("changed_paths_count", json!(broadcast.changed_paths.len())),

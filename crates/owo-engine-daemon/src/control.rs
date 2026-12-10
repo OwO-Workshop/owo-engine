@@ -267,16 +267,27 @@ impl DaemonServer {
     /// Runs the standalone `control.sock` accept loop (and optional `owod.sock` bridge thread)
     /// until `shutdown` is signalled via `shutdown_handle()` or `update.drain`.
     pub fn run(&self) -> Result<(), DaemonError> {
-        let owo_cfg_watcher = self
-            .state
-            .owo_config_path_snapshot()
-            .and_then(|p| OwoConfigWatcher::start(p, self.state.logger_snapshot()).ok());
+        let owo_cfg_watcher = self.state.owo_config_path_snapshot().and_then(|p| {
+            match OwoConfigWatcher::start(p, self.state.logger_snapshot()) {
+                Ok(w) => Some(w),
+                Err(reason) => {
+                    log_state_event(
+                        &self.state,
+                        LogLevel::Debug,
+                        "engine::logging",
+                        "config.watcher_skipped",
+                        fields([("reason", json!(reason))]),
+                    );
+                    None
+                }
+            }
+        });
         log_state_event(
             &self.state,
             LogLevel::Info,
             "engine::control",
             "daemon.started",
-            fields(&[
+            fields([
                 ("version", json!(DAEMON_VERSION)),
                 ("owod_bridge", json!(self.owod_socket_path.is_some())),
                 (
@@ -336,7 +347,7 @@ impl DaemonServer {
                             LogLevel::Warn,
                             "engine::ipc",
                             "ipc.connection_limit_reached",
-                            fields(&[("max_connections", json!(MAX_CONCURRENT_CONNECTIONS))]),
+                            fields([("max_connections", json!(MAX_CONCURRENT_CONNECTIONS))]),
                         );
                         drop(stream);
                         continue;
@@ -354,7 +365,7 @@ impl DaemonServer {
                                     LogLevel::Warn,
                                     "engine::ipc",
                                     "ipc.client_error",
-                                    fields(&[
+                                    fields([
                                         ("peer_pid", json!(peer_pid)),
                                         ("error", json!(err.to_string())),
                                     ]),
@@ -367,7 +378,7 @@ impl DaemonServer {
                             LogLevel::Error,
                             "engine::ipc",
                             "ipc.client_spawn_failed",
-                            fields(&[
+                            fields([
                                 ("peer_pid", json!(peer_pid)),
                                 ("error", json!(err.to_string())),
                             ]),
@@ -386,7 +397,7 @@ impl DaemonServer {
                         LogLevel::Warn,
                         "engine::ipc",
                         "ipc.accept_failed",
-                        fields(&[("error", json!(err.to_string()))]),
+                        fields([("error", json!(err.to_string()))]),
                     );
                     continue;
                 }
@@ -411,7 +422,7 @@ impl DaemonServer {
             LogLevel::Info,
             "engine::control",
             "daemon.stopped",
-            fields(&[("uptime_secs", json!(self.state.uptime_secs()))]),
+            fields([("uptime_secs", json!(self.state.uptime_secs()))]),
         );
         Ok(())
     }
@@ -528,7 +539,7 @@ fn serve_handshaken_stream<S: Read + Write>(
             }
             Envelope::Notify { method, params, .. } => {
                 if method == "config.changed" {
-                    let _ = handle_config_changed(&params, state);
+                    let _ = handle_config_changed(&params, state, "control.config.changed");
                 } else if method == "event.emit"
                     && let Err(err) = validate_event_emit(params)
                 {
@@ -537,7 +548,7 @@ fn serve_handshaken_stream<S: Read + Write>(
                         LogLevel::Warn,
                         "engine::ipc",
                         "ipc.event_emit_rejected",
-                        fields(&[
+                        fields([
                             ("code", json!(err.code.as_str())),
                             ("error", json!(err.message)),
                         ]),
@@ -877,7 +888,7 @@ fn handle_command_invoke(
         LogLevel::Debug,
         "engine::ipc",
         "ipc.command_invoked",
-        fields(&[("command", json!(parsed.command))]),
+        fields([("command", json!(parsed.command))]),
     );
     to_object_map(&result)
 }
