@@ -210,6 +210,7 @@ fn cli_flag_parity_matches_mcp_specs_one_to_one() {
                     argv.push(sample);
                 }
                 ArgType::Uint { min, .. } => argv.push(min.to_string()),
+                ArgType::Int { min, .. } => argv.push(min.to_string()),
                 ArgType::Bool => argv.push("true".to_owned()),
                 ArgType::JsonObject => {
                     argv.push(r#"{"op":"set_scene_meta","name":"demo"}"#.to_owned())

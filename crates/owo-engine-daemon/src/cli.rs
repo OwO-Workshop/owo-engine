@@ -152,6 +152,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
                         })?;
                         Value::from(n)
                     }
+                    ArgType::Int { .. } => {
+                        let raw = next_val(other, inline_val, &mut idx)?;
+                        let n = raw.parse::<i64>().map_err(|_| {
+                            format!("flag `--{other}` expects signed integer, got `{raw}`")
+                        })?;
+                        Value::from(n)
+                    }
                     ArgType::JsonObject => {
                         let raw = next_val(other, inline_val, &mut idx)?;
                         let val: Value = serde_json::from_str(&raw)

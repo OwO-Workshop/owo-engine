@@ -26,6 +26,8 @@ pub mod mcp;
 #[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]
+pub mod play;
+#[cfg(unix)]
 pub mod subprocess;
 #[cfg(unix)]
 pub mod watcher;
